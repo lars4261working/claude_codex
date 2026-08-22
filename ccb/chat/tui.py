@@ -50,9 +50,34 @@ def _fmt_dur(sec: int) -> str:
     return f"{s}s"
 
 
-def run_tui(project: Project) -> None:
+def run_tui(project: Project, splash: bool | None = None) -> None:
     locale.setlocale(locale.LC_ALL, "")
-    curses.wrapper(_main, project)
+    curses.wrapper(_main, project, splash)
+
+
+# 貼上開始／結束的標記（bracketed paste，DEC 2004）
+PASTE_START = "\x1b[200~"
+PASTE_END = "\x1b[201~"
+
+
+def _write_term(seq: str) -> None:
+    try:
+        import sys as _sys
+        _sys.stdout.write(seq)
+        _sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def set_bracketed_paste(enabled: bool) -> None:
+    """開/關 bracketed paste。
+
+    不開的話，貼上多行文字時每個換行都會被當成「按了 Enter」——
+    貼一段程式碼進來會被切成好幾則訊息分別送出去。開了之後終端機會用
+    `\x1b[200~` / `\x1b[201~` 把貼上的內容包起來，我們就能把中間的換行
+    當成真正的換行。
+    """
+    _write_term("\x1b[?2004h" if enabled else "\x1b[?2004l")
 
 
 def set_mouse_reporting(enabled: bool) -> None:
@@ -62,13 +87,13 @@ def set_mouse_reporting(enabled: bool) -> None:
     多數終端機可按住修飾鍵繞過：iTerm2 是 Option、macOS 內建終端機是 Fn、
     多數 Linux 終端機是 Shift。
     """
-    try:
-        import sys as _sys
-        _sys.stdout.write("\x1b[?1000h\x1b[?1006h" if enabled
-                          else "\x1b[?1006l\x1b[?1000l")
-        _sys.stdout.flush()
-    except (OSError, ValueError):
-        pass
+    _write_term("\x1b[?1000h\x1b[?1006h" if enabled
+                else "\x1b[?1006l\x1b[?1000l")
+
+
+# 內部訊號：不是真的按鍵，用獨立物件避免跟任何字元/鍵碼撞號
+_PASTE_BEGIN = object()
+_PASTE_FINISH = object()
 
 
 def _common_prefix(names: list[str]) -> str:
@@ -110,12 +135,20 @@ def _addstr(win, y, x, text, attr, max_w) -> None:
     if max_w <= 0:
         return
     out, w = "", 0
+    cut = False
     for ch in text:
         cw = display_width(ch)
         if w + cw > max_w:
+            cut = True
             break
         out += ch
         w += cw
+    # 截掉了就補一個省略號，否則使用者無從得知後面還有內容
+    if cut and max_w >= 2:
+        while out and w + 1 > max_w:
+            w -= display_width(out[-1])
+            out = out[:-1]
+        out += "…"
     try:
         win.addstr(y, x, out, attr)
     except curses.error:
@@ -130,6 +163,7 @@ class _View:
         self.scroll_off = 0
         self.frame = 0
         self.overlay = None          # {"kind","items","sel","scroll"}
+        self.pasting = False         # 正在接收貼上的內容（換行不可當送出）
         self.dirty = threading.Event()
         self.dirty.set()
         ctl.on_update = self.dirty.set
@@ -151,7 +185,10 @@ class _View:
         in_y0 = rows - 3 - input_h
         sep1_y = in_y0 - 1
         self._draw_header(snap, cols)
-        self._draw_conversation(snap, 1, sep1_y - 1, cols)
+        # 啟動畫面要獨佔版面：舊對話從浮層兩側露出來會很亂，
+        # 而且這一刻使用者還沒決定要不要接續那個對話，先讓他看清楚選項。
+        if not (self.overlay and self.overlay["kind"] == "startup"):
+            self._draw_conversation(snap, 1, sep1_y - 1, cols)
         _addstr(self.stdscr, sep1_y, 0, "─" * cols, curses.A_DIM, cols)
         in_start = self._draw_input(snap, in_y0, input_rows, cur_row, input_h, cols)
         _addstr(self.stdscr, sep2_y, 0, "─" * cols, curses.A_DIM, cols)
@@ -274,17 +311,27 @@ class _View:
         titles = {"model": "選擇後端 / 模型（↑↓ 選，Enter 確定，Esc 取消）",
                   "skills": "選擇 skill（↑↓，Enter 套用，Esc 取消）",
                   "conv": "對話（↑↓，Enter 開啟，d 刪除，Esc 取消）",
-                  "info": "說明（任意鍵關閉）"}
+                  "info": "說明（任意鍵關閉）",
+                  "startup": "ccb tui（↑↓ 選，Enter 確定，Esc 直接開始）"}
         items = ov["items"]
-        box_w = min(cols - 4, 70)
-        box_h = min(rows - 4, max(3, len(items) + 2))
+        head = ov.get("head") or []          # 選項上方的環境摘要（啟動畫面用）
+        box_w = min(cols - 4, 78)
+        box_h = min(rows - 4, max(3, len(items) + len(head) + (3 if head else 2)))
         y0 = (rows - box_h) // 2
         x0 = (cols - box_w) // 2
         for r in range(box_h):
             _addstr(self.stdscr, y0 + r, x0, " " * box_w, curses.A_REVERSE, box_w)
         _addstr(self.stdscr, y0, x0 + 1, titles.get(ov["kind"], ""),
                 curses.A_REVERSE | curses.A_BOLD, box_w - 2)
-        view = box_h - 2
+        top = y0 + 1
+        if head:
+            for line in head:
+                _addstr(self.stdscr, top, x0 + 1, line, curses.A_REVERSE, box_w - 2)
+                top += 1
+            _addstr(self.stdscr, top, x0 + 1, "─" * (box_w - 2),
+                    curses.A_REVERSE | curses.A_DIM, box_w - 2)
+            top += 1
+        view = box_h - (top - y0) - 1
         ov["scroll"] = max(0, min(ov.get("scroll", 0), max(0, len(items) - view)))
         if ov["sel"] < ov["scroll"]:
             ov["scroll"] = ov["sel"]
@@ -295,13 +342,13 @@ class _View:
             if ii >= len(items):
                 break
             if ov["kind"] == "info":       # 純顯示，無選取游標
-                _addstr(self.stdscr, y0 + 1 + i, x0 + 1, str(items[ii]),
+                _addstr(self.stdscr, top + i, x0 + 1, str(items[ii]),
                         curses.A_REVERSE, box_w - 2)
                 continue
             label = self._overlay_label(ov["kind"], items[ii])
             attr = _STYLE_ATTR["sel"] if ii == ov["sel"] else curses.A_REVERSE
             marker = "▶ " if ii == ov["sel"] else "  "
-            _addstr(self.stdscr, y0 + 1 + i, x0 + 1, marker + label, attr, box_w - 2)
+            _addstr(self.stdscr, top + i, x0 + 1, marker + label, attr, box_w - 2)
 
     @staticmethod
     def _overlay_label(kind, item) -> str:
@@ -310,6 +357,8 @@ class _View:
         if kind == "skills":
             d = f" — {item['description']}" if item.get("description") else ""
             return f"{item['name']}{d}"
+        if kind == "startup":
+            return item["label"]
         if kind == "conv":
             if item.get("__new__"):
                 return "＋ 新對話"
@@ -356,6 +405,10 @@ class _View:
             self.stdscr.timeout(60)          # 還原有 timeout 的阻塞
         if seq.startswith("[<") and seq[-1:] in "Mm":   # SGR 滑鼠（含滾輪）
             return self._sgr_mouse(seq)
+        if seq == "[200~":
+            return _PASTE_BEGIN
+        if seq == "[201~":
+            return _PASTE_FINISH
         return self._ESC_MAP.get(seq, "\x1b")   # 未知序列 → 當作 Esc
 
     def _read_mouse_params(self):
@@ -407,6 +460,13 @@ class _View:
             except KeyboardInterrupt:
                 self._on_ctrl_c()
                 continue
+            if key is _PASTE_BEGIN:
+                self.pasting = True
+                continue
+            if key is _PASTE_FINISH:
+                self.pasting = False
+                self.dirty.set()
+                continue
             if key == _MOUSE_IGNORE:
                 continue
             if key in (_WHEEL_UP, _WHEEL_DOWN):
@@ -441,7 +501,12 @@ class _View:
             self.dirty.set()
             return
         if key == "\r" or key == curses.KEY_ENTER:
-            self._submit()
+            # 貼上的內容裡的換行是「換行」，不是「送出」——
+            # 否則貼一段程式碼進來會被切成好幾則訊息分別送出去。
+            if self.pasting:
+                self.inp.newline()
+            else:
+                self._submit()
         elif key == "\n":                 # Ctrl+J：換行
             self.inp.newline()
         elif key in ("\x7f", "\b"):
@@ -552,6 +617,18 @@ class _View:
         self.dirty.set()
 
     # ------------------------------------------------ 選單輸入
+    def open_startup(self) -> None:
+        """啟動畫面：先讓人看清楚「在哪個資料夾、用哪個 AI、要接哪個對話」。
+
+        原本 ccb tui 一開就直接載入最近的對話、什麼都不問——很容易在不知情的
+        情況下接續一段不相干的舊對話（而且舊版連目前用哪個後端都沒顯示）。
+        """
+        self.overlay = {"kind": "startup",
+                        "head": self.ctl.startup_info(),
+                        "items": self.ctl.startup_choices(),
+                        "sel": 0, "scroll": 0}
+        self.dirty.set()
+
     def _open_overlay(self, kind) -> None:
         if kind == "model":
             items = self.ctl.model_choices()
@@ -602,6 +679,20 @@ class _View:
             else:
                 self.ctl.select_conversation(item["id"])
             self.scroll_off = 0
+        elif kind == "startup":
+            action = item["action"]
+            if action == "new":
+                if self.ctl.conv.messages:      # 目前已是空白對話就別再開一個
+                    self.ctl.new_conversation()
+                self.scroll_off = 0
+            elif action == "pick":
+                self._open_overlay("conv")
+            elif action == "model":
+                self._open_overlay("model")
+            elif action == "resume" and item.get("id") != self.ctl.conv.id:
+                self.ctl.select_conversation(item["id"])
+                self.scroll_off = 0
+            # 其餘的 "resume"：目前載入的就是那個對話，關掉浮層即可
 
     def _overlay_delete(self) -> None:
         ov = self.overlay
@@ -633,7 +724,7 @@ class _View:
         self.dirty.set()
 
 
-def _main(stdscr, project: Project) -> None:
+def _main(stdscr, project: Project, splash: bool | None = None) -> None:
     curses.curs_set(1)
     curses.nonl()          # 不把 CR 譯成 NL：Enter=\r（送出）、Ctrl+J=\n（換行）可區分
     try:
@@ -647,7 +738,12 @@ def _main(stdscr, project: Project) -> None:
     # 按下/放開會被程式吃掉，使用者就無法框選複製——而「複製 AI 的回覆」
     # 是聊天工具的核心需求，比滾輪重要。要滾輪的人用 /mouse 打開。
     set_mouse_reporting(ctl.mouse_enabled)
+    set_bracketed_paste(True)
+    view = _View(stdscr, ctl)
+    if ctl.show_startup if splash is None else splash:
+        view.open_startup()
     try:
-        _View(stdscr, ctl).loop()
+        view.loop()
     finally:
+        set_bracketed_paste(False)
         set_mouse_reporting(False)

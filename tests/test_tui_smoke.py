@@ -31,8 +31,11 @@ class TuiSmokeTest(unittest.TestCase):
 
         proj = Path(tempfile.mkdtemp(prefix="ccb-tui-t-"))
         (proj / ".ai-shared").mkdir()
+        # 這個測試驗的是主畫面與退出，用 --no-splash 跳過啟動畫面；
+        # 啟動畫面本身由 test_startup_screen_shows_project_and_choices 驗。
         code = (f"import sys; sys.path.insert(0, {ROOT!r}); "
-                f"from ccb.cli import main; sys.exit(main(['tui']))")
+                f"from ccb.cli import main; "
+                f"sys.exit(main(['tui', '--no-splash']))")
 
         master, slave = pty.openpty()
         env = dict(os.environ, TERM="xterm-256color", LINES="24", COLUMNS="80")
@@ -101,7 +104,8 @@ class TuiSmokeTest(unittest.TestCase):
             ensure_ascii=False), encoding="utf-8")
 
         code = (f"import sys; sys.path.insert(0, {ROOT!r}); "
-                f"from ccb.cli import main; sys.exit(main(['tui']))")
+                f"from ccb.cli import main; "
+                f"sys.exit(main(['tui', '--no-splash']))")
         master, slave = pty.openpty()
         env = dict(os.environ, TERM="xterm-256color", LINES="20", COLUMNS="80")
         try:
@@ -148,6 +152,154 @@ class TuiSmokeTest(unittest.TestCase):
         self.assertIn("第00則", after_up, "滾輪上捲應露出最舊訊息")
         self.assertIn("第39則", after_down, "滾輪下捲應捲回最新訊息")
         self.assertNotIn("第00則", after_down)
+
+
+    def test_startup_screen_shows_project_and_choices(self):
+        """開 ccb tui 時要先看到「在哪個資料夾、用哪個 AI、要接哪個對話」。
+
+        舊版一開就直接載入最近的對話、什麼都不問，很容易在不知情的情況下
+        接續一段不相干的舊對話——而且連目前用哪個後端都沒顯示。
+        """
+        import json
+        import pty
+        import re
+        import subprocess
+
+        proj = Path(tempfile.mkdtemp(prefix="ccb-tui-s-"))
+        chat = proj / ".ai-shared" / "chat"
+        chat.mkdir(parents=True)
+        (chat / "s0001.json").write_text(json.dumps(
+            {"id": "s0001", "title": "先前的對話", "created": 0, "updated": 9,
+             "messages": [{"role": "user", "text": "舊問題", "ts": 0},
+                          {"role": "assistant", "backend": "qwen",
+                           "model": "Qwen3.8-27B", "text": "舊回覆",
+                           "ts": 0, "ok": True}],
+             "ui": {"mode": "qwen", "model": "Qwen3.8-27B"},
+             "backends": {}}, ensure_ascii=False), encoding="utf-8")
+
+        code = (f"import sys; sys.path.insert(0, {ROOT!r}); "
+                f"from ccb.cli import main; sys.exit(main(['tui']))")
+        master, slave = pty.openpty()
+        env = dict(os.environ, TERM="xterm-256color", LINES="30", COLUMNS="100")
+        try:
+            p = subprocess.Popen([sys.executable, "-c", code], cwd=str(proj),
+                                 stdin=slave, stdout=slave, stderr=slave, env=env)
+        except OSError:
+            os.close(master); os.close(slave)
+            self.skipTest("無法啟動子行程")
+        os.close(slave)
+
+        time.sleep(1.2)
+        buf = b""
+        end = time.time() + 1.5
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.15)
+            if r:
+                try:
+                    buf += os.read(master, 65536)
+                except OSError:
+                    break
+        screen = re.sub(r"\x1b\[[0-9;?<]*[A-Za-z]", " ",
+                        buf.decode("utf-8", "replace"))
+
+        # 收工：Esc 關掉啟動畫面 → /quit
+        os.write(master, b"\x1b")
+        time.sleep(0.3)
+        os.write(master, "/quit\r".encode())
+        deadline = time.time() + 6
+        while p.poll() is None and time.time() < deadline:
+            r, _, _ = select.select([master], [], [], 0.1)
+            if r:
+                try:
+                    os.read(master, 65536)
+                except OSError:
+                    break
+        if p.poll() is None:
+            p.kill(); p.wait(timeout=2)
+        os.close(master)
+
+        self.assertIn("專案", screen, "啟動畫面要顯示目前作用在哪個資料夾")
+        self.assertIn(proj.name, screen, "要看得到實際的專案路徑")
+        self.assertIn("Qwen", screen, "要顯示目前用哪個 AI（此對話記住的是 Qwen）")
+        self.assertIn("繼續上次對話", screen, "要能選擇繼續")
+        self.assertIn("開一個新對話", screen, "要能選擇開新的")
+
+
+    def test_bracketed_paste_does_not_submit_each_line(self):
+        """貼上三行文字要變成「一則三行的訊息」，不是三則。
+
+        用 pty 灌真正的 bracketed paste 序列，驗 _next_key 對
+        \x1b[200~ / \x1b[201~ 的解析——這段沒辦法用單元測試涵蓋。
+        比對的是**存下來的訊息內容**而不是螢幕文字：curses 會在字元之間塞
+        游標定位與字集切換序列，比對畫面太脆弱。
+        """
+        import json
+        import pty
+        import subprocess
+
+        proj = Path(tempfile.mkdtemp(prefix="ccb-tui-p-"))
+        (proj / ".ai-shared").mkdir()
+        # 用假後端，才能真的按下 Enter 送出而不去呼叫 claude/codex
+        code = (f"import sys; sys.path.insert(0, {ROOT!r}); "
+                f"import ccb.chat.engine as e; "
+                f"from tests.fake_backend import make_fake; "
+                f"f = make_fake(reply='ok', session_id=None); "
+                f"e.BACKEND_CLASSES = {{'claude': f, 'codex': f, 'qwen': f}}; "
+                f"from ccb.cli import main; "
+                f"sys.exit(main(['tui', '--no-splash']))")
+        master, slave = pty.openpty()
+        env = dict(os.environ, TERM="xterm-256color", LINES="24", COLUMNS="80")
+        try:
+            p = subprocess.Popen([sys.executable, "-c", code], cwd=str(proj),
+                                 stdin=slave, stdout=slave, stderr=slave, env=env)
+        except OSError:
+            os.close(master); os.close(slave)
+            self.skipTest("無法啟動子行程")
+        os.close(slave)
+
+        def pump(t):
+            end_at = time.time() + t
+            while time.time() < end_at:
+                r, _, _ = select.select([master], [], [], 0.1)
+                if r:
+                    try:
+                        os.read(master, 65536)
+                    except OSError:
+                        break
+
+        time.sleep(1.2)
+        pump(0.6)
+        os.write(master, "/claude\r".encode())   # 固定後端，避開自動路由
+        time.sleep(0.4)
+        pump(0.4)
+        # 終端機貼上時把內容包在 200~/201~ 之間，行尾是 \r
+        os.write(master, "\x1b[200~PASTEA\rPASTEB\rPASTEC\x1b[201~".encode())
+        time.sleep(0.8)
+        pump(0.5)
+        os.write(master, b"\r")                  # 這一下才是真的送出
+        time.sleep(1.2)
+        pump(1.0)
+        os.write(master, "/quit\r".encode())
+        deadline = time.time() + 6
+        while p.poll() is None and time.time() < deadline:
+            r, _, _ = select.select([master], [], [], 0.1)
+            if r:
+                try:
+                    os.read(master, 65536)
+                except OSError:
+                    break
+        if p.poll() is None:
+            p.kill(); p.wait(timeout=2)
+        os.close(master)
+
+        files = list((proj / ".ai-shared" / "chat").glob("*.json"))
+        self.assertTrue(files, "應該有一則訊息被送出")
+        data = json.loads(files[0].read_text(encoding="utf-8"))
+        users = [m["text"] for m in data["messages"] if m["role"] == "user"]
+        self.assertEqual(len(users), 1,
+                         f"貼上的三行應該只送出一則，實際送出 {len(users)} 則：{users}")
+        self.assertEqual(users[0], "PASTEA\nPASTEB\nPASTEC",
+                         "三行要原樣保留在同一則訊息裡")
 
 
 if __name__ == "__main__":

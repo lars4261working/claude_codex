@@ -188,7 +188,7 @@ def _do_read_file(ctx: ToolContext, args: dict) -> str:
 def _do_write_file(ctx: ToolContext, args: dict) -> str:
     ws = ctx.workspace
     ws.require(NEED_WRITE, "寫入檔案")
-    path = ws.resolve(_require(args, "path"))
+    path = ws.resolve(_require(args, "path"), for_write=True)
     content = _arg(args, "content")
     if path.exists():
         if path.is_dir():
@@ -214,7 +214,8 @@ def _do_write_file(ctx: ToolContext, args: dict) -> str:
 def _do_edit_file(ctx: ToolContext, args: dict) -> str:
     ws = ctx.workspace
     ws.require(NEED_WRITE, "修改檔案")
-    path = ws.resolve(_require(args, "path"), must_exist=True, must_be_file=True)
+    path = ws.resolve(_require(args, "path"), must_exist=True, must_be_file=True,
+                      for_write=True)
     old = _arg(args, "old_text")
     new = _arg(args, "new_text")
     if not old:

@@ -55,7 +55,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "init": lambda: init_project(project),
         "chat": lambda: _cmd_chat(project, args),
-        "tui": lambda: _cmd_tui(project),
+        "tui": lambda: _cmd_tui(project, args),
         "sync": lambda: _cmd_sync(project, args),
         "note": lambda: _cmd_note(project, args),
         "status": lambda: _cmd_status(project),
@@ -109,9 +109,9 @@ def _cmd_chat(project: Project, args) -> None:
     serve(project, port=args.port, open_browser=not args.no_browser)
 
 
-def _cmd_tui(project: Project) -> None:
+def _cmd_tui(project: Project, args=None) -> None:
     from .chat.tui import run_tui  # 延遲載入 curses
-    run_tui(project)
+    run_tui(project, splash=False if getattr(args, "no_splash", False) else None)
 
 
 def _cmd_sync(project: Project, args) -> None:
@@ -262,7 +262,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("-p", "--port", type=int, default=8765, help="埠號（預設 8765）")
     p.add_argument("--no-browser", action="store_true", help="不自動開瀏覽器")
 
-    sub.add_parser("tui", help="統一對話介面（終端）：同 chat 但留在命令列，不開瀏覽器")
+    p = sub.add_parser("tui", help="統一對話介面（終端）：同 chat 但留在命令列，不開瀏覽器")
+    p.add_argument("--no-splash", action="store_true",
+                   help="略過啟動畫面，直接載入最近的對話")
 
     for tool in ("claude", "codex"):
         p = sub.add_parser(tool, help=f"同步後啟動 {tool}（其餘參數原樣傳入）")

@@ -32,6 +32,60 @@ _PERMISSIONS = ["default", "acceptEdits", "bypassPermissions"]   # Claude
 _SANDBOXES = ["read-only", "workspace-write", "danger-full-access"]  # Codex
 
 # 循環順序刻意讓第一下往「更安全」走，不要一按就跳到 full-access
+def _clip_w(text: str, columns: int) -> str:
+    """依**顯示寬度**截字串（中日韓字元佔 2 欄）。
+
+    用 len() 截會出事：30 個中文字是 60 欄，浮層只有 76 欄寬，
+    後面的「（4 則 · 5 分鐘前）」就會被吃掉——而那正是最該看到的資訊。
+    """
+    from .tuiview import display_width
+    if display_width(text) <= columns:
+        return text
+    out, width = "", 0
+    for ch in text:
+        cw = display_width(ch)
+        if width + cw > columns - 1:
+            break
+        out += ch
+        width += cw
+    return out + "…"
+
+
+def _shorten_path(path, limit: int = 58) -> str:
+    """路徑太長時保留**尾端**。
+
+    浮層寬度有限，直接截尾會把最重要的專案名切掉
+    （`/private/var/folders/kg/rwln.../T/ccb-tui-` ← 看不出是哪個專案）。
+    """
+    text = str(path)
+    if len(text) <= limit:
+        return text
+    parts = text.split("/")
+    out = parts[-1]
+    for part in reversed(parts[:-1]):
+        candidate = f"{part}/{out}"
+        if len(candidate) + 2 > limit:
+            break
+        out = candidate
+    return "…/" + out
+
+
+def _fmt_ago(ts: float) -> str:
+    """把時間戳寫成「3 分鐘前」這種人話。啟動畫面要一眼看出多久沒碰了。"""
+    if not ts:
+        return "時間不明"
+    delta = max(0, int(time.time() - ts))
+    if delta < 60:
+        return "剛剛"
+    if delta < 3600:
+        return f"{delta // 60} 分鐘前"
+    if delta < 86400:
+        return f"{delta // 3600} 小時前"
+    if delta < 86400 * 30:
+        return f"{delta // 86400} 天前"
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
 _QWEN_PERMISSIONS = ["workspace-write", "read-only", "full-access"]
 
 
@@ -53,6 +107,9 @@ class TuiController:
         # 滑鼠滾輪捕捉。預設關閉——開著的話終端機的左鍵被程式吃掉，
         # 使用者就無法框選複製，而「複製 AI 的回覆」是聊天工具的核心需求。
         self.mouse_enabled = bool(cfg.get("tui_mouse", False))
+        self.show_startup = bool(cfg.get("tui_startup", True))
+        # /scope 加的臨時唯讀範圍（只影響本次工作階段，不寫回 config.json）
+        self.extra_roots: list[str] = []
         self.view_requests: list[tuple[str, object]] = []
         self.busy = False
         self.busy_lock = threading.Lock()
@@ -178,6 +235,56 @@ class TuiController:
         self.pending = None
         return text
 
+    def scope_list(self) -> list[str]:
+        """目前生效的額外唯讀範圍（config 設定的 ＋ /scope 臨時加的）。"""
+        configured = [str(x) for x in (self.project.config.get("qwen_extra_roots") or [])
+                      if isinstance(x, str)]
+        return configured + [r for r in self.extra_roots if r not in configured]
+
+    def add_scope(self, raw: str) -> None:
+        """把一個目錄加進 Qwen 的唯讀範圍。檔案路徑會自動取它的所在目錄。"""
+        try:
+            path = Path(raw).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.notify(f"路徑無法解析：{exc}")
+            return
+        if path.is_file():
+            path = path.parent
+        if not path.is_dir():
+            self.notify(f"找不到目錄：{path}")
+            return
+        target = str(path)
+        if target in self.scope_list():
+            self.notify(f"已經在唯讀範圍內：{target}")
+            return
+        self.extra_roots.append(target)
+        note = f"已加入唯讀範圍：{target}（本次工作階段有效，可讀不可寫）"
+        # 範圍開太大等於整台機器都可讀。寫入仍然受限，但還是該講一聲——
+        # 使用者多半只是想讓它看某一份文件，不是想開放整個家目錄。
+        if path == Path("/") or path == Path.home():
+            note += "\n⚠ 這個範圍非常大（整台機器／整個家目錄都可讀）。" \
+                    "建議改成指定更小的目錄，用 /scope clear 可以清掉。"
+        self.notify(note)
+
+    def clear_scope(self) -> None:
+        if not self.extra_roots:
+            self.notify("沒有臨時加入的唯讀範圍可清除")
+            return
+        count = len(self.extra_roots)
+        self.extra_roots.clear()
+        self.notify(f"已清除 {count} 個臨時唯讀範圍")
+
+    def set_qwen_permission(self, value: str) -> None:
+        value = value.strip().lower()
+        if value not in _QWEN_PERMISSIONS:
+            self.notify(f"權限只能是：{'、'.join(_QWEN_PERMISSIONS)}")
+            return
+        self.qwen_permission = value
+        note = f"Qwen 工具權限：{value}"
+        if value == "full-access":
+            note += "（⚠ 路徑邊界與危險指令攔截全部解除）"
+        self.notify(note)
+
     def cycle_qwen_permission(self) -> None:
         try:
             i = (_QWEN_PERMISSIONS.index(self.qwen_permission) + 1) % len(_QWEN_PERMISSIONS)
@@ -291,6 +398,104 @@ class TuiController:
             self.notify(f"匯出失敗：{exc}")
             return None
 
+    # ------------------------------------------------------ 啟動畫面
+
+    def startup_info(self) -> list[str]:
+        """啟動畫面上方的環境摘要：在哪個資料夾、用哪個 AI、有哪些對話。
+
+        會顯示的東西刻意跟「當下的模式」連動——用 Claude 時看權限、用 Codex 時
+        看沙箱、用 Qwen 時看工具層、auto 時看路由表。全部都列反而會讓人漏看重點。
+        """
+        cfg = self.project.config
+        lines = [f"📁 專案    {_shorten_path(self.project.root)}"]
+
+        if self.mode == "auto":
+            routes = cfg.get("routes") or {}
+            pairs = []
+            for category, route in routes.items():
+                if isinstance(route, dict):
+                    model = route.get("model") or ""
+                    pairs.append(f"{category}→{self._backend_label(route.get('backend', ''))}"
+                                 + (f"·{model}" if model else ""))
+            lines.append(_clip_w("🤖 AI      自動路由（" + "、".join(pairs) + "）", 74))
+            if not self._auto_can_reach_qwen():
+                lines.append("           ⚠ 路由表裡沒有 Qwen——自動模式不會用到本機模型")
+        else:
+            label = self._mode_label()
+            model = self.model or (cfg.get(f"{self.mode}_model") or "")
+            if self.mode == "qwen":
+                model = model or cfg.get("qwen_model") or "Qwen3.8-27B"
+            detail = ""
+            if self.mode == "claude":
+                detail = f"（權限 {self.permission}）"
+            elif self.mode == "codex":
+                detail = f"（沙箱 {self.sandbox}）"
+            elif self.mode == "qwen":
+                tools_on = cfg.get("qwen_tools", True)
+                detail = (f"（{self.qwen_permission}、"
+                          f"{'離線' if not cfg.get('qwen_allow_network') else '可連網'}、"
+                          f"{'7 個工具' if tools_on else '無工具'}）")
+            lines.append(f"🤖 AI      {label}"
+                         + (f" · {model}" if model else " · 預設")
+                         + (f"　{detail}" if detail else ""))
+
+        items = self.list_conversations()
+        with_messages = [c for c in items if c.get("count")]
+        if with_messages:
+            latest = with_messages[0]
+            title = _clip_w(latest["title"], 24)
+            lines.append(f"💬 對話    {len(items)} 個，最近：「{title}」"
+                         f"（{latest['count']} 則 · {_fmt_ago(latest['updated'])}）")
+        else:
+            lines.append("💬 對話    （還沒有任何對話）")
+
+        scopes = self.scope_list()
+        if scopes:
+            lines.append(_clip_w("👁 唯讀範圍  " + "、".join(
+                _shorten_path(x, 40) for x in scopes), 74))
+
+        handoff = self.project.handoff_file
+        if handoff.is_file():
+            stat = handoff.stat()
+            lines.append(f"💾 交接檔  {stat.st_size / 1024:.1f} KB · "
+                         f"{_fmt_ago(stat.st_mtime)}")
+        return lines
+
+    def startup_choices(self) -> list[dict]:
+        """啟動畫面的選項。第一個永遠是「最省事的那個」，Enter 直接走。"""
+        items = self.list_conversations()
+        current = next((c for c in items if c["id"] == self.conv.id), None)
+        choices: list[dict] = []
+
+        def resume_entry(entry: dict, verb: str) -> dict:
+            title = _clip_w(entry["title"], 34)
+            return {"action": "resume", "id": entry["id"],
+                    "label": f"{verb}：「{title}」"
+                             f"（{entry['count']} 則 · {_fmt_ago(entry['updated'])}）"}
+
+        if current and current.get("count"):
+            choices.append(resume_entry(current, "繼續上次對話"))
+        else:
+            # 目前這個是空白對話（例如上次選了「開新對話」就關掉了）。
+            # 這時「繼續」該指向最近一個真的有內容的對話，否則等於沒得選。
+            recent = next((c for c in items
+                           if c.get("count") and c["id"] != self.conv.id), None)
+            if recent:
+                choices.append(resume_entry(recent, "繼續最近的對話"))
+
+        choices.append({"action": "new",
+                        "label": ("使用目前的空白對話"
+                                  if current and not current.get("count")
+                                  else "開一個新對話")})
+        picked = {c.get("id") for c in choices if c.get("id")} | {self.conv.id}
+        others = [c for c in items if c["id"] not in picked and c.get("count")]
+        if others:
+            choices.append({"action": "pick",
+                            "label": f"選擇其他對話…（還有 {len(others)} 個）"})
+        choices.append({"action": "model",
+                        "label": f"切換 AI…（目前：{self._mode_label()}）"})
+        return choices
+
     # ------------------------------------------------------ 壓縮 / 摘要
 
     def start_compact(self, instruction: str, *, replace: bool) -> None:
@@ -397,7 +602,8 @@ class TuiController:
                               self.mode, self.model, text,
                               {"permission": self.permission,
                                "sandbox": self.sandbox,
-                               "qwen_permission": self.qwen_permission},
+                               "qwen_permission": self.qwen_permission,
+                               "qwen_extra_roots": list(self.extra_roots)},
                               self._emit, self.control)
             self._accumulate_usage(result)
         except Exception as exc:

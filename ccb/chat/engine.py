@@ -137,7 +137,7 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
                 "qwen_system_prompt",
                 # 工具層 / harness（ccb/agent/）
                 "qwen_tools", "qwen_permission", "qwen_allow_network",
-                "qwen_tool_names", "qwen_bash_denylist",
+                "qwen_tool_names", "qwen_bash_denylist", "qwen_extra_roots",
                 "qwen_project_memory", "qwen_max_iterations",
                 "qwen_turn_timeout", "qwen_tool_output_chars",
                 "qwen_tool_budget_chars", "qwen_bash_timeout",
@@ -147,6 +147,10 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
         override = options.get("qwen_permission")
         if override:
             backend_options["qwen"]["qwen_permission"] = override
+        extra = options.get("qwen_extra_roots")
+        if extra:      # /scope 加的臨時唯讀範圍，疊在 config 的設定之上
+            backend_options["qwen"]["qwen_extra_roots"] = (
+                list(backend_options["qwen"].get("qwen_extra_roots") or []) + list(extra))
         backend_options["qwen"]["history"] = qwen_history
         backend_options["qwen"]["history_has_other_ai"] = qwen_mixed
     result = backend.run(

@@ -92,8 +92,20 @@ class Workspace:
 
     def __init__(self, root, permission: str = DEFAULT_PERMISSION,
                  allow_network: bool = False,
-                 extra_denylist: list[str] | None = None):
+                 extra_denylist: list[str] | None = None,
+                 extra_roots: list | None = None):
         self.root = Path(root).expanduser().resolve()
+        # 額外的**唯讀**根目錄（/scope 加的）。刻意只放寬讀取：
+        # 使用者想問「另一個資料夾裡那份文件在說什麼」是很常見的需求，
+        # 但那不代表他要讓模型去改那邊的檔案。要寫入還是只能在專案內。
+        self.extra_roots: list[Path] = []
+        for item in (extra_roots or []):
+            try:
+                resolved = Path(str(item)).expanduser().resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if resolved.is_dir() and resolved not in self.extra_roots:
+                self.extra_roots.append(resolved)
         self.permission = (permission if permission in PERMISSION_LEVELS
                            else DEFAULT_PERMISSION)
         self.level = PERMISSION_LEVELS[self.permission]
@@ -120,8 +132,11 @@ class Workspace:
 
     # -------------------------------------------------------- 路徑
 
+    def _within(self, path: Path, base: Path) -> bool:
+        return path == base or base in path.parents
+
     def resolve(self, raw: str, *, must_exist: bool = False,
-                must_be_file: bool = False) -> Path:
+                must_be_file: bool = False, for_write: bool = False) -> Path:
         """把工具參數裡的路徑轉成安全的絕對路徑。
 
         相對路徑一律相對於專案根目錄（不是 process cwd——模型的心智模型是
@@ -142,10 +157,21 @@ class Workspace:
             raise ToolError(f"無法解析路徑 {text}：{exc}") from exc
 
         if self.level < PERMISSION_LEVELS["full-access"]:
-            if resolved != self.root and self.root not in resolved.parents:
-                raise ToolError(
-                    f"路徑 {text} 在專案目錄之外（專案根：{self.root}）。"
-                    f"目前為 {self.permission} 模式，只能存取專案內的檔案。")
+            allowed = self._within(resolved, self.root)
+            if not allowed and not for_write:
+                allowed = any(self._within(resolved, extra)
+                              for extra in self.extra_roots)
+            if not allowed:
+                detail = (f"（專案根：{self.root}"
+                          + (f"；額外唯讀範圍：{'、'.join(str(e) for e in self.extra_roots)}"
+                             if self.extra_roots else "")
+                          + "）")
+                how = ("這個路徑只開放唯讀，不能寫入。"
+                       if for_write and any(self._within(resolved, e)
+                                            for e in self.extra_roots)
+                       else f"請告訴使用者可以用 `/scope {resolved.parent}` "
+                            f"把它加進唯讀範圍，或用 `/qperm full-access` 解除限制。")
+                raise ToolError(f"路徑 {text} 不在允許的範圍內{detail}。{how}")
 
         if must_exist and not resolved.exists():
             raise ToolError(f"找不到 {self.display(resolved)}。")

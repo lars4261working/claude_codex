@@ -139,7 +139,7 @@ ccb sync --recent        # 重新匯入最近一個 session
 |---|---|
 | `ccb init` | 初始化專案（冪等，可重複執行） |
 | `ccb chat [-p 埠] [--no-browser]` | 統一對話介面（網頁，預設埠 8765） |
-| `ccb tui` | 統一對話介面（終端全螢幕，同 chat 核心） |
+| `ccb tui [--no-splash]` | 統一對話介面（終端全螢幕，同 chat 核心；啟動先顯示環境摘要與選單的啟動畫面，`--no-splash` 可略過） |
 | `ccb claude [-m 模型] [參數…]` | 同步 → 啟動 Claude Code → 結束後回收對話 |
 | `ccb codex [-m 模型] [參數…]` | 同步 → 啟動 Codex → 結束後回收對話 |
 | `ccb sync [--recent [N]]` | 手動同步；`--recent` 重匯最近 N 個 session |
@@ -152,7 +152,7 @@ ccb sync --recent        # 重新匯入最近一個 session
 
 ### ccb tui 的斜線指令
 
-`ccb tui` 內建 29 個以 `/` 開頭的斜線指令，依用途分「做事 / 上下文 / 輸出 /
+`ccb tui` 內建 30 個以 `/` 開頭的斜線指令，依用途分「做事 / 上下文 / 輸出 /
 設定 / 其他」五組；輸入時提示列會列出候選，`Tab` 補全，打錯字會提示
 「你是不是要打…」。常用的幾個：
 
@@ -164,11 +164,12 @@ ccb sync --recent        # 重新匯入最近一個 session
 | `/compact` | 壓縮對話（舊訊息換成摘要，會先備份） |
 | `/recap` | 只看摘要、不修改對話 |
 | `/copy` | 複製回覆到剪貼簿 |
+| `/scope [目錄\|clear]` | 把專案外的目錄加進 Qwen 唯讀範圍 |
 | `/mouse` | 切換滑鼠滾輪（預設關閉，可直接框選複製） |
 | `/route` | 檢查自動模式的路由表 |
 | `/help` | 顯示完整指令說明 |
 
-完整 29 個指令、參數與別名的表格見
+完整 30 個指令、參數與別名的表格見
 [docs/USAGE.md](docs/USAGE.md#ccb-tui-的斜線指令)。
 
 ## 在 VSCode 使用
@@ -203,6 +204,7 @@ ccb sync --recent        # 重新匯入最近一個 session
 |---|---|---|
 | `qwen_tools` | `true` | 關閉後退回純聊天模式，Qwen 不會讀檔、改檔、跑指令 |
 | `qwen_permission` | `"workspace-write"` | 權限等級：`read-only`（只讀）/ `workspace-write`（可在專案內寫檔與執行指令，預設）/ `full-access`（解除路徑邊界與危險指令攔截，等同把 shell 交給模型） |
+| `qwen_extra_roots` | `[]` | 額外的**唯讀**根目錄，允許在專案外讀取（寫入仍只能在專案內）；也可在對話中用 `/scope <目錄>` 臨時加，差別是 `/scope` 只在本次工作階段生效 |
 | `qwen_allow_network` | `false` | 預設離線；開啟後 `curl` / `git clone` / `pip install` 等網路指令才會放行 |
 | `qwen_tool_names` | `[]` | 只開放清單內的工具；空清單＝權限允許的全部 7 個 |
 | `qwen_bash_denylist` | `[]` | 專案自訂的指令黑名單（正規表示式），疊加在內建規則之上 |
@@ -228,6 +230,7 @@ ccb sync --recent        # 重新匯入最近一個 session
 | `compact_model` | `"haiku"` | 摘要用的模型；空字串＝該後端預設 |
 | `compact_keep_recent` | `6` | 壓縮後保留最近幾則原文，其餘進摘要 |
 | `tui_mouse` | `false` | `ccb tui` 是否預設開啟滑鼠滾輪；開啟後終端機左鍵框選會被吃掉，需按修飾鍵繞過或改用 `/copy` |
+| `tui_startup` | `true` | `ccb tui` 啟動時是否先顯示環境摘要與「繼續／開新對話／切換 AI」的啟動畫面；設 `false`（或 `ccb tui --no-splash`）沿用舊行為，直接載入最近的對話 |
 
 > 摘要不需要推理能力，需要的是忠實地不漏掉重點，所以預設優先用已經常駐的本機
 > Qwen，其次是便宜快的 Claude Haiku，不必花 Opus/Sonnet 額度。壓縮的資料流、`role="summary"` 在各介面的

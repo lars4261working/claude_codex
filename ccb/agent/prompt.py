@@ -51,7 +51,10 @@ _STYLE_RULES = """## 回答規範
 
 _SAFETY_RULES = """## 安全界線
 
-- 你只能在專案根目錄底下操作，路徑會被強制檢查。
+- 你只能在專案根目錄底下操作，路徑會被強制檢查；環境區塊若列出「額外唯讀範圍」，
+  那些目錄可以讀但不能寫。
+- 使用者問到範圍外的檔案時，請直接告訴他可以用 `/scope <目錄>` 把那個目錄
+  加進唯讀範圍——那比叫他複製檔案進來省事得多。
 - 破壞性指令（rm -rf、sudo、格式化、關機）與 git push 一律被擋。
   真的需要時，請把指令寫給使用者，由他自己在終端機執行。
 - 這個模式預設離線，網路指令會被擋下——這是為了保證對話不離開這台電腦。"""
@@ -98,7 +101,8 @@ def _strip_ccb_block(text: str) -> str:
 def build_system_prompt(root: Path, *, permission: str, allow_network: bool,
                         tool_names: list[str], extra: str = "",
                         include_memory: bool = True,
-                        today: str | None = None) -> str:
+                        today: str | None = None,
+                        extra_roots: list | None = None) -> str:
     """組出送給 Qwen 的 system 訊息。"""
     sections = [_IDENTITY]
     if tool_names:
@@ -114,6 +118,9 @@ def build_system_prompt(root: Path, *, permission: str, allow_network: bool,
         f"- 權限模式：{permission}",
         f"- 網路：{'允許' if allow_network else '禁止（離線模式）'}",
     ]
+    if extra_roots:
+        env.append("- 額外唯讀範圍（可讀不可寫）："
+                   + "、".join(str(r) for r in extra_roots))
     if tool_names:
         env.append(f"- 可用工具：{'、'.join(tool_names)}")
     else:

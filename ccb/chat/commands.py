@@ -193,7 +193,34 @@ def _cmd_sandbox(ctl, arg):
 
 
 def _cmd_qperm(ctl, arg):
-    ctl.cycle_qwen_permission()
+    if arg.strip():
+        ctl.set_qwen_permission(arg)
+    else:
+        ctl.cycle_qwen_permission()
+
+
+def _cmd_scope(ctl, arg):
+    """把專案外的目錄加進 Qwen 的唯讀範圍。
+
+    存在的理由：在 A 專案裡開 ccb，卻想問 B 資料夾裡那份文件在說什麼——
+    這很常見。以前只能開 full-access（把危險指令攔截也一起拆掉）或把檔案
+    複製進專案。/scope 只放寬讀取，寫入仍然只能在專案內。
+    """
+    arg = arg.strip()
+    if not arg:
+        scopes = ctl.scope_list()
+        if scopes:
+            ctl.notify_many(["Qwen 目前的額外唯讀範圍：",
+                             *[f"  {s}" for s in scopes],
+                             "用 /scope <目錄> 新增、/scope clear 清除"])
+        else:
+            ctl.notify("目前沒有額外唯讀範圍。用 /scope <目錄> 把專案外的資料夾"
+                       "加進來（可讀不可寫）")
+        return
+    if arg.lower() in ("clear", "reset", "清除"):
+        ctl.clear_scope()
+        return
+    ctl.add_scope(arg)
 
 
 def _cmd_route(ctl, arg):
@@ -297,7 +324,9 @@ COMMANDS: tuple[Command, ...] = (
     # ---- 設定
     Command("/perm", "設定", "切換 Claude 權限模式", _cmd_perm),
     Command("/sandbox", "設定", "切換 Codex 沙箱模式", _cmd_sandbox),
-    Command("/qperm", "設定", "切換 Qwen 工具權限", _cmd_qperm),
+    Command("/qperm", "設定", "切換 Qwen 工具權限", _cmd_qperm, "[模式]"),
+    Command("/scope", "設定", "把專案外的目錄加進 Qwen 唯讀範圍", _cmd_scope,
+            "[目錄|clear]"),
     Command("/tools", "設定", "本機 Qwen 的工具層狀態", _cmd_tools),
     Command("/route", "設定", "自動模式的路由表（為什麼沒選到 Qwen）", _cmd_route),
     Command("/mouse", "設定", "切換滑鼠滾輪（關閉才能用滑鼠框選複製）", _cmd_mouse),

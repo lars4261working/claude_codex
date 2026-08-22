@@ -597,7 +597,9 @@ class QwenBackend:
                 permission=str(cfg.get("qwen_permission") or "workspace-write"),
                 allow_network=_cfg_bool(cfg.get("qwen_allow_network"), False),
                 extra_denylist=[str(x) for x in (cfg.get("qwen_bash_denylist") or [])
-                                if isinstance(x, str)])
+                                if isinstance(x, str)],
+                extra_roots=[str(x) for x in (cfg.get("qwen_extra_roots") or [])
+                             if isinstance(x, str)])
         except (OSError, ValueError) as exc:
             return _fail(f"Qwen 無法建立工作區 {root}：{exc}", activities=activities)
 
@@ -624,7 +626,8 @@ class QwenBackend:
                 allow_network=workspace.allow_network,
                 tool_names=[spec.name for spec in specs],
                 extra=extra,
-                include_memory=_cfg_bool(cfg.get("qwen_project_memory"), True))
+                include_memory=_cfg_bool(cfg.get("qwen_project_memory"), True),
+                extra_roots=workspace.extra_roots)
         except OSError as exc:
             return _fail(f"Qwen 無法組系統提示詞：{exc}", activities=activities)
 

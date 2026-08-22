@@ -66,6 +66,9 @@ DEFAULTS = {
     "qwen_tool_names": [],
     # 專案自訂的指令黑名單（正規表示式，會疊在內建規則之上）
     "qwen_bash_denylist": [],
+    # 額外的**唯讀**根目錄。要問「另一個資料夾裡那份文件在說什麼」時很需要，
+    # 但只放寬讀取——寫入永遠只能在專案內。也可在對話中用 /scope 臨時加。
+    "qwen_extra_roots": [],
     # 是否把專案根的 CLAUDE.md / AGENTS.md / QWEN.md 載入系統提示詞
     "qwen_project_memory": True,
     # 一個回合最多幾輪「模型→工具→模型」；最後一輪會關掉工具逼出最終答案
@@ -106,6 +109,9 @@ DEFAULTS = {
     # 滑鼠滾輪捕捉。預設 false——開啟後終端機的左鍵會被程式吃掉，
     # 就無法用滑鼠框選複製了。要捲動可用 PgUp/PgDn，要複製可用 /copy。
     "tui_mouse": False,
+    # 啟動時先顯示「在哪個資料夾、用哪個 AI、要接哪個對話」的畫面。
+    # 設 false（或 ccb tui --no-splash）就沿用舊行為：直接載入最近的對話。
+    "tui_startup": True,
 
     # ccb chat「自動」模式的路由設定 --------------------------------
     # 分類用的模型（快又便宜；空字串 = 交給 claude CLI 預設）

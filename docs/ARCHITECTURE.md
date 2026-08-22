@@ -259,6 +259,50 @@ commands.py 的 handler          controller.request_view(kind, payload)
 處理，差別只在交接前言是「取出真正的使用者訊息保留」，`ccb-internal`
 是「整筆都不是真人講的話，直接丟棄」。
 
+### 啟動畫面：kind="startup" 浮層
+
+`ccb tui` 開啟時預設會先顯示一個浮層（`tui.py` 的 `open_startup()`），
+讓使用者動手之前先看到「在哪個資料夾、用哪個 AI、有哪些對話」。這個浮層
+跟 `Ctrl+P` / `Ctrl+K` / `Ctrl+L` 開的其他浮層共用同一套 `self.overlay` /
+`_draw_overlay()` 機制，只是多用到兩個既有機制原本沒用上的地方：
+
+- **`ov["head"]`**：`_draw_overlay()` 原本只畫「標題 + 可選項目清單」，
+  啟動畫面多帶一個 `head`（`controller.startup_info()` 產生的環境摘要
+  行清單），畫在標題與選項之間、用一條 `─` 分隔線隔開；目前只有
+  `kind="startup"` 會帶這個欄位，其餘浮層種類（`model`／`skills`／
+  `conv`／`info`）都不帶。
+- **對話區讓位**：`draw()` 平常會呼叫 `_draw_conversation()` 把訊息畫在
+  版面中段，但 `self.overlay["kind"] == "startup"` 時整段跳過——舊對話
+  從浮層兩側露出來會很亂，而且使用者這一刻還沒決定要不要接續它，讓
+  啟動畫面獨佔版面比較乾淨。
+
+要不要顯示由三處共同決定：`config.json` 的 `tui_startup`（預設
+`true`）驅動 `TuiController.show_startup`；`ccb tui --no-splash` 把
+`run_tui(project, splash=False)` 的 `splash` 參數釘死成 `False`；
+`_main()` 用 `ctl.show_startup if splash is None else splash`，讓命令列
+旗標蓋過 config、兩者都沒指定時才看 config 的值。
+
+### extra_roots：`/scope` 只放寬讀取，不放寬寫入
+
+`/scope`（`commands.py` 的 `_cmd_scope` → `controller.add_scope()`）把一個
+目錄加進 `TuiController.extra_roots`——只存在記憶體，不寫回
+`config.json`，所以只在本次工作階段生效；送出訊息時
+`controller._process()` 把它跟 `config.json` 的 `qwen_extra_roots` 一起
+放進這回合的選項，最終在 `backends.py` 建立 `Workspace` 時傳入
+`extra_roots=`（`Workspace.__init__` 只收下真正存在的目錄，壞路徑直接
+跳過，不會讓整個工具層掛掉）。
+
+真正放寬的地方在 `Workspace.resolve(..., for_write=...)`
+（`ccb/agent/sandbox.py`）：路徑先跟專案根 `self.root` 比對，在裡面就
+放行；不在裡面時，只有 `for_write=False`（讀取）才會再比對
+`self.extra_roots`，`for_write=True`（寫入）完全不看 extra_roots——
+所以額外範圍**只能讀，寫入永遠只能落在專案根**。這正是 `/scope` 與
+`/qperm full-access` 的關鍵差別：`full-access` 是把 `Workspace.level`
+拉到 `PERMISSION_LEVELS["full-access"]`，讓 `resolve()` 整段路徑邊界
+檢查直接跳過（`check_command()` 的危險指令黑名單也一併失效）；`/scope`
+完全不動權限等級，只是多給 `resolve()` 一份「讀取時可以放行的根目錄
+清單」。
+
 ## 本機 Qwen 的代理層
 
 Claude 與 Codex 各是「把 prompt 丟給一個本身就有完整 harness 的 CLI」——
