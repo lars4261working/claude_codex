@@ -155,7 +155,12 @@ def _replace_block(target: Path, begin: str, end: str, body: str) -> bool:
     if updated == content:
         return False
     try:
-        target.write_text(updated, encoding="utf-8")
+        if not updated.strip():
+            # 區塊清掉之後整個檔案就空了 → 這個檔案本來就只有 ccb 的區塊，
+            # 是我們自己建的。留一個空檔案在使用者的專案裡是垃圾。
+            target.unlink(missing_ok=True)
+        else:
+            target.write_text(updated, encoding="utf-8")
     except OSError:
         return False
     return True

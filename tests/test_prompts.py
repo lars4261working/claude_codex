@@ -131,15 +131,34 @@ class MemoryFileInjectionTest(unittest.TestCase):
         self.assertEqual(claude.count("<!-- ccb:prompt:begin -->"), 1,
                          "重複套用不該長出第二個區塊")
 
-    def test_turning_off_clears_the_block(self):
+    def test_turning_off_removes_a_file_ccb_created(self):
+        """檔案本來就只有 ccb 的區塊 → 清空後整個刪掉，不要留空殼在專案裡。"""
         prompts.write_profile(self.project, "乙", "取向內容")
         prompts.set_active(self.project, "乙")
         apply_prompt_profile(self.project, quiet=True)
+        target = self.project.root / "CLAUDE.md"
+        self.assertTrue(target.is_file())
+
         prompts.set_active(self.project, None)
         apply_prompt_profile(self.project, quiet=True)
-        claude = (self.project.root / "CLAUDE.md").read_text(encoding="utf-8")
-        self.assertNotIn("取向內容", claude)
-        self.assertNotIn("ccb:prompt", claude)
+        self.assertFalse(target.exists(),
+                         "只有 ccb 區塊的檔案清空後應該被刪掉，不留 1 byte 空檔")
+
+    def test_turning_off_keeps_files_with_other_content(self):
+        """使用者自己寫的內容絕不能因為清取向而消失。"""
+        target = self.project.root / "CLAUDE.md"
+        target.write_text("# 我自己寫的專案說明\n\n請照這個做。\n", encoding="utf-8")
+        prompts.write_profile(self.project, "丁", "取向內容")
+        prompts.set_active(self.project, "丁")
+        apply_prompt_profile(self.project, quiet=True)
+        prompts.set_active(self.project, None)
+        apply_prompt_profile(self.project, quiet=True)
+
+        self.assertTrue(target.is_file(), "有使用者內容的檔案不可被刪")
+        content = target.read_text(encoding="utf-8")
+        self.assertIn("我自己寫的專案說明", content)
+        self.assertNotIn("取向內容", content)
+        self.assertNotIn("ccb:prompt", content)
 
     def test_clearing_does_not_create_files(self):
         """沒有取向、也沒有記憶檔時，不該為了清空而生出空檔案。"""
@@ -311,6 +330,47 @@ class PromptCommandTest(unittest.TestCase):
         out = self.notices()
         self.assertIn("分類器", out)
         self.assertIn("整體取向", out)
+
+
+class RouteResetTest(unittest.TestCase):
+    """舊版寫下的 config.json 只有 backend/model，沒有 description/keywords。
+
+    那會讓分類器的提示詞變成「（未描述）」、關鍵字 fallback 全空——分類品質
+    直接掉下來，而且使用者完全不會發現（實際在使用者的專案裡遇到）。
+    """
+
+    def setUp(self):
+        self.project = _project()
+        self.project.update_config({"routes": {
+            "find_files": {"backend": "claude", "model": "sonnet"},
+            "general": {"backend": "claude", "model": ""},
+        }})
+
+    def test_stale_routes_lose_descriptions_and_keywords(self):
+        from ccb.chat.router import _routes, build_prompt
+        routes = _routes(self.project)
+        self.assertEqual(routes["find_files"]["description"], "")
+        self.assertEqual(routes["find_files"]["keywords"], [])
+        self.assertIn("（未描述）", build_prompt(routes, "訊息"))
+
+    def test_reset_restores_defaults(self):
+        import argparse
+        from ccb.cli import _cmd_route
+        args = argparse.Namespace(action="reset", value="")
+        self.assertEqual(_cmd_route(self.project, args), 0)
+        routes = self.project.config["routes"]
+        self.assertIn("local", routes, "還原後要有 local → Qwen")
+        self.assertEqual(routes["local"]["backend"], "qwen")
+        self.assertTrue(routes["find_files"]["description"])
+        self.assertTrue(routes["find_files"]["keywords"])
+        self.assertIn("bias_models", self.project.config)
+
+    def test_reset_keeps_other_settings(self):
+        import argparse
+        from ccb.cli import _cmd_route
+        self.project.update_config({"qwen_max_tokens": 999})
+        _cmd_route(self.project, argparse.Namespace(action="reset", value=""))
+        self.assertEqual(self.project.config["qwen_max_tokens"], 999)
 
 
 class SettingsOverlayTest(unittest.TestCase):

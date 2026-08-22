@@ -96,6 +96,22 @@ _PASTE_BEGIN = object()
 _PASTE_FINISH = object()
 
 
+def _clip_display(text: str, columns: int) -> str:
+    """依顯示寬度截字串（CJK 佔兩欄），截到就補省略號。"""
+    if columns <= 0:
+        return ""
+    if display_width(text) <= columns:
+        return text
+    out, width = "", 0
+    for ch in text:
+        w = display_width(ch)
+        if width + w > columns - 1:
+            break
+        out += ch
+        width += w
+    return out + "…"
+
+
 def _common_prefix(names: list[str]) -> str:
     if not names:
         return ""
@@ -188,9 +204,10 @@ class _View:
         in_y0 = rows - 3 - input_h
         sep1_y = in_y0 - 1
         self._draw_header(snap, cols)
-        # 啟動畫面要獨佔版面：舊對話從浮層兩側露出來會很亂，
-        # 而且這一刻使用者還沒決定要不要接續那個對話，先讓他看清楚選項。
-        if not (self.overlay and self.overlay["kind"] == "startup"):
+        # 啟動畫面與設定面板要獨佔版面：這兩個都是整頁的東西，讓對話從浮層
+        # 兩側露出來會糊成一片（實際回報過「看不出改了什麼」）。
+        # 模型/skill/對話清單那種小選單則維持疊在對話上，看得到脈絡比較好選。
+        if not (self.overlay and self.overlay["kind"] in ("startup", "settings")):
             self._draw_conversation(snap, 1, sep1_y - 1, cols)
         _addstr(self.stdscr, sep1_y, 0, "─" * cols, curses.A_DIM, cols)
         in_start = self._draw_input(snap, in_y0, input_rows, cur_row, input_h, cols)
@@ -214,12 +231,24 @@ class _View:
                 "qwen": "Qwen 本機"}[snap["mode"]]
         model = snap["model"] or ""
         tag = f"[{mode}{'·' + model if model else ''}]"
-        h = f" ccb tui · {tag} 📁 {snap['title']}"
         toast = self._toast()
+        trailer = ""
         if snap["busy"]:
-            h += f"   {'·✢✳✴✻✽✻✴✳'[self.frame % 9]} {snap['status'] or '處理中…'}"
+            trailer = f"{'·✢✳✴✻✽✻✴✳'[self.frame % 9]} {snap['status'] or '處理中…'}"
         elif toast:
-            h += f"   {toast}"
+            trailer = str(toast)
+        head = f" ccb tui · {tag} 📁 "
+        title = snap["title"]
+        if trailer:
+            # 提示訊息比標題重要——標題隨時看得到，提示只出現一次。
+            # 空間不夠時截標題，不要讓提示被擠出畫面外（實際發生過：
+            # 改了設定卻完全看不到任何回饋，以為沒生效）。
+            room = cols - display_width(head) - display_width(trailer) - 4
+            if room < 8:
+                trailer = _clip_display(trailer, max(10, cols - display_width(head) - 12))
+                room = cols - display_width(head) - display_width(trailer) - 4
+            title = _clip_display(title, max(6, room))
+        h = head + title + (f"   {trailer}" if trailer else "")
         _addstr(self.stdscr, 0, 0, h.ljust(cols), curses.A_REVERSE, cols)
 
     def _toast(self):

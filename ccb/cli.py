@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 
 from . import __version__, claude_source
-from .config import Project
+from .config import DEFAULTS, Project
 from .context import Handoff
 from .hooks import install_claude_stop_hook
 from .initproj import init_project
@@ -363,6 +363,14 @@ def _cmd_route(project: Project, args) -> int:
         ok(f"路由取向已設為 {value}（{_BIAS_HELP[value]}）")
         return 0
 
+    if action == "reset":
+        _auto_init(project)
+        project.update_config({"routes": DEFAULTS["routes"],
+                               "bias_models": DEFAULTS["bias_models"]})
+        ok("路由表已還原成目前版本的預設值（含 local → Qwen 與各類別的描述/關鍵字）")
+        info("你之前自訂的類別會被覆蓋；原本的值仍在 git 或備份裡的話可以手動貼回")
+        return 0
+
     if action == "classifier":
         value = (args.value or "").strip().lower()
         if value not in ("claude", "qwen", "keyword"):
@@ -389,8 +397,17 @@ def _cmd_route(project: Project, args) -> int:
               f"{route.get('description', '')}")
     if not reaches_qwen:
         warn("沒有任何類別會路由到 Qwen——自動模式下永遠不會用到本機模型")
+    # 舊版寫下的 config.json 只有 backend/model，沒有描述與關鍵字——
+    # 那會讓分類器的提示詞變成「（未描述）」，分類品質直接掉下來。
+    stale = [n for n, r in routes.items()
+             if isinstance(r, dict) and not r.get("description")]
+    if stale:
+        warn(f"這些類別沒有 description：{'、'.join(stale)}"
+             f"——分類器看不到說明，準度會下降")
+        info("用 ccb route reset 還原成目前版本的預設路由表（含描述與關鍵字）")
     print("\n用法：ccb route bias <balanced|local|quality|fast>")
     print("      ccb route classifier <claude|qwen|keyword>")
+    print("      ccb route reset          還原成預設路由表")
     print("      類別與關鍵字直接編輯 .ai-shared/config.json 的 routes")
     return 0
 
@@ -444,7 +461,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("route", help="檢視或調整「自動」模式的路由取向")
     p.add_argument("action", nargs="?", default="show",
-                   choices=["show", "bias", "classifier"], help="預設 show")
+                   choices=["show", "bias", "classifier", "reset"], help="預設 show")
     p.add_argument("value", nargs="?", default="", help="要設定的值")
 
     p = sub.add_parser("watch", help="背景輪詢自動同步（VSCode 工作流）")
