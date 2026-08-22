@@ -98,3 +98,46 @@
 `_routes()` 會逐項檢查：非物件的類別略過、未知 backend 退回 `claude`、
 `keywords` 非清單視為空。全部壞掉時給一個保底的 `general → claude`。
 `classify()` 對外承諾**永不拋例外**。
+
+## R-P10 · 網頁設定面板：只開白名單，且每個值都要驗
+
+`POST /api/settings` 是**唯一一條讓瀏覽器改 `config.json` 的路徑**，所以：
+
+1. **白名單**：只接受 `_ENUMS`（route_bias / router_backend / qwen_permission /
+   claude_permission / codex_sandbox）、`_BOOLS`（qwen_tools / qwen_allow_network /
+   qwen_project_memory）、`qwen_max_iterations`、`prompt_profile`。
+   其他 key 一律回 400。**不得**做成「把 body 直接 update 進 config」——
+   那等於讓網頁能改 `qwen_python`、`qwen_model_path` 這種**會被拿去執行**的路徑。
+2. **列舉值逐一比對**，數值夾在 1–40，`prompt_profile` 先確認讀得到才寫。
+3. 改 `prompt_profile` 時要順帶重寫記憶檔，並在回應訊息裡講出 R-P3 的時間差
+   （「Qwen 下一則就生效，Claude／Codex 要等它們開新 session」）。
+
+面板本身：側欄「＋ 新對話」下方的 `⚙ 設定` 按鈕開啟。改動即時套用（每個
+select 的 onchange 各發一次 PATCH），不做「儲存」按鈕——少一個會忘記按的步驟。
+成功／失敗訊息顯示在面板底部；`full-access` 與「允許網路」會顯示紅色警告。
+
+多分頁一致性：套用成功後 broadcast `settings_changed`，其他分頁若正開著面板就重抓。
+
+
+## R-P11 · 每個介面都要有「調得到」的入口，不是只看得到
+
+三個介面的設定入口：
+
+| 介面 | 入口 |
+|---|---|
+| CLI | `ccb prompt` / `ccb route` |
+| TUI | 啟動畫面的 `⚙ 調整設定…`，或隨時 `/settings`（`/set`、`/config`） |
+| 網頁 | 側欄「＋ 新對話」下方的 `⚙ 設定` 按鈕 |
+
+**這條規則是踩過兩次才補的。** 第一版只做了 CLI 與 TUI 指令，網頁完全沒有設定 UI；
+補完網頁之後，TUI 的啟動畫面雖然**顯示**了取向與權限，卻沒有任何地方可以**改**——
+使用者兩次都問「設定在哪裡」。
+
+推論：把狀態顯示出來會讓人想調它。**顯示了什麼，就要在同一個地方能調什麼。**
+
+TUI 浮層的互動：`↑↓` 選、**Enter 就地切到下一個值、不關閉**（調設定通常要連調好幾項）、
+Esc 關閉。權限／沙箱／滑鼠這類會影響當下工作階段的項目，除了寫設定檔也要立刻套用
+（例如切換滑鼠要同步改終端機的回報模式）。
+
+前後端的可調項目必須一致：`ChatServer._BOOLS` 白名單開了什麼，網頁面板與 TUI 清單
+就要有對應的控制項，否則會出現「API 改得了、介面上找不到」的落差。

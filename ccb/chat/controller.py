@@ -235,6 +235,114 @@ class TuiController:
         self.pending = None
         return text
 
+    # ------------------------------------------------------ 設定（可就地調整）
+
+    # (設定 key, 顯示名稱, 可選值)。值為 None 代表動態產生（取向清單）。
+    # 順序就是使用者最常調的順序。
+    _SETTINGS = (
+        ("prompt_profile", "AI 取向", None),
+        ("route_bias", "自動路由取向", ("balanced", "local", "quality", "fast")),
+        ("router_backend", "意圖分類器", ("claude", "qwen", "keyword")),
+        ("qwen_tools", "Qwen 工具", (True, False)),
+        ("qwen_permission", "Qwen 權限",
+         ("workspace-write", "read-only", "full-access")),
+        ("qwen_allow_network", "Qwen 網路", (False, True)),
+        ("qwen_project_memory", "Qwen 專案記憶", (True, False)),
+        ("claude_permission", "Claude 權限", tuple(_PERMISSIONS)),
+        ("codex_sandbox", "Codex 沙箱", tuple(_SANDBOXES)),
+        ("tui_mouse", "滑鼠滾輪", (False, True)),
+    )
+
+    _VALUE_LABEL = {
+        ("qwen_tools", True): "啟用（可讀檔改檔跑指令）",
+        ("qwen_tools", False): "關閉（純聊天）",
+        ("qwen_allow_network", True): "允許（離線保證失效）",
+        ("qwen_allow_network", False): "禁止（對話不出本機）",
+        ("tui_mouse", True): "開（無法框選複製）",
+        ("tui_mouse", False): "關（可框選複製）",
+        ("route_bias", "balanced"): "balanced（照路由表）",
+        ("route_bias", "local"): "local（盡量用本機 Qwen）",
+        ("route_bias", "quality"): "quality（用最強模型）",
+        ("route_bias", "fast"): "fast（用最省模型）",
+        ("router_backend", "claude"): "claude（準，每則打雲端）",
+        ("router_backend", "qwen"): "qwen（離線）",
+        ("router_backend", "keyword"): "keyword（不呼叫模型）",
+        ("qwen_permission", "full-access"): "full-access（⚠ 解除所有邊界）",
+        ("qwen_project_memory", True): "載入（讀 CLAUDE.md / AGENTS.md）",
+        ("qwen_project_memory", False): "不載入",
+    }
+
+    def _profile_choices(self) -> list[str]:
+        from .. import prompts
+        names = [""] + [p["name"] for p in prompts.list_profiles(self.project)]
+        for builtin in prompts.list_builtins():
+            if builtin["name"] not in names:
+                names.append(builtin["name"])
+        return names
+
+    def _setting_value(self, key: str):
+        """目前值。介面狀態（權限/沙箱/滑鼠）以 controller 為準，其餘讀設定。"""
+        if key == "claude_permission":
+            return self.permission
+        if key == "codex_sandbox":
+            return self.sandbox
+        if key == "qwen_permission":
+            return self.qwen_permission
+        if key == "tui_mouse":
+            return self.mouse_enabled
+        if key == "prompt_profile":
+            from .. import prompts
+            return prompts.active_name(self.project)
+        return self.project.config.get(key)
+
+    def settings_items(self) -> list[dict]:
+        """設定浮層的每一列：名稱、目前值、以及可切換的值。"""
+        items = []
+        for key, label, values in self._SETTINGS:
+            options = list(values) if values else self._profile_choices()
+            current = self._setting_value(key)
+            shown = self._VALUE_LABEL.get((key, current))
+            if shown is None:
+                shown = "（無）" if current in ("", None) else str(current)
+            items.append({"key": key, "label": label, "value": current,
+                          "options": options, "shown": shown})
+        return items
+
+    def cycle_setting(self, key: str) -> None:
+        """把某個設定切到下一個值並立刻套用。"""
+        spec = next((s for s in self._SETTINGS if s[0] == key), None)
+        if spec is None:
+            return
+        options = list(spec[2]) if spec[2] else self._profile_choices()
+        if not options:
+            return
+        current = self._setting_value(key)
+        try:
+            nxt = options[(options.index(current) + 1) % len(options)]
+        except ValueError:
+            nxt = options[0]
+
+        if key == "prompt_profile":
+            self.set_prompt_profile(nxt or "off")
+            return
+        if key == "claude_permission":
+            self.permission = nxt
+        elif key == "codex_sandbox":
+            self.sandbox = nxt
+        elif key == "qwen_permission":
+            self.qwen_permission = nxt
+        elif key == "tui_mouse":
+            self.mouse_enabled = nxt
+            self.request_view("mouse", nxt)
+        try:
+            self.project.update_config({key: nxt})
+        except OSError as exc:
+            self.notify(f"寫入設定失敗：{exc}")
+            return
+        label = self._VALUE_LABEL.get((key, nxt), str(nxt))
+        name = next(s[1] for s in self._SETTINGS if s[0] == key)
+        self.notify(f"{name}：{label}")
+
     def prompt_lines(self) -> list[str]:
         """/prompt 不帶參數時的清單。"""
         from .. import prompts
@@ -558,6 +666,7 @@ class TuiController:
                             "label": f"選擇其他對話…（還有 {len(others)} 個）"})
         choices.append({"action": "model",
                         "label": f"切換 AI…（目前：{self._mode_label()}）"})
+        choices.append({"action": "settings", "label": "⚙ 調整設定…"})
         return choices
 
     # ------------------------------------------------------ 壓縮 / 摘要

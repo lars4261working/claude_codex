@@ -223,6 +223,11 @@ def _cmd_scope(ctl, arg):
     ctl.add_scope(arg)
 
 
+def _cmd_settings(ctl, arg):
+    """開設定浮層。TUI 沒有滑鼠可點的按鈕，這就是「設定」的入口。"""
+    ctl.request_view("overlay", "settings")
+
+
 def _cmd_prompt(ctl, arg):
     """切換「取向」——也就是套在所有後端上的自訂提示詞設定檔。"""
     if not arg.strip():
@@ -352,6 +357,8 @@ COMMANDS: tuple[Command, ...] = (
     Command("/scope", "設定", "把專案外的目錄加進 Qwen 唯讀範圍", _cmd_scope,
             "[目錄|clear]"),
     Command("/tools", "設定", "本機 Qwen 的工具層狀態", _cmd_tools),
+    Command("/settings", "設定", "開設定面板（可就地調整所有選項）", _cmd_settings,
+            "", ("/set", "/config")),
     Command("/route", "設定", "自動模式的路由表（為什麼沒選到 Qwen）", _cmd_route),
     Command("/prompt", "設定", "切換 AI 的取向（自訂提示詞設定檔）", _cmd_prompt,
             "[名稱|off]"),

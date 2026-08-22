@@ -168,6 +168,41 @@ TUI 切換流的交接單位是「整個 session」；統一對話介面把交�
   `ccb sync` 收割時用 `markers.extract_chat_user_text()` 只取真正的使用者
   訊息，HANDOFF.md 不會被前言污染。
 
+### 設定面板：`/api/settings` 的白名單
+
+`GET /api/settings`（`ChatServer.settings()`）回傳面板需要的完整狀態；
+`POST /api/settings`（`ChatServer.update_settings()`）是**瀏覽器唯一能改到
+`config.json` 的路徑**，因此刻意不做成「把 request body 直接
+`dict.update()` 進 config」——那等於讓任何打得到這支 API 的請求（不只設定
+面板本身）能任意改寫 `qwen_python`、`qwen_model_path` 這類會被直接拿去
+`subprocess`/載入模型的路徑，一旦 `_origin_ok()` 的 Host/Origin 檢查被
+DNS rebinding 或惡意頁面繞過，等級就是任意程式碼執行。
+
+改成白名單逐一驗證：
+
+- **`_ENUMS`**（`route_bias` / `router_backend` / `qwen_permission` /
+  `claude_permission` / `codex_sandbox`）：值不在合法選項內直接拒絕，
+  錯誤訊息列出允許的選項。
+- **`_BOOLS`**（`qwen_tools` / `qwen_allow_network` / `qwen_project_memory`）：
+  一律 `bool()` 轉型，不接受其他型別溜進去。
+- **`qwen_max_iterations`**：`max(1, min(40, int(value)))` 夾在 1–40 之間，
+  轉型失敗直接回錯誤（不是靜默夾成邊界值）。
+- **`prompt_profile`**：非空值會先呼叫 `prompts.read_profile()` 驗證這個
+  設定檔真的存在，不存在就回錯誤，不會先寫進去再讓後面的環節失敗。
+- **白名單以外的任何 key**：一律回 400「不允許從網頁修改 {key}」，沒有
+  例外——之後新增其他 `qwen_*` 這類危險設定，也不會意外被這支 API 打開。
+
+`update_settings()` 成功後，若這次 patch 裡含 `prompt_profile`，會額外呼叫
+`apply_prompt_profile()` 把取向寫進 `CLAUDE.md`/`AGENTS.md`，回傳訊息會是
+跟 `ccb prompt use` 相同的時間差提醒（Qwen 下一則生效、Claude/Codex 要等
+新 session）。
+
+寫入成功後 `_handle_settings()` 會 `hub.broadcast({"type":
+"settings_changed"})`，沿用本節前面「SSE 廣播」用的同一條事件流。前端收到
+這個事件時，只有**目前正開著設定面板的分頁**會重新 `GET /api/settings`
+刷新顯示；沒開面板的分頁不受影響，下次打開時自然拿到最新值，不需要額外
+處理。
+
 ## 斜線指令與對話壓縮
 
 ### 為什麼指令集中在 commands.py 的註冊表

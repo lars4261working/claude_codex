@@ -313,5 +313,69 @@ class PromptCommandTest(unittest.TestCase):
         self.assertIn("整體取向", out)
 
 
+class SettingsOverlayTest(unittest.TestCase):
+    """TUI 的設定浮層：沒有滑鼠可點的按鈕，這就是「設定」的入口。"""
+
+    def setUp(self):
+        root = Path(tempfile.mkdtemp(prefix="ccb-setovl-"))
+        (root / ".ai-shared").mkdir()
+        self.ctl = TuiController(Project(root))
+
+    def test_items_cover_every_adjustable_setting(self):
+        keys = [i["key"] for i in self.ctl.settings_items()]
+        for expected in ("prompt_profile", "route_bias", "router_backend",
+                         "qwen_tools", "qwen_permission", "qwen_allow_network",
+                         "claude_permission", "codex_sandbox", "tui_mouse"):
+            self.assertIn(expected, keys)
+
+    def test_values_are_human_readable(self):
+        shown = {i["key"]: i["shown"] for i in self.ctl.settings_items()}
+        self.assertEqual(shown["prompt_profile"], "（無）")
+        self.assertIn("照路由表", shown["route_bias"])
+        self.assertIn("可框選", shown["tui_mouse"])
+
+    def test_cycle_advances_and_persists(self):
+        self.ctl.cycle_setting("route_bias")
+        self.assertEqual(self.ctl.project.config["route_bias"], "local")
+        self.ctl.cycle_setting("route_bias")
+        self.assertEqual(self.ctl.project.config["route_bias"], "quality")
+
+    def test_cycle_wraps_around(self):
+        for _ in range(4):
+            self.ctl.cycle_setting("route_bias")
+        self.assertEqual(self.ctl.project.config["route_bias"], "balanced")
+
+    def test_cycle_updates_live_controller_state_too(self):
+        """權限/沙箱/滑鼠是 controller 的即時狀態，不能只寫設定檔。"""
+        self.ctl.cycle_setting("qwen_permission")
+        self.assertEqual(self.ctl.qwen_permission,
+                         self.ctl.project.config["qwen_permission"])
+        before = self.ctl.mouse_enabled
+        self.ctl.cycle_setting("tui_mouse")
+        self.assertNotEqual(self.ctl.mouse_enabled, before)
+        self.assertIn("mouse", [k for k, _ in self.ctl.take_view_requests()],
+                      "切換滑鼠要通知檢視層去改終端機設定")
+
+    def test_cycle_prompt_profile_goes_through_builtins(self):
+        self.ctl.cycle_setting("prompt_profile")
+        self.assertTrue(prompts.active_name(self.ctl.project),
+                        "從「無」切下去應該選到第一個可用的取向")
+
+    def test_unknown_key_is_ignored(self):
+        self.ctl.cycle_setting("不存在的設定")   # 不得拋例外
+        self.assertEqual(self.ctl.take_notices(), [])
+
+    def test_settings_command_opens_overlay(self):
+        for alias in ("/settings", "/set", "/config"):
+            self.ctl.handle_input(alias)
+            kinds = [(k, v) for k, v in self.ctl.take_view_requests()]
+            self.assertIn(("overlay", "settings"), kinds, alias)
+
+    def test_startup_screen_offers_settings(self):
+        labels = [c["label"] for c in self.ctl.startup_choices()]
+        self.assertTrue(any("調整設定" in l for l in labels),
+                        "啟動畫面要有進入設定的入口")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -102,6 +102,51 @@
     max-width: min(360px, 100%); max-height: 420px; border-radius: 10px;
     border: 1px solid var(--border); cursor: zoom-in; background: var(--panel2);
   }
+  /* ---------- 設定面板 ---------- */
+  /* 跟「＋ 新對話」用同一組尺寸，兩顆按鈕在側欄上方成對出現。
+     不能用 width:100%——側欄是 flex column，那會撐出左右 12px 的留白。 */
+  #settingsBtn {
+    margin: 0 12px 12px; padding: 8px; border: 1px dashed var(--border);
+    border-radius: 8px; background: none; color: var(--text); cursor: pointer;
+    font-size: 14px;
+  }
+  #settingsBtn:hover { border-color: var(--accent); color: var(--accent); }
+  .mask {
+    position: fixed; inset: 0; background: rgba(0,0,0,.5); display: none;
+    align-items: center; justify-content: center; z-index: 50; padding: 20px;
+  }
+  .mask.on { display: flex; }
+  .modal {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    width: min(680px, 100%); max-height: 86vh; overflow: auto; padding: 18px 20px;
+  }
+  .modal h2 { margin: 0 0 4px; font-size: 17px; }
+  .modal .sub { color: var(--dim); font-size: 12.5px; margin-bottom: 14px; }
+  .modal fieldset {
+    border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
+    margin: 0 0 14px;
+  }
+  .modal legend { padding: 0 6px; font-size: 13px; color: var(--dim); }
+  .row { display: flex; align-items: center; gap: 10px; margin: 8px 0; flex-wrap: wrap; }
+  .row label { min-width: 96px; font-size: 13.5px; }
+  .row .note { color: var(--dim); font-size: 12px; flex-basis: 100%; margin: 0 0 0 106px; }
+  .modal select { min-width: 190px; }
+  .modal input[type=number] {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 8px; font-size: 13px; width: 80px;
+  }
+  .routeTable { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .routeTable td { padding: 3px 6px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  .routeTable td:first-child { color: var(--accent); white-space: nowrap; }
+  .routeTable td:nth-child(2) { white-space: nowrap; color: var(--dim); }
+  .modalFoot { display: flex; gap: 10px; align-items: center; }
+  .modalFoot .msg { color: var(--dim); font-size: 12.5px; flex: 1; }
+  .modalFoot button {
+    background: var(--accent); color: #fff; border: 0; border-radius: 8px;
+    padding: 7px 16px; cursor: pointer;
+  }
+  .warnLine { color: var(--err); font-size: 12.5px; margin-top: 6px; }
+
   select, input[type=text] {
     background: var(--panel2); color: var(--text); border: 1px solid var(--border);
     border-radius: 8px; padding: 6px 8px; font-size: 13px;
@@ -132,6 +177,7 @@
 <aside id="sidebar">
   <h1>ccb chat <small id="projectName"></small></h1>
   <button id="newBtn">＋ 新對話</button>
+  <button id="settingsBtn">⚙ 設定</button>
   <div id="convList"></div>
 </aside>
 
@@ -165,6 +211,111 @@
     </div>
   </div>
 </main>
+
+<div id="settingsMask" class="mask">
+  <div class="modal">
+    <h2>設定</h2>
+    <div class="sub">改動立刻寫進 <code>.ai-shared/config.json</code>，只影響這個資料夾。</div>
+
+    <fieldset>
+      <legend>AI 取向</legend>
+      <div class="row">
+        <label for="setProfile">提示詞設定檔</label>
+        <select id="setProfile"></select>
+      </div>
+      <div class="row"><div class="note" id="profileNote"></div></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>自動路由（「自動」模式才會用到）</legend>
+      <div class="row">
+        <label for="setBias">整體取向</label>
+        <select id="setBias">
+          <option value="balanced">照路由表（預設）</option>
+          <option value="local">盡量用本機 Qwen</option>
+          <option value="quality">維持後端，用最強模型</option>
+          <option value="fast">維持後端，用最省模型</option>
+        </select>
+      </div>
+      <div class="row"><div class="note" id="biasNote"></div></div>
+      <div class="row">
+        <label for="setRouter">意圖分類器</label>
+        <select id="setRouter">
+          <option value="claude">Claude（準，每則打一次雲端）</option>
+          <option value="qwen">本機 Qwen（離線，服務沒載入會退回關鍵字）</option>
+          <option value="keyword">只用關鍵字（不呼叫模型，最省）</option>
+        </select>
+      </div>
+      <div class="row"><div class="note">類別、描述與關鍵字請直接編輯 config.json 的 <code>routes</code>；加一個 key 就會多一個類別。</div></div>
+      <table class="routeTable" id="routeTable"></table>
+      <div class="warnLine" id="routeWarn" style="display:none"></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>本機 Qwen 的工具層</legend>
+      <div class="row">
+        <label for="setTools">工具</label>
+        <select id="setTools">
+          <option value="on">啟用（可讀檔、改檔、跑指令）</option>
+          <option value="off">關閉（純聊天）</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="setQperm">權限</label>
+        <select id="setQperm">
+          <option value="read-only">唯讀</option>
+          <option value="workspace-write">可在專案內寫檔與執行指令</option>
+          <option value="full-access">完全存取（解除路徑邊界與危險指令攔截）</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="setNet">網路</label>
+        <select id="setNet">
+          <option value="off">禁止（對話不離開這台電腦）</option>
+          <option value="on">允許（curl / git clone 等可執行）</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="setMemory">專案記憶</label>
+        <select id="setMemory">
+          <option value="on">載入（讀專案的 CLAUDE.md / AGENTS.md / QWEN.md）</option>
+          <option value="off">不載入</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="setIters">每回合上限</label>
+        <input id="setIters" type="number" min="1" max="40"> 輪
+      </div>
+      <div class="warnLine" id="qwenWarn" style="display:none"></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Claude / Codex 的預設權限</legend>
+      <div class="row">
+        <label for="setClaudePerm">Claude</label>
+        <select id="setClaudePerm">
+          <option value="default">唯讀（預設權限）</option>
+          <option value="acceptEdits">可編輯檔案</option>
+          <option value="bypassPermissions">全自動（略過確認）</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="setSandbox">Codex</label>
+        <select id="setSandbox">
+          <option value="read-only">唯讀沙箱</option>
+          <option value="workspace-write">可寫入工作區</option>
+          <option value="danger-full-access">完全存取（危險）</option>
+        </select>
+      </div>
+      <div class="row"><div class="note">這是**預設值**；下方輸入列的選單可以就單次對話覆寫它。</div></div>
+    </fieldset>
+
+    <div class="modalFoot">
+      <span class="msg" id="settingsMsg"></span>
+      <button id="settingsClose">關閉</button>
+    </div>
+  </div>
+</div>
 
 <script>
 "use strict";
@@ -419,6 +570,12 @@ function connectSSE() {
       if (!busy) api("/api/state").then(renderState);
       return;
     }
+    if (ev.type === "settings_changed") {
+      // 別的分頁改了設定：面板開著就同步，關著的話下次開會重抓
+      if ($("settingsMask").classList.contains("on"))
+        api("/api/settings").then(renderSettings);
+      return;
+    }
     if (ev.conv && ev.conv !== currentId) return;  // 不是這個畫面的對話
     if (ev.type === "user_message") {
       // 自己這個分頁剛送出的訊息也由此事件統一渲染
@@ -483,6 +640,95 @@ $("textInput").addEventListener("input", function () {
 });
 
 // ---------------- 啟動 ----------------
+
+// ---------------- 設定面板 ----------------
+const BIAS_NOTE = {
+  balanced: "依訊息內容照路由表決定。",
+  local: "除了生圖（本機做不到），一律交給本機 Qwen——省 Max 額度、內容不出這台電腦。",
+  quality: "路由決定的後端不變，只把模型換成最強的那個。",
+  fast: "路由決定的後端不變，只把模型換成最快最省的那個。",
+};
+
+function renderSettings(s) {
+  // 取向
+  const sel = $("setProfile");
+  sel.innerHTML = '<option value="">（不套用，各後端維持預設取向）</option>' +
+    (s.profiles || []).map(p =>
+      `<option value="${esc(p.name)}">${esc(p.name)}${p.builtin ? "（內建）" : ""} — ${esc(p.title)}</option>`
+    ).join("");
+  sel.value = s.prompt_profile || "";
+  $("profileNote").textContent = s.prompt_profile
+    ? "Qwen 下一則訊息就生效；Claude／Codex 是寫進 CLAUDE.md／AGENTS.md，要等它們開新 session 才讀得到。"
+    : "把取向寫成 .ai-shared/prompts/*.md，或用 ccb prompt import 匯入你自己的。";
+
+  // 路由
+  $("setBias").value = s.route_bias || "balanced";
+  $("biasNote").textContent = BIAS_NOTE[s.route_bias] || "";
+  $("setRouter").value = s.router_backend || "claude";
+  const routes = s.routes || {};
+  $("routeTable").innerHTML = Object.entries(routes).map(([name, r]) =>
+    `<tr><td>${esc(name)}</td><td>${esc(r.backend)}${r.model ? "·" + esc(r.model) : ""}</td>` +
+    `<td>${esc(r.description || "")}</td></tr>`).join("");
+  const reachesQwen = Object.values(routes).some(r => r.backend === "qwen");
+  const warn = $("routeWarn");
+  warn.style.display = reachesQwen ? "none" : "block";
+  warn.textContent = "⚠ 沒有任何類別會路由到 Qwen——「自動」模式下永遠不會用到本機模型。";
+
+  // Qwen 工具層
+  $("setTools").value = s.qwen_tools ? "on" : "off";
+  $("setQperm").value = s.qwen_permission || "workspace-write";
+  $("setNet").value = s.qwen_allow_network ? "on" : "off";
+  $("setMemory").value = s.qwen_project_memory ? "on" : "off";
+  $("setIters").value = s.qwen_max_iterations || 12;
+  const qwarn = [];
+  if (s.qwen_permission === "full-access")
+    qwarn.push("⚠ full-access：路徑邊界與危險指令攔截全部解除，等同把 shell 交給模型。");
+  if (s.qwen_allow_network)
+    qwarn.push("⚠ 已允許網路：「對話不離開這台電腦」的保證不再成立。");
+  $("qwenWarn").style.display = qwarn.length ? "block" : "none";
+  $("qwenWarn").innerHTML = qwarn.map(esc).join("<br>");
+
+  // Claude / Codex 預設權限（同步到下方輸入列的選單）
+  $("setClaudePerm").value = s.claude_permission || "acceptEdits";
+  $("setSandbox").value = s.codex_sandbox || "workspace-write";
+  $("permSelect").value = s.claude_permission || "acceptEdits";
+  $("sandboxSelect").value = s.codex_sandbox || "workspace-write";
+}
+
+async function applySetting(patch) {
+  const msg = $("settingsMsg");
+  msg.textContent = "套用中…";
+  const res = await api("/api/settings", patch);
+  if (res.error) { msg.textContent = "✕ " + res.error; return; }
+  msg.textContent = "✓ " + (res.message || "已套用");
+  if (res.settings) renderSettings(res.settings);
+}
+
+async function openSettings() {
+  $("settingsMsg").textContent = "";
+  renderSettings(await api("/api/settings"));
+  $("settingsMask").classList.add("on");
+}
+function closeSettings() { $("settingsMask").classList.remove("on"); }
+
+$("settingsBtn").onclick = openSettings;
+$("settingsClose").onclick = closeSettings;
+$("settingsMask").onclick = (e) => { if (e.target.id === "settingsMask") closeSettings(); };
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && $("settingsMask").classList.contains("on")) closeSettings();
+});
+
+$("setProfile").onchange = (e) => applySetting({ prompt_profile: e.target.value });
+$("setBias").onchange = (e) => applySetting({ route_bias: e.target.value });
+$("setRouter").onchange = (e) => applySetting({ router_backend: e.target.value });
+$("setTools").onchange = (e) => applySetting({ qwen_tools: e.target.value === "on" });
+$("setQperm").onchange = (e) => applySetting({ qwen_permission: e.target.value });
+$("setNet").onchange = (e) => applySetting({ qwen_allow_network: e.target.value === "on" });
+$("setMemory").onchange = (e) => applySetting({ qwen_project_memory: e.target.value === "on" });
+$("setIters").onchange = (e) => applySetting({ qwen_max_iterations: e.target.value });
+$("setClaudePerm").onchange = (e) => applySetting({ claude_permission: e.target.value });
+$("setSandbox").onchange = (e) => applySetting({ codex_sandbox: e.target.value });
+
 setBackend(backend);          // 實際值由 renderState 依對話記錄恢復
 api("/api/state").then(renderState);
 connectSSE();

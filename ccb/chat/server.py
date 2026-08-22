@@ -6,6 +6,8 @@ API：
     GET  /                靜態頁（static/index.html）
     GET  /api/state       對話清單 + 目前對話 + 忙碌狀態 + 預設模型
     GET  /api/events      SSE 事件流（delta / activity / assistant_done…）
+    GET  /api/settings    設定面板需要的完整狀態
+    POST /api/settings    套用設定變更（只接受白名單內的 key）
     POST /api/send        {text, backend, model, permission, sandbox}
     POST /api/stop        停止進行中的回覆
     POST /api/new         開新對話
@@ -74,6 +76,88 @@ class ChatServer:
         }
 
     # ------------------------------------------------------------ SSE
+
+    # ------------------------------------------------------------ 設定
+
+    # 網頁只允許改這些 key，而且每個都要通過驗證。
+    # 不做成「把 body 直接寫進 config.json」是因為那等於讓瀏覽器任意改設定，
+    # 包括 qwen_python 這種會被拿去執行的路徑。
+    _ENUMS = {
+        "route_bias": ("balanced", "local", "quality", "fast"),
+        "router_backend": ("claude", "qwen", "keyword"),
+        "qwen_permission": ("read-only", "workspace-write", "full-access"),
+        "claude_permission": ("default", "acceptEdits", "bypassPermissions"),
+        "codex_sandbox": ("read-only", "workspace-write", "danger-full-access"),
+    }
+    _BOOLS = ("qwen_tools", "qwen_allow_network", "qwen_project_memory")
+
+    def settings(self) -> dict:
+        """給設定面板的完整狀態。"""
+        from .. import prompts
+        cfg = self.project.config
+        profiles = [{"name": p["name"], "title": p["title"], "builtin": False}
+                    for p in prompts.list_profiles(self.project)]
+        known = {p["name"] for p in profiles}
+        profiles += [{"name": b["name"], "title": b["title"], "builtin": True}
+                     for b in prompts.list_builtins() if b["name"] not in known]
+        routes = {}
+        for name, route in (cfg.get("routes") or {}).items():
+            if isinstance(route, dict):
+                routes[name] = {"backend": route.get("backend", "claude"),
+                                "model": route.get("model", ""),
+                                "description": route.get("description", "")}
+        data = {"prompt_profile": prompts.active_name(self.project),
+                "profiles": profiles, "routes": routes,
+                "router_model": cfg.get("router_model", "haiku"),
+                "qwen_max_iterations": cfg.get("qwen_max_iterations", 12)}
+        for key in list(self._ENUMS) + list(self._BOOLS):
+            data[key] = cfg.get(key)
+        return data
+
+    def update_settings(self, patch: dict) -> tuple[bool, str]:
+        """套用設定變更。回傳 (成功, 訊息)。"""
+        from .. import prompts
+        from ..initproj import apply_prompt_profile
+
+        clean: dict = {}
+        for key, value in (patch or {}).items():
+            if key in self._ENUMS:
+                if value not in self._ENUMS[key]:
+                    return False, f"{key} 只能是：{'、'.join(self._ENUMS[key])}"
+                clean[key] = value
+            elif key in self._BOOLS:
+                clean[key] = bool(value)
+            elif key == "qwen_max_iterations":
+                try:
+                    clean[key] = max(1, min(40, int(value)))
+                except (TypeError, ValueError):
+                    return False, "qwen_max_iterations 必須是整數"
+            elif key == "prompt_profile":
+                name = str(value or "").strip()
+                if name:
+                    try:
+                        prompts.read_profile(self.project, name)
+                    except prompts.PromptError as exc:
+                        return False, str(exc)
+                clean[key] = name
+            else:
+                return False, f"不允許從網頁修改 {key}"
+        if not clean:
+            return False, "沒有可套用的設定"
+
+        try:
+            self.project.update_config(clean)
+        except OSError as exc:
+            return False, f"寫入設定失敗：{exc}"
+        note = "已套用"
+        if "prompt_profile" in clean:
+            try:
+                apply_prompt_profile(self.project, quiet=True)
+            except OSError:
+                pass
+            note = ("已切換取向——Qwen 下一則就生效，"
+                    "Claude／Codex 要等它們開新 session 才讀得到")
+        return True, note
 
     def broadcast(self, event: dict) -> None:
         payload = json.dumps(event, ensure_ascii=False)
@@ -212,6 +296,8 @@ def serve(project: Project, port: int = 8765, open_browser: bool = True) -> None
                 self.wfile.write(body)
             elif self.path == "/api/state":
                 self._json(hub.state())
+            elif self.path == "/api/settings":
+                self._json(hub.settings())
             elif self.path == "/api/events":
                 self._serve_sse()
             elif self.path.startswith("/api/image?"):
@@ -263,6 +349,8 @@ def serve(project: Project, port: int = 8765, open_browser: bool = True) -> None
             body = self._read_body()
             if self.path == "/api/send":
                 self._handle_send(body)
+            elif self.path == "/api/settings":
+                self._handle_settings(body)
             elif self.path == "/api/stop":
                 hub.stop_current()
                 self._json({"ok": True})
@@ -294,6 +382,13 @@ def serve(project: Project, port: int = 8765, open_browser: bool = True) -> None
                         hub.conv = hub._load_latest_or_new()
             hub.broadcast({"type": "conv_changed"})   # 其他分頁重新同步
             self._json(hub.state())
+
+        def _handle_settings(self, body: dict) -> None:
+            done, message = hub.update_settings(body)
+            if not done:
+                return self._json({"error": message}, 400)
+            hub.broadcast({"type": "settings_changed"})
+            self._json({"ok": True, "message": message, "settings": hub.settings()})
 
         def _handle_send(self, body: dict) -> None:
             text = str(body.get("text", "")).strip()

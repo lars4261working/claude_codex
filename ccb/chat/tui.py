@@ -312,7 +312,8 @@ class _View:
                   "skills": "選擇 skill（↑↓，Enter 套用，Esc 取消）",
                   "conv": "對話（↑↓，Enter 開啟，d 刪除，Esc 取消）",
                   "info": "說明（任意鍵關閉）",
-                  "startup": "ccb tui（↑↓ 選，Enter 確定，Esc 直接開始）"}
+                  "startup": "ccb tui（↑↓ 選，Enter 確定，Esc 直接開始）",
+                  "settings": "設定（↑↓ 選，Enter 切換下一個值，Esc 關閉）"}
         items = ov["items"]
         head = ov.get("head") or []          # 選項上方的環境摘要（啟動畫面用）
         box_w = min(cols - 4, 78)
@@ -359,6 +360,8 @@ class _View:
             return f"{item['name']}{d}"
         if kind == "startup":
             return item["label"]
+        if kind == "settings":
+            return f"{item['label']}　{item['shown']}"
         if kind == "conv":
             if item.get("__new__"):
                 return "＋ 新對話"
@@ -603,6 +606,8 @@ class _View:
                 if payload == "help":
                     self.overlay = {"kind": "info", "items": self.ctl.help_lines(),
                                     "sel": 0, "scroll": 0}
+                elif payload == "settings":
+                    self.open_settings()
                 else:
                     self._open_overlay(str(payload))
             elif kind == "input":
@@ -617,6 +622,14 @@ class _View:
         self.dirty.set()
 
     # ------------------------------------------------ 選單輸入
+    def open_settings(self) -> None:
+        """設定浮層。Enter 就地切到下一個值、不關閉——調設定通常要連調好幾項。"""
+        self.overlay = {"kind": "settings", "items": self.ctl.settings_items(),
+                        "sel": 0, "scroll": 0,
+                        "head": ["改動立刻套用並寫進 .ai-shared/config.json，"
+                                 "只影響這個資料夾"]}
+        self.dirty.set()
+
     def open_startup(self) -> None:
         """啟動畫面：先讓人看清楚「在哪個資料夾、用哪個 AI、要接哪個對話」。
 
@@ -667,6 +680,14 @@ class _View:
         ov = self.overlay
         item = ov["items"][ov["sel"]]
         kind = ov["kind"]
+        if kind == "settings":
+            # 不關閉：調設定通常要連調好幾項，每次都重開很煩
+            self.ctl.cycle_setting(item["key"])
+            self._apply_view_requests()          # 例如滑鼠回報要立刻切換
+            ov["items"] = self.ctl.settings_items()
+            self.overlay = ov
+            self.dirty.set()
+            return
         self.overlay = None
         if kind == "model":
             self.ctl.apply_choice(item["mode"], item["model"])
@@ -689,6 +710,8 @@ class _View:
                 self._open_overlay("conv")
             elif action == "model":
                 self._open_overlay("model")
+            elif action == "settings":
+                self.open_settings()
             elif action == "resume" and item.get("id") != self.ctl.conv.id:
                 self.ctl.select_conversation(item["id"])
                 self.scroll_off = 0

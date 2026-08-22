@@ -237,5 +237,80 @@ class ServerTest(unittest.TestCase):
                                  "delta", "activity", "assistant_done"])
 
 
+class SettingsApiTest(unittest.TestCase):
+    """網頁設定面板的 API。
+
+    重點在**白名單**：這是唯一一條讓瀏覽器改 config.json 的路徑，
+    放行任意 key 等於讓網頁能改 qwen_python 這種會被拿去執行的路徑。
+    """
+
+    def setUp(self):
+        self.base, hub = start_server({
+            "claude": make_fake(), "codex": make_fake(), "qwen": make_fake(),
+        })
+        self.root = hub.project.root
+
+    def post(self, body):
+        """送設定並回傳 JSON——**不因非 2xx 拋例外**，因為這裡要驗的正是錯誤回應。"""
+        req = urllib.request.Request(
+            self.base + "/api/settings", data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as res:
+                return json.loads(res.read().decode())
+        except urllib.error.HTTPError as exc:
+            return json.loads(exc.read().decode())
+
+    def test_get_returns_current_settings_and_profiles(self):
+        data = api(self.base, "/api/settings")
+        self.assertIn("prompt_profile", data)
+        self.assertIn("route_bias", data)
+        self.assertIn("routes", data)
+        names = [p["name"] for p in data["profiles"]]
+        self.assertIn("簡潔", names, "內建範例要出現在可選清單裡")
+        self.assertTrue(all(p["builtin"] for p in data["profiles"]))
+
+    def test_apply_valid_setting_persists(self):
+        res = self.post({"route_bias": "local"})
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(res["settings"]["route_bias"], "local")
+        self.assertEqual(api(self.base, "/api/settings")["route_bias"], "local")
+
+    def test_prompt_profile_writes_memory_files(self):
+        res = self.post({"prompt_profile": "嚴謹"})
+        self.assertTrue(res.get("ok"), res)
+        self.assertIn("新 session", res["message"], "時間差一定要講出來")
+        self.assertIn("ccb:prompt", (self.root / "CLAUDE.md").read_text(encoding="utf-8"))
+
+    def test_rejects_value_outside_enum(self):
+        res = self.post({"route_bias": "亂寫"})
+        self.assertIn("只能是", res.get("error", ""))
+        self.assertEqual(api(self.base, "/api/settings")["route_bias"], "balanced")
+
+    def test_rejects_keys_outside_whitelist(self):
+        """qwen_python 會被拿去執行——絕不能讓網頁改。"""
+        for key, value in (("qwen_python", "/tmp/evil"),
+                           ("qwen_model_path", "/tmp/x"),
+                           ("qwen_bash_denylist", [])):
+            res = self.post({key: value})
+            self.assertIn("不允許", res.get("error", ""), key)
+
+    def test_rejects_unknown_prompt_profile(self):
+        res = self.post({"prompt_profile": "沒有這個取向"})
+        self.assertIn("找不到", res.get("error", ""))
+
+    def test_iterations_are_clamped(self):
+        self.assertEqual(
+            self.post({"qwen_max_iterations": 999})["settings"]["qwen_max_iterations"],
+            40)
+        self.assertEqual(
+            self.post({"qwen_max_iterations": 0})["settings"]["qwen_max_iterations"],
+            1)
+        self.assertIn("整數", self.post({"qwen_max_iterations": "abc"}).get("error", ""))
+
+    def test_empty_patch_is_rejected(self):
+        self.assertIn("沒有可套用", self.post({}).get("error", ""))
+
+
 if __name__ == "__main__":
     unittest.main()
