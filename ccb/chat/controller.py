@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from pathlib import Path
@@ -153,15 +154,44 @@ class TuiController:
 
     # ------------------------------------------------------------ 輸入處理
 
+    # 指令名裡不會有第二個斜線，也不會有點；路徑兩者都有。
+    _PATHISH = re.compile(r"[/.]")
+
     def handle_input(self, line: str) -> None:
         """一行輸入：斜線指令或送出訊息。"""
         line = line.strip()
         if not line:
             return
-        if line.startswith("/"):
+        if self._looks_like_command(line):
             self._handle_command(line)
         else:
             self.submit(line)
+
+    def _looks_like_command(self, line: str) -> bool:
+        """開頭是 / 不代表是指令——macOS 的絕對路徑也是。
+
+        把圖片拖進終端機貼進來的是 `/Users/lars/…/圖.png`，舊版直接當指令送去
+        dispatch，回一句「未知指令」就沒了：訊息根本沒送到任何後端，三個 AI
+        看起來都「不理人」（實際回報：「我不能丟圖片上去給他分析了」）。
+
+        所以兩道關卡：名字不像指令就是訊息；像指令但不認得、而且那個路徑真的
+        存在（例如根目錄下的 `/tmp`），也當訊息送出去。
+        """
+        if not line.startswith("/"):
+            return False
+        name = line.split(maxsplit=1)[0]
+        if self._PATHISH.search(name[1:]):
+            return False
+        # 沒有斜線也沒有點、但真的是一個存在的路徑（例如 /tmp）：也當訊息。
+        # 反過來，`/沒有這個指令` 兩關都不中，仍然走 dispatch 去給錯字建議——
+        # 修正不可以把「打錯指令」一起吞掉，那會變成默默把指令送給 AI。
+        if commands_mod.find(name) is None:
+            try:
+                if Path(line).expanduser().exists():
+                    return False
+            except (OSError, ValueError):
+                pass
+        return True
 
     def _handle_command(self, line: str) -> None:
         commands_mod.dispatch(self, line)
@@ -515,8 +545,8 @@ class TuiController:
     def toggle_mouse(self) -> None:
         self.mouse_enabled = not self.mouse_enabled
         self.request_view("mouse", self.mouse_enabled)
-        self.notify("滑鼠已開啟——滾輪可捲動、思考摘要可點開；此時無法框選，"
-                    "要複製請用 /copy，或按住 Option/Fn/Shift 繞過"
+        self.notify("滑鼠已開啟——滾輪可捲動、思考摘要點一下就展開；"
+                    "此時無法框選，要複製請用 /copy，或按住 Option/Fn/Shift 繞過"
                     if self.mouse_enabled else
                     "滑鼠已關閉——現在可以正常框選複製了"
                     "（捲動用 PgUp/PgDn，思考用 /think 展開）")

@@ -337,15 +337,19 @@ class ExportMarkdownTest(unittest.TestCase):
 # ------------------------------------------------------------------ 7. /mouse 與 /qperm
 
 class ToggleCommandsTest(unittest.TestCase):
+    def test_mouse_is_on_by_default(self):
+        """點一下就能展開思考，不該還要先想到去打 /mouse。"""
+        self.assertTrue(make_controller().mouse_enabled)
+
     def test_mouse_toggle_flips_state_and_emits_view_request(self):
         ctl = make_controller()
-        self.assertFalse(ctl.mouse_enabled)
-        ctl.handle_input("/mouse")
         self.assertTrue(ctl.mouse_enabled)
-        self.assertIn(("mouse", True), ctl.take_view_requests())
         ctl.handle_input("/mouse")
         self.assertFalse(ctl.mouse_enabled)
         self.assertIn(("mouse", False), ctl.take_view_requests())
+        ctl.handle_input("/mouse")
+        self.assertTrue(ctl.mouse_enabled)
+        self.assertIn(("mouse", True), ctl.take_view_requests())
 
     def test_qwen_permission_cycles_through_three_states(self):
         """循環順序刻意從預設值開始先往「更安全」的 read-only 走，
@@ -387,6 +391,55 @@ class ContextRouteTest(unittest.TestCase):
             ensure_ascii=False), encoding="utf-8")
         ctl.handle_input("/route")
         self.assertIn("沒有任何類別會路由到 Qwen", "\n".join(ctl.notices))
+
+
+class SlashPathTest(unittest.TestCase):
+    """開頭是 / 不代表是指令——macOS 的絕對路徑也是。
+
+    實際回報：「我不能丟圖片上去給他分析了，不論是 claude codex 還是 qwen
+    他都不會理我」。把圖片拖進終端機貼進來的是 `/Users/lars/…/圖.png`，
+    舊版當成指令送去 dispatch，回一句「未知指令」就結束——訊息連後端都沒到。
+    """
+
+    def setUp(self):
+        self.ctl = make_controller()
+        self.sent = []
+        self.ctl.submit = lambda text: self.sent.append(text) or True
+
+    def test_absolute_path_is_sent_as_a_message(self):
+        self.ctl.handle_input("/Users/lars/Desktop/圖.png 這張在說什麼？")
+        self.assertEqual(self.sent, ["/Users/lars/Desktop/圖.png 這張在說什麼？"])
+        self.assertEqual(self.ctl.notices, [], "不可以回未知指令")
+
+    def test_dragged_path_with_escaped_space_is_a_message(self):
+        self.ctl.handle_input("/Users/lars/my\\ 圖.png")
+        self.assertEqual(len(self.sent), 1)
+
+    def test_real_commands_still_dispatch(self):
+        self.ctl.handle_input("/think")
+        self.assertEqual(self.sent, [])
+        self.assertTrue(self.ctl.expand_thinking)
+
+    def test_existing_top_level_path_is_a_message_not_an_unknown_command(self):
+        """`/tmp` 長得像指令名，但它是一個真的存在的路徑。"""
+        self.ctl.handle_input("/tmp")
+        self.assertEqual(self.sent, ["/tmp"])
+
+    def test_genuine_typo_still_gets_a_suggestion(self):
+        """修正不能把「打錯指令」也一起吞掉。"""
+        self.ctl.handle_input("/thnk")
+        self.assertEqual(self.sent, [])
+        self.assertTrue(any("未知指令" in n for n in self.ctl.notices))
+
+    def test_non_ascii_slash_input_is_still_an_unknown_command(self):
+        """沒有斜線也沒有點、也不是存在的路徑 → 就是打錯的指令。"""
+        self.ctl.handle_input("/沒有這個指令")
+        self.assertEqual(self.sent, [])
+        self.assertTrue(any("未知指令" in n for n in self.ctl.notices))
+
+    def test_relative_path_with_a_dot_is_a_message(self):
+        self.ctl.handle_input("/圖.png")
+        self.assertEqual(self.sent, ["/圖.png"])
 
 
 if __name__ == "__main__":

@@ -421,7 +421,7 @@ class SettingsOverlayTest(unittest.TestCase):
         shown = {i["key"]: i["shown"] for i in self.ctl.settings_items()}
         self.assertEqual(shown["prompt_profile"], "（無）")
         self.assertIn("照路由表", shown["route_bias"])
-        self.assertIn("可框選", shown["tui_mouse"])
+        self.assertIn("點開思考", shown["tui_mouse"])
 
     def test_cycle_advances_and_persists(self):
         self.ctl.cycle_setting("route_bias")
