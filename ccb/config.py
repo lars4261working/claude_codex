@@ -88,6 +88,9 @@ DEFAULTS = {
     "qwen_tool_output_chars": 20000,
     # 一個回合所有工具結果加總的字元預算
     "qwen_tool_budget_chars": 120000,
+    # 一個回合內、每次送給模型的訊息總量上限（字元）。超過就把較早的工具結果
+    # 內容清掉。每輪都會重送整串訊息，不管的話 token 與記憶體都是 O(n²)。
+    "qwen_context_chars": 80000,
     # run_bash 的預設逾時秒數（模型可在參數裡調低，上限 600）
     "qwen_bash_timeout": 120,
 

@@ -111,6 +111,9 @@ class TuiController:
         # /scope 加的臨時唯讀範圍（只影響本次工作階段，不寫回 config.json）
         self.extra_roots: list[str] = []
         self.view_requests: list[tuple[str, object]] = []
+        # 思考預設收合：開了思考模式的話 Qwen 會吐幾十上百行，
+        # 全部展開會把前面的對話整個推出畫面。
+        self.expand_thinking = False
         self.busy = False
         self.busy_lock = threading.Lock()
         self.control = TurnControl()
@@ -467,6 +470,11 @@ class TuiController:
             note += "（⚠ 路徑邊界與危險指令攔截全部解除）"
         self.notify(note)
 
+    def toggle_thinking(self) -> None:
+        self.expand_thinking = not self.expand_thinking
+        self.notify("思考內容已展開（再按一次收合）" if self.expand_thinking
+                    else "思考內容已收合成一行")
+
     def toggle_mouse(self) -> None:
         self.mouse_enabled = not self.mouse_enabled
         self.request_view("mouse", self.mouse_enabled)
@@ -799,6 +807,7 @@ class TuiController:
                               {"permission": self.permission,
                                "sandbox": self.sandbox,
                                "qwen_permission": self.qwen_permission,
+            "expand_thinking": self.expand_thinking,
                                "qwen_extra_roots": list(self.extra_roots)},
                               self._emit, self.control)
             self._accumulate_usage(result)
@@ -1021,6 +1030,7 @@ class TuiController:
                              if (self.busy and self.turn_started) else 0),
             "rate_limit": dict(self.rate_limit),
             "qwen_permission": self.qwen_permission,
+            "expand_thinking": self.expand_thinking,
             "mouse": self.mouse_enabled,
         }
 

@@ -302,6 +302,90 @@ class ConvergenceTest(LoopTestBase):
         self.assertEqual(_ScriptedHandler.requests, [])
 
 
+class MicrocompactTest(unittest.TestCase):
+    """回合內把較早的工具結果清掉。
+
+    每輪都會把整串 messages 重送一次，所以工具輸出會被重複計費：
+    第 N 輪要送前面 N-1 輪的所有結果。不管的話 token 與記憶體都是 O(n²)——
+    使用者實測跑到 171.5k input tokens，機器記憶體快炸掉。
+    """
+
+    def _messages(self, tool_size=1000, count=6):
+        msgs = [{"role": "system", "content": "系統"},
+                {"role": "user", "content": "問題"}]
+        for i in range(count):
+            msgs.append({"role": "assistant", "content": f"我要查第 {i} 項"})
+            msgs.append({"role": "tool", "name": "read_file",
+                         "content": "x" * tool_size})
+        return msgs
+
+    def test_no_op_when_under_budget(self):
+        from ccb.agent.loop import microcompact
+        msgs = self._messages(tool_size=10, count=2)
+        before = [dict(m) for m in msgs]
+        self.assertEqual(microcompact(msgs, budget=100_000), 0)
+        self.assertEqual(msgs, before)
+
+    def test_falls_back_to_keeping_only_the_last_one(self):
+        """只跑三輪但每次都讀大檔時，保護最近三則等於什麼都清不掉。"""
+        from ccb.agent.loop import estimate_chars, microcompact
+        from ccb.agent import limits
+        msgs = self._messages(tool_size=5000, count=3)
+        cleared = microcompact(msgs, budget=4000, keep_recent=3)
+        self.assertGreater(cleared, 0, "清不掉的話上下文照樣爆")
+        tools = [m for m in msgs if m["role"] == "tool"]
+        self.assertFalse(tools[-1]["content"].startswith(limits.CLEARED_TOOL_RESULT),
+                         "最後一則是底線——模型正在用它推理")
+        self.assertTrue(tools[0]["content"].startswith(limits.CLEARED_TOOL_RESULT))
+
+    def test_clears_oldest_tool_results_first(self):
+        from ccb.agent.loop import microcompact
+        from ccb.agent import limits
+        msgs = self._messages(tool_size=2000, count=6)
+        cleared = microcompact(msgs, budget=6000, keep_recent=2)
+        self.assertGreater(cleared, 0)
+        tools = [m for m in msgs if m["role"] == "tool"]
+        self.assertTrue(tools[0]["content"].startswith(limits.CLEARED_TOOL_RESULT),
+                        "最舊的要先被清掉")
+        self.assertFalse(tools[-1]["content"].startswith(limits.CLEARED_TOOL_RESULT),
+                         "最近的工具結果必須保留原文——模型正在用它推理")
+
+    def test_never_touches_user_or_assistant_messages(self):
+        """使用者的問題與模型的說明是推理的骨架，清掉會讓它忘記自己在做什麼。"""
+        from ccb.agent.loop import microcompact
+        msgs = self._messages(tool_size=3000, count=8)
+        microcompact(msgs, budget=1000, keep_recent=0)
+        for m in msgs:
+            if m["role"] in ("system", "user"):
+                self.assertIn(m["content"], ("系統", "問題"))
+            elif m["role"] == "assistant":
+                self.assertTrue(m["content"].startswith("我要查第"))
+
+    def test_already_cleared_entries_are_skipped(self):
+        from ccb.agent.loop import microcompact, estimate_chars
+        msgs = self._messages(tool_size=2000, count=6)
+        first = microcompact(msgs, budget=6000, keep_recent=2)
+        size = estimate_chars(msgs)
+        second = microcompact(msgs, budget=6000, keep_recent=2)
+        self.assertEqual(second, 0, "已經清過的不該重複計數")
+        self.assertEqual(estimate_chars(msgs), size)
+        self.assertGreater(first, 0)
+
+    def test_loop_compacts_and_tells_the_user(self):
+        """超標時要在活動列講一聲，不然使用者不知道上下文被動過。"""
+        script = [turn(tool_calls=[("read_file", {"path": "big.txt"})])] * 3
+        script.append(turn(text="好"))
+        base = LoopTestBase("run")
+        base.setUp()
+        try:
+            (base.root / "big.txt").write_text("y" * 9000, encoding="utf-8")
+            base.run_loop(script, max_iterations=6, context_budget_chars=4000)
+            self.assertTrue(any("已清除" in a for a in base.activities()),
+                            base.activities())
+        finally:
+            base.tearDown()
+
+
 class ThinkingTest(LoopTestBase):
     """把模型的思考顯示出來——使用者要看得到機器的推導，不然跟當機沒兩樣。
 

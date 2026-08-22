@@ -71,17 +71,36 @@ def _activity_line(text: str) -> tuple[str, str]:
     return f"⚙ {text}", "meta"
 
 
-def _render_body(add, msg: dict) -> None:
+def _is_thinking(value: str) -> bool:
+    return value.startswith("💭")
+
+
+def _render_body(add, msg: dict, expand_thinking: bool = False,
+                 live: bool = False) -> None:
     """畫一則 AI 回覆的內容。
 
     有 parts（時間序）就照順序交錯畫——思考、工具、說明本來就是交替發生的，
     分成「活動全部在上、文字全部在下」會讓人完全對不起來哪段思考對應哪句話。
     舊對話沒有 parts，退回舊的分段畫法。
+
+    **連續的思考預設收合成一行。** Qwen 開了思考模式會吐幾十上百行，
+    全部展開會把前面的對話整個推出畫面（實際回報：「介面壞了，看不到之前的」）。
+    回覆進行中時額外顯示最新那一行，讓人看得出它還在動。
     """
     parts = msg.get("parts")
     if parts:
-        for part in parts:
+        index = 0
+        while index < len(parts):
+            part = parts[index]
             kind, value = part.get("t"), part.get("v", "")
+            if kind == "act" and _is_thinking(value):
+                block = []
+                while (index < len(parts) and parts[index].get("t") == "act"
+                       and _is_thinking(parts[index].get("v", ""))):
+                    block.append(parts[index]["v"])
+                    index += 1
+                _render_thinking(add, block, expand_thinking, live)
+                continue
             if kind == "act":
                 line, style = _activity_line(value)
                 add(line, style, indent="  ")
@@ -89,14 +108,37 @@ def _render_body(add, msg: dict) -> None:
                 add(f"🖼 圖片：{value}", "img", indent="  ")
             elif value.strip():
                 add(value.strip(), "text", indent="  ")
+            index += 1
         return
+    thinking = [a for a in msg.get("activities", []) if _is_thinking(a)]
+    if thinking:
+        _render_thinking(add, thinking, expand_thinking, live)
     for act in msg.get("activities", []):
+        if _is_thinking(act):
+            continue
         line, style = _activity_line(act)
         add(line, style, indent="  ")
     if (msg.get("text") or "").strip():
         add(msg["text"], "text", indent="  ")
     for rel in msg.get("images", []):
         add(f"🖼 圖片：{rel}", "img", indent="  ")
+
+
+def _render_thinking(add, block: list[str], expand: bool, live: bool) -> None:
+    """一段連續的思考：展開就全畫，收合就一行摘要。"""
+    if not block:
+        return
+    if expand:
+        for line in block:
+            add(line, "hint", indent="  ")
+        return
+    summary = f"💭 思考 {len(block)} 段（/think 展開）"
+    add(summary, "hint", indent="  ")
+    if live:
+        # 進行中時給一行最新的，讓人看得出它還在想，而不是卡住了
+        latest = block[-1].lstrip("💭 ").strip()
+        if latest:
+            add(f"   … {latest[:70]}", "hint", indent="  ")
 
 
 def _backend_label(b: str) -> str:
@@ -127,7 +169,7 @@ def build_lines(snapshot: dict, width: int) -> list[tuple[str, str]]:
             b = msg.get("backend", "claude")
             head = f"{_backend_label(b)}" + (f"·{msg['model']}" if msg.get("model") else "")
             add(head + "：", b)
-            _render_body(add, msg)
+            _render_body(add, msg, snapshot.get("expand_thinking", False))
             if msg.get("error"):
                 add(f"⚠ {msg['error']}", "err", indent="  ")
         out.append(("", "text"))   # 訊息間空行
@@ -145,5 +187,5 @@ def build_lines(snapshot: dict, width: int) -> list[tuple[str, str]]:
         add(head + "（回覆中…）：", b)
         if p.get("route"):
             add(f"🧭 {p['route']}", "meta", indent="  ")
-        _render_body(add, p)
+        _render_body(add, p, snapshot.get("expand_thinking", False), live=True)
     return out

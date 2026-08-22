@@ -124,8 +124,9 @@ class InterleavedRenderTest(unittest.TestCase):
         ],
     }
 
-    def _lines(self, msg):
-        return [(t.strip(), st) for t, st in build_lines({"messages": [msg]}, 60) if t.strip()]
+    def _lines(self, msg, expand=True):
+        snap = {"messages": [msg], "expand_thinking": expand}
+        return [(t.strip(), st) for t, st in build_lines(snap, 60) if t.strip()]
 
     def test_parts_are_rendered_in_order(self):
         texts = [t for t, _ in self._lines(self.MSG)]
@@ -149,10 +150,36 @@ class InterleavedRenderTest(unittest.TestCase):
         # 舊格式就是活動在前、文字在後，不強求順序，但不能漏東西
         self.assertEqual(len([t for t in texts if t.startswith(("⚙", "💭"))]), 4)
 
+    def test_thinking_is_collapsed_by_default(self):
+        """Qwen 開了思考會吐幾十上百行，全部攤開會把前面的對話推出畫面。"""
+        texts = [t for t, _ in self._lines(self.MSG, expand=False)]
+        self.assertIn("💭 思考 1 段（/think 展開）", texts)
+        self.assertNotIn("💭 先列目錄", texts)
+        # 工具與說明不受影響，照常交錯
+        self.assertIn("⚙ list_dir .", texts)
+        self.assertIn("先看結構。", texts)
+
+    def test_consecutive_thoughts_collapse_into_one_line(self):
+        msg = dict(self.MSG, parts=[{"t": "act", "v": f"💭 想法{i}"} for i in range(5)]
+                   + [{"t": "text", "v": "結論"}])
+        texts = [t for t, _ in self._lines(msg, expand=False)]
+        self.assertIn("💭 思考 5 段（/think 展開）", texts)
+        self.assertEqual(len([t for t in texts if t.startswith("💭")]), 1)
+
+    def test_live_message_shows_the_latest_thought(self):
+        """進行中要看得出它還在想，不然跟卡住沒兩樣。"""
+        msg = dict(self.MSG, parts=[{"t": "act", "v": f"💭 想法{i}"} for i in range(5)])
+        lines = [t.strip() for t, _ in
+                 build_lines({"messages": [], "pending": msg,
+                              "expand_thinking": False}, 60) if t.strip()]
+        self.assertTrue(any("💭 思考 5 段" in t for t in lines))
+        self.assertTrue(any("… 想法4" in t for t in lines), lines)
+
     def test_pending_message_also_interleaves(self):
         pending = dict(self.MSG)
         lines = [(t.strip(), st) for t, st in
-                 build_lines({"messages": [], "pending": pending}, 60) if t.strip()]
+                 build_lines({"messages": [], "pending": pending,
+                              "expand_thinking": True}, 60) if t.strip()]
         texts = [t for t, _ in lines]
         self.assertIn("Qwen·Q（回覆中…）：", texts)
         self.assertLess(texts.index("💭 先列目錄"), texts.index("⚙ list_dir ."))

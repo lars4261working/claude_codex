@@ -27,6 +27,48 @@ from .tools import ToolContext, ToolSpec, execute, openai_schema
 MAX_CALLS_PER_ITERATION = 4
 
 
+def estimate_chars(messages: list[dict]) -> int:
+    return sum(len(m.get("content") or "") for m in messages)
+
+
+def _clear_oldest(messages: list[dict], budget: int, keep_recent: int) -> int:
+    total = estimate_chars(messages)
+    if total <= budget:
+        return 0
+    indexes = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    if keep_recent > 0:
+        indexes = indexes[:-keep_recent]
+    cleared = 0
+    for index in indexes:
+        content = messages[index].get("content") or ""
+        if content.startswith(limits.CLEARED_TOOL_RESULT):
+            continue
+        messages[index]["content"] = limits.CLEARED_TOOL_RESULT
+        total += len(limits.CLEARED_TOOL_RESULT) - len(content)
+        cleared += 1
+        if total <= budget:
+            break
+    return cleared
+
+
+def microcompact(messages: list[dict], budget: int,
+                 keep_recent: int = limits.KEEP_RECENT_TOOL_RESULTS) -> int:
+    """把較早的工具結果內容清掉，直到總量回到預算內。回傳清了幾則。
+
+    只動 `role="tool"` 的內容——使用者的問題與模型的說明是推理的骨架，
+    清掉會讓它忘記自己在做什麼；工具結果則多半是已經看過、結論已經寫進
+    對話裡的原始資料。這跟 claurst 規格裡的 microcompact 是同一個做法。
+
+    **分兩階段**：先保護最近幾則，清更早的；如果清完還是超標
+    （例如只跑了三輪但每次都讀了一個大檔），就退讓到只保護最後一則。
+    只保護「最後一則」是底線——模型正在用它推理，清掉它等於白跑那一輪。
+    """
+    cleared = _clear_oldest(messages, budget, keep_recent)
+    if estimate_chars(messages) > budget and keep_recent > 1:
+        cleared += _clear_oldest(messages, budget, 1)
+    return cleared
+
+
 @dataclass
 class LoopConfig:
     max_iterations: int = limits.DEFAULT_MAX_ITERATIONS
@@ -36,6 +78,7 @@ class LoopConfig:
     bash_timeout: int = limits.BASH_DEFAULT_TIMEOUT
     sampling: dict = field(default_factory=dict)
     show_thinking: bool = True
+    context_budget_chars: int = limits.CONTEXT_BUDGET_CHARS
 
 
 @dataclass
@@ -147,6 +190,13 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             note(f"回合已達時間上限 {int(config.turn_timeout)} 秒，停止呼叫工具")
             result.text += _forced_note("時間上限")
             break
+
+        # 送出前先看上下文有沒有超標。每輪都重送整串訊息，不清理的話
+        # token 與記憶體都是 O(n²)——使用者實測跑到 171.5k input tokens。
+        dropped = microcompact(result.messages, config.context_budget_chars)
+        if dropped:
+            note(f"上下文超過 {config.context_budget_chars // 1000}K 字元，"
+                 f"已清除 {dropped} 則較早的工具結果內容")
 
         iteration += 1
         result.iterations = iteration

@@ -39,6 +39,15 @@ BASH_DEFAULT_TIMEOUT = 120
 BASH_MAX_TIMEOUT = 600
 BASH_MAX_OUTPUT_CHARS = 30_000
 
+# ---- 回合內的上下文預算 ------------------------------------------------
+# 每輪都會把整串 messages 重送一次，所以工具輸出會被**重複計費**：
+# 第 N 輪要送前面 N-1 輪的所有工具結果。不管的話 token 與記憶體都是 O(n²)。
+# 超過這個字元數就把較早的工具結果內容清掉（microcompact）。
+CONTEXT_BUDGET_CHARS = 80_000
+# 一定保留最近幾個工具結果的原文（模型正在用它們推理）
+KEEP_RECENT_TOOL_RESULTS = 3
+CLEARED_TOOL_RESULT = "（較早的工具結果已清除以節省上下文；需要的話請重新查詢）"
+
 # ---- 迴圈 ---------------------------------------------------------------
 DEFAULT_MAX_ITERATIONS = 12      # 一個回合最多幾輪「模型→工具→模型」
 MAX_ITERATIONS_CEILING = 40

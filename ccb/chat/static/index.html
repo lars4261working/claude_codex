@@ -70,6 +70,16 @@
   .msg .errline { color: var(--err); font-size: 13px; margin-top: 6px; }
   .activity { font-size: 12px; color: var(--dim); margin: 2px 0 2px 4px; }
   .activity.think { font-style: italic; opacity: .78; }
+  details.think {
+    margin: 4px 0 4px 4px; font-size: 12px; color: var(--dim);
+    border-left: 2px solid var(--border); padding-left: 8px;
+  }
+  details.think > summary {
+    cursor: pointer; list-style: none; user-select: none; font-style: normal;
+  }
+  details.think > summary::-webkit-details-marker { display: none; }
+  details.think > summary:hover { color: var(--accent); }
+  details.think .line { font-style: italic; margin: 2px 0; white-space: pre-wrap; }
   .msg .stream > .body { margin: 4px 0; }
   .msg.summary { opacity: .82; border-left: 3px solid var(--dim); padding-left: 10px; }
   .msg.summary .chip.meta { background: transparent; border: 1px solid var(--dim); color: var(--dim); }
@@ -312,6 +322,13 @@
         <label for="setIters">每回合上限</label>
         <input id="setIters" type="number" min="1" max="40"> 輪
       </div>
+      <div class="row">
+        <label for="setCtx">上下文上限</label>
+        <input id="setCtx" type="number" min="8000" max="400000" step="10000"> 字元
+      </div>
+      <div class="row"><div class="note">每輪都會把整串對話重送一次，超過這個量就把
+        較早的工具結果清掉（只清工具輸出，不動你的問題與模型的說明）。
+        調小＝省記憶體與 token，但模型能同時記住的資料變少。</div></div>
       <div class="warnLine" id="qwenWarn" style="display:none"></div>
     </fieldset>
 
@@ -418,16 +435,25 @@ function addMessage(msg) {
   let bodyHtml;
   if (msg.parts && msg.parts.length) {
     // 有時間序就照順序交錯：思考、工具、說明本來就是交替發生的
-    bodyHtml = `<div class="stream">` + msg.parts.map(part => {
-      if (part.t === "act") {
-        const think = (part.v || "").startsWith("💭");
-        return `<div class="activity${think ? " think" : ""}">` +
-               `${think ? esc(part.v) : "⚙ " + esc(part.v)}</div>`;
-      }
-      if (part.t === "img") return imagesHtml([part.v]);
-      return (part.v || "").trim()
-        ? `<div class="body">${renderMarkdown(part.v)}</div>` : "";
-    }).join("") + `</div>`;
+    const chunks = [];
+    let think = [];
+    const flushThink = () => {
+      if (!think.length) return;
+      chunks.push(`<details class="think"><summary>💭 思考 ${think.length} 段（點擊展開）` +
+                  `</summary><div class="lines">` +
+                  think.map(t => `<div class="line">${esc(t)}</div>`).join("") +
+                  `</div></details>`);
+      think = [];
+    };
+    msg.parts.forEach(part => {
+      if (part.t === "act" && (part.v || "").startsWith("💭")) { think.push(part.v); return; }
+      flushThink();
+      if (part.t === "act") chunks.push(`<div class="activity">⚙ ${esc(part.v)}</div>`);
+      else if (part.t === "img") chunks.push(imagesHtml([part.v]));
+      else if ((part.v || "").trim()) chunks.push(`<div class="body">${renderMarkdown(part.v)}</div>`);
+    });
+    flushThink();
+    bodyHtml = `<div class="stream">` + chunks.join("") + `</div>`;
   } else {
     bodyHtml = (msg.activities || [])
       .map(a => activityNode(a).outerHTML).join("") +
@@ -459,7 +485,7 @@ function startPending(b, model) {
   // textBlock：目前正在長的那一段文字。遇到活動就把它設回 null，
   // 下一段文字會另起一塊——這樣「思考→工具→說明」才會照時間交錯，
   // 而不是活動全擠在上面、文字全擠在下面。
-  pendingBubble = { div, rawText: "", textBlock: null };
+  pendingBubble = { div, rawText: "", textBlock: null, thinkBlock: null };
 }
 function pendingImage(rel) {
   if (!pendingBubble) startPending(streamMeta.backend, streamMeta.model);
@@ -468,6 +494,22 @@ function pendingImage(rel) {
   img.onclick = () => window.open(img.src);
   pendingBubble.div.querySelector(".imgs").appendChild(img);
   scrollBottom();
+}
+function thinkBlockNode() {
+  // 預設收合。Qwen 開了思考模式會吐幾十上百行，全部攤開會把對話推出畫面；
+  // 用原生 <details> 就能點一下展開，不必自己寫展開邏輯。
+  const d = document.createElement("details");
+  d.className = "think";
+  d.innerHTML = `<summary></summary><div class="lines"></div>`;
+  return d;
+}
+function appendThought(block, text) {
+  const line = document.createElement("div");
+  line.className = "line";
+  line.textContent = text;
+  block.querySelector(".lines").appendChild(line);
+  const n = block.querySelectorAll(".line").length;
+  block.querySelector("summary").textContent = `💭 思考 ${n} 段（點擊展開）`;
 }
 function activityNode(text) {
   const div = document.createElement("div");
@@ -485,6 +527,7 @@ function pendingDelta(text) {
     pendingBubble.textBlock = document.createElement("div");
     pendingBubble.textBlock.className = "body";
     pendingBubble.textBlock.dataset.raw = "";
+    pendingBubble.thinkBlock = null;
     stream.appendChild(pendingBubble.textBlock);
   }
   const block = pendingBubble.textBlock;
@@ -495,7 +538,18 @@ function pendingDelta(text) {
 function pendingActivity(text) {
   if (!pendingBubble) startPending(streamMeta.backend, streamMeta.model);
   pendingBubble.textBlock = null;      // 活動之後的文字另起一段
-  pendingBubble.div.querySelector(".stream").appendChild(activityNode(text));
+  const stream = pendingBubble.div.querySelector(".stream");
+  if (text.startsWith("💭")) {
+    // 連續的思考收進同一個可展開區塊
+    if (!pendingBubble.thinkBlock) {
+      pendingBubble.thinkBlock = thinkBlockNode();
+      stream.appendChild(pendingBubble.thinkBlock);
+    }
+    appendThought(pendingBubble.thinkBlock, text);
+  } else {
+    pendingBubble.thinkBlock = null;
+    stream.appendChild(activityNode(text));
+  }
   scrollBottom();
 }
 function finishPending(ev) {
@@ -742,6 +796,7 @@ function renderSettings(s) {
   $("setShowThink").value = s.qwen_show_thinking ? "on" : "off";
   $("setEffort").disabled = !s.qwen_enable_thinking;
   $("setIters").value = s.qwen_max_iterations || 12;
+  $("setCtx").value = s.qwen_context_chars || 80000;
   const qwarn = [];
   if (s.qwen_permission === "full-access")
     qwarn.push("⚠ full-access：路徑邊界與危險指令攔截全部解除，等同把 shell 交給模型。");
@@ -791,6 +846,7 @@ $("setThink").onchange = (e) => applySetting({ qwen_enable_thinking: e.target.va
 $("setEffort").onchange = (e) => applySetting({ qwen_reasoning_effort: e.target.value });
 $("setShowThink").onchange = (e) => applySetting({ qwen_show_thinking: e.target.value === "on" });
 $("setIters").onchange = (e) => applySetting({ qwen_max_iterations: e.target.value });
+$("setCtx").onchange = (e) => applySetting({ qwen_context_chars: e.target.value });
 $("setClaudePerm").onchange = (e) => applySetting({ claude_permission: e.target.value });
 $("setSandbox").onchange = (e) => applySetting({ codex_sandbox: e.target.value });
 

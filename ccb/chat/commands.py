@@ -274,6 +274,11 @@ def _cmd_tools(ctl, arg):
     ctl.notify_many(ctl.tool_layer_lines())
 
 
+def _cmd_think(ctl, arg):
+    """展開／收合思考內容。收合是預設——不然幾十行思考會把對話推出畫面。"""
+    ctl.toggle_thinking()
+
+
 def _cmd_mouse(ctl, arg):
     ctl.toggle_mouse()
 
@@ -364,6 +369,8 @@ COMMANDS: tuple[Command, ...] = (
             "[名稱|off]"),
     Command("/bias", "設定", "自動路由取向：balanced/local/quality/fast", _cmd_bias,
             "[取向]"),
+    Command("/think", "設定", "展開／收合模型的思考內容", _cmd_think, "",
+            ("/thinking",)),
     Command("/mouse", "設定", "切換滑鼠滾輪（關閉才能用滑鼠框選複製）", _cmd_mouse),
     # ---- 其他
     Command("/cost", "其他", "本次工作階段的用量", _cmd_cost, "", ("/usage",)),

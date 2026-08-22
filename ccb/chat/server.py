@@ -111,7 +111,8 @@ class ChatServer:
         data = {"prompt_profile": prompts.active_name(self.project),
                 "profiles": profiles, "routes": routes,
                 "router_model": cfg.get("router_model", "haiku"),
-                "qwen_max_iterations": cfg.get("qwen_max_iterations", 12)}
+                "qwen_max_iterations": cfg.get("qwen_max_iterations", 12),
+                "qwen_context_chars": cfg.get("qwen_context_chars", 80000)}
         for key in list(self._ENUMS) + list(self._BOOLS):
             data[key] = cfg.get(key)
         return data
@@ -134,6 +135,11 @@ class ChatServer:
                     clean[key] = max(1, min(40, int(value)))
                 except (TypeError, ValueError):
                     return False, "qwen_max_iterations 必須是整數"
+            elif key == "qwen_context_chars":
+                try:
+                    clean[key] = max(8_000, min(400_000, int(value)))
+                except (TypeError, ValueError):
+                    return False, "qwen_context_chars 必須是整數"
             elif key == "prompt_profile":
                 name = str(value or "").strip()
                 if name:

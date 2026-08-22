@@ -518,16 +518,29 @@ class _QwenServerManager:
                 _CLIBackend._signal_group(proc, signal.SIGKILL)
                 try:
                     proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
+                except (subprocess.TimeoutExpired, KeyboardInterrupt):
                     pass
+            except KeyboardInterrupt:
+                # 使用者在關閉過程中又按了 Ctrl+C。這裡不能就這樣放手——
+                # 那會留下一個吃著 52 GB 的孤兒行程。直接 SIGKILL 收尾。
+                _CLIBackend._signal_group(proc, signal.SIGKILL)
         self.proc = None
         self._key = None
         self._owned = False
         self._close_log()
 
     def shutdown(self) -> None:
-        with self._lock:
-            self._shutdown_locked()
+        """關閉服務。這支會被 atexit 呼叫，所以必須擋下所有例外——
+        在 atexit 裡拋例外只會印一堆 traceback，而模型行程照樣活著。"""
+        try:
+            with self._lock:
+                self._shutdown_locked()
+        except KeyboardInterrupt:
+            proc = self.proc
+            if proc and self._owned and proc.poll() is None:
+                _CLIBackend._signal_group(proc, signal.SIGKILL)
+        except Exception:                       # noqa: BLE001
+            pass
 
 
 _QWEN_MANAGER = _QwenServerManager()
@@ -663,6 +676,8 @@ class QwenBackend:
                                   agent_limits.BASH_MAX_TIMEOUT),
             sampling=sampling,
             show_thinking=_cfg_bool(cfg.get("qwen_show_thinking"), True),
+            context_budget_chars=_cfg_int(cfg.get("qwen_context_chars"),
+                                          agent_limits.CONTEXT_BUDGET_CHARS, 8000),
         )
 
         # ---------------------------------------------------- 跑迴圈
