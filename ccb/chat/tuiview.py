@@ -88,8 +88,20 @@ def _is_thinking(value: str) -> bool:
     return value.startswith("💭")
 
 
+def thinking_key(msg: dict, ordinal: int) -> str:
+    """一段思考的識別鍵。
+
+    用訊息的 `ts` 而不是它在清單裡的索引：/compact、/rewind、切換對話都會
+    讓索引整批位移，用索引當鍵的話「點開的是 A、位移後展開的是 B」。
+    進行中的回覆還沒有 ts，用 `p` 佔位，`assistant_done` 時再接到真正的 ts。
+    """
+    ts = msg.get("ts")
+    return f"{ts:.6f}#{ordinal}" if isinstance(ts, (int, float)) else f"p#{ordinal}"
+
+
 def _render_body(add, msg: dict, expand_thinking: bool = False,
-                 live: bool = False) -> None:
+                 live: bool = False, expanded=frozenset(),
+                 clickable: bool = False) -> None:
     """畫一則 AI 回覆的內容。
 
     有 parts（時間序）就照順序交錯畫——思考、工具、說明本來就是交替發生的，
@@ -99,7 +111,20 @@ def _render_body(add, msg: dict, expand_thinking: bool = False,
     **連續的思考預設收合成一行。** Qwen 開了思考模式會吐幾十上百行，
     全部展開會把前面的對話整個推出畫面（實際回報：「介面壞了，看不到之前的」）。
     回覆進行中時額外顯示最新那一行，讓人看得出它還在動。
+
+    收合成的那一行**是可以點的**（`expanded` 是被點開的區塊鍵集合）——
+    /think 是整場對話的總開關，想看的往往只是眼前這一段。
     """
+    ordinal = 0
+
+    def draw_block(block: list[str]) -> None:
+        nonlocal ordinal
+        key = thinking_key(msg, ordinal)
+        ordinal += 1
+        _render_thinking(add, block, expand_all=expand_thinking,
+                         open_=key in expanded, live=live, key=key,
+                         clickable=clickable)
+
     parts = msg.get("parts")
     if parts:
         index = 0
@@ -112,7 +137,7 @@ def _render_body(add, msg: dict, expand_thinking: bool = False,
                        and _is_thinking(parts[index].get("v", ""))):
                     block.append(parts[index]["v"])
                     index += 1
-                _render_thinking(add, block, expand_thinking, live)
+                draw_block(block)
                 continue
             if kind == "act":
                 line, style = _activity_line(value)
@@ -125,7 +150,7 @@ def _render_body(add, msg: dict, expand_thinking: bool = False,
         return
     thinking = [a for a in msg.get("activities", []) if _is_thinking(a)]
     if thinking:
-        _render_thinking(add, thinking, expand_thinking, live)
+        draw_block(thinking)
     for act in msg.get("activities", []):
         if _is_thinking(act):
             continue
@@ -137,21 +162,37 @@ def _render_body(add, msg: dict, expand_thinking: bool = False,
         add(f"🖼 圖片：{rel}", "img", indent="  ")
 
 
-def _render_thinking(add, block: list[str], expand: bool, live: bool) -> None:
-    """一段連續的思考：展開就全畫，收合就一行摘要。"""
+def _render_thinking(add, block: list[str], *, expand_all: bool, open_: bool,
+                     live: bool, key: str | None = None,
+                     clickable: bool = False) -> None:
+    """一段連續的思考：展開就全畫，收合就一行可點的摘要。
+
+    `expand_all`（/think）是整場對話的總開關，維持舊行為：全部攤開、不畫摘要行。
+    沒開總開關時，每一段各自收合，摘要行帶著自己的識別鍵給點擊用。
+
+    摘要文字會照當下能不能點而變：滑鼠回報關著時點了也沒反應，所以那時候要
+    告訴使用者先 /mouse——提示必須是當下為真的那一句，不能寫個做不到的操作。
+    """
     if not block:
         return
-    if expand:
+    if expand_all:
         for line in block:
             add(line, "hint", indent="  ")
         return
-    summary = f"💭 思考 {len(block)} 段（/think 展開）"
-    add(summary, "hint", indent="  ")
+    if open_:
+        how = "點一下收合" if clickable else "/mouse 後點一下收合"
+    else:
+        how = "點一下展開" if clickable else "/think 展開，/mouse 後可點"
+    add(f"💭 思考 {len(block)} 段（{how}）", "hint", indent="  ", hit=key)
+    if open_:
+        for line in block:
+            add(line, "hint", indent="  ")
+        return
     if live:
         # 進行中時給一行最新的，讓人看得出它還在想，而不是卡住了
         latest = block[-1].lstrip("💭 ").strip()
         if latest:
-            add(f"   … {latest[:70]}", "hint", indent="  ")
+            add(f"   … {latest[:70]}", "hint", indent="  ", hit=key)
 
 
 def _backend_label(b: str) -> str:
@@ -163,11 +204,25 @@ def build_lines(snapshot: dict, width: int) -> list[tuple[str, str]]:
 
     樣式："user" / "claude" / "codex" / "qwen" / "meta" / "err" / "img" / "text"。
     """
-    out: list[tuple[str, str]] = []
+    return build_lines_with_hits(snapshot, width)[0]
 
-    def add(text: str, style: str, indent: str = ""):
-        for i, ln in enumerate(wrap_text(text, max(1, width - len(indent)))):
+
+def build_lines_with_hits(
+        snapshot: dict, width: int) -> tuple[list[tuple[str, str]], list[str | None]]:
+    """同 `build_lines`，另外回傳等長的「每一行點到誰」清單（沒有就是 None）。
+
+    curses 沒有元件樹，滑鼠事件只有 (x, y)，所以想讓某一行可點，就得在攤平的
+    同時把「這一行屬於哪個東西」記下來，畫的時候再對應到螢幕列。
+    """
+    out: list[tuple[str, str]] = []
+    hits: list[str | None] = []
+    expanded = frozenset(snapshot.get("expanded_thinking") or ())
+    clickable = bool(snapshot.get("mouse"))
+
+    def add(text: str, style: str, indent: str = "", hit: str | None = None):
+        for ln in wrap_text(text, max(1, width - len(indent))):
             out.append((indent + ln, style))
+            hits.append(hit)
 
     for msg in snapshot["messages"]:
         if msg["role"] == "user":
@@ -182,15 +237,18 @@ def build_lines(snapshot: dict, width: int) -> list[tuple[str, str]]:
             b = msg.get("backend", "claude")
             head = f"{_backend_label(b)}" + (f"·{msg['model']}" if msg.get("model") else "")
             add(head + "：", b)
-            _render_body(add, msg, snapshot.get("expand_thinking", False))
+            _render_body(add, msg, snapshot.get("expand_thinking", False),
+                         expanded=expanded, clickable=clickable)
             if msg.get("error"):
                 add(f"⚠ {msg['error']}", "err", indent="  ")
         out.append(("", "text"))   # 訊息間空行
+        hits.append(None)
 
     # 送出後、後端尚未開始前的即時回聲
     if snapshot.get("pending_user"):
         add(f"你：{snapshot['pending_user']}", "user")
         out.append(("", "text"))
+        hits.append(None)
 
     # 進行中的回覆
     p = snapshot.get("pending")
@@ -200,5 +258,6 @@ def build_lines(snapshot: dict, width: int) -> list[tuple[str, str]]:
         add(head + "（回覆中…）：", b)
         if p.get("route"):
             add(f"🧭 {p['route']}", "meta", indent="  ")
-        _render_body(add, p, snapshot.get("expand_thinking", False), live=True)
-    return out
+        _render_body(add, p, snapshot.get("expand_thinking", False), live=True,
+                     expanded=expanded, clickable=clickable)
+    return out, hits

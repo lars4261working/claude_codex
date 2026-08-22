@@ -225,5 +225,37 @@ class ControllerTest(unittest.TestCase):
         wait_idle(ctl)
 
 
+class ThinkingBlockTest(unittest.TestCase):
+    """點開的是「這一段思考」，不是整場對話的思考（那是 /think）。"""
+
+    def setUp(self):
+        self.ctl = make_controller({})
+
+    def test_toggle_is_per_block(self):
+        self.ctl.toggle_thinking_block("1.000000#0")
+        self.ctl.toggle_thinking_block("2.000000#1")
+        self.assertEqual(self.ctl.expanded_thinking, {"1.000000#0", "2.000000#1"})
+        self.ctl.toggle_thinking_block("1.000000#0")
+        self.assertEqual(self.ctl.expanded_thinking, {"2.000000#1"})
+
+    def test_block_toggle_does_not_touch_the_global_switch(self):
+        self.ctl.toggle_thinking_block("1.000000#0")
+        self.assertFalse(self.ctl.expand_thinking)
+        self.assertIn("expanded_thinking", self.ctl.snapshot())
+
+    def test_live_keys_are_promoted_when_the_turn_finishes(self):
+        """進行中用 p#N 當鍵；寫進對話後要接到真正的 ts，不然會自己收起來。"""
+        self.ctl.toggle_thinking_block("p#0")
+        self.ctl.conv.add_assistant("qwen", "Q", "答案", True)
+        ts = self.ctl.conv.messages[-1]["ts"]
+        self.ctl._promote_thinking_keys()
+        self.assertEqual(self.ctl.expanded_thinking, {f"{ts:.6f}#0"})
+
+    def test_promotion_drops_live_keys_when_nothing_was_written(self):
+        self.ctl.toggle_thinking_block("p#0")
+        self.ctl._promote_thinking_keys()
+        self.assertEqual(self.ctl.expanded_thinking, set())
+
+
 if __name__ == "__main__":
     unittest.main()

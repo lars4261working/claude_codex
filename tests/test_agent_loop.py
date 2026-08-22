@@ -26,10 +26,14 @@ from ccb.agent.sandbox import Workspace
 from ccb.agent.tools import available_tools
 
 
-def turn(text="", tool_calls=None, finish_reason=None, reasoning=None):
-    """描述假模型的一輪輸出。tool_calls = [(工具名, 參數 dict), …]"""
+def turn(text="", tool_calls=None, finish_reason=None, reasoning=None, delay=0.0):
+    """描述假模型的一輪輸出。tool_calls = [(工具名, 參數 dict), …]
+
+    `delay` 讓這一輪「生成」得久一點，用來測跨過回合牆鐘之後的行為。
+    """
     return {"text": text, "tool_calls": tool_calls or [],
-            "finish_reason": finish_reason, "reasoning": reasoning or []}
+            "finish_reason": finish_reason, "reasoning": reasoning or [],
+            "delay": delay}
 
 
 class _ScriptedHandler(BaseHTTPRequestHandler):
@@ -71,6 +75,8 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
         index = len(cls.requests) - 1
         spec = cls.script[index] if index < len(cls.script) else cls.script[-1]
 
+        if spec.get("delay"):
+            time.sleep(spec["delay"])
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -531,6 +537,19 @@ class ContinuationTest(LoopTestBase):
         self.run_loop([turn(text="半句", finish_reason="length")],
                       sampling={"max_tokens": 16384}, final_max_tokens=4096)
         self.assertEqual(self.request(1)["max_tokens"], 16384)
+
+    def test_continuation_survives_the_turn_deadline(self):
+        """回合牆鐘是停掉「探索停不下來」用的，不是拿來放棄半句話。
+
+        截斷本來就發生在跑很久的回合尾巴——用回合上限擋續寫，等於專挑最需要
+        它的時候不做（實際發生過：11 輪之後被砍斷，續寫整個被跳過）。
+        """
+        result = self.run_loop([turn(text="上半段", finish_reason="length",
+                                     delay=0.25),
+                                turn(text="下半段")],
+                               turn_timeout=0.1)
+        self.assertEqual(result.text, "上半段下半段")
+        self.assertEqual(result.continuations, 1)
 
     def test_backend_tells_the_user_which_knob_to_turn(self):
         from ccb.chat.backends import QwenBackend

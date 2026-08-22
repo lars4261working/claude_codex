@@ -114,6 +114,9 @@ class TuiController:
         # 思考預設收合：開了思考模式的話 Qwen 會吐幾十上百行，
         # 全部展開會把前面的對話整個推出畫面。
         self.expand_thinking = False
+        # 被個別點開的思考區塊（鍵見 tuiview.thinking_key）。/think 是整場對話的
+        # 總開關，這個是「只想看眼前這一段」用的。
+        self.expanded_thinking: set[str] = set()
         self.busy = False
         self.busy_lock = threading.Lock()
         self.control = TurnControl()
@@ -258,7 +261,7 @@ class TuiController:
         ("claude_permission", "Claude 權限", tuple(_PERMISSIONS)),
         ("codex_sandbox", "Codex 沙箱", tuple(_SANDBOXES)),
         ("auto_compact", "自動壓縮對話", (True, False)),
-        ("tui_mouse", "滑鼠滾輪", (False, True)),
+        ("tui_mouse", "滑鼠", (False, True)),
     )
 
     _VALUE_LABEL = {
@@ -266,7 +269,7 @@ class TuiController:
         ("qwen_tools", False): "關閉（純聊天）",
         ("qwen_allow_network", True): "允許（離線保證失效）",
         ("qwen_allow_network", False): "禁止（對話不出本機）",
-        ("tui_mouse", True): "開（無法框選複製）",
+        ("tui_mouse", True): "開：滾輪＋點開思考（無法框選）",
         ("tui_mouse", False): "關（可框選複製）",
         ("route_bias", "balanced"): "balanced（照路由表）",
         ("route_bias", "local"): "local（盡量用本機 Qwen）",
@@ -497,13 +500,26 @@ class TuiController:
         self.notify("思考內容已展開（再按一次收合）" if self.expand_thinking
                     else "思考內容已收合成一行")
 
+    def toggle_thinking_block(self, key: str) -> None:
+        """只展開／收合被點到的那一段思考。
+
+        鍵用訊息的 ts 組成（見 `tuiview.thinking_key`），所以 /compact、/rewind、
+        切換對話讓訊息位移之後也不會對到別段；對不上的舊鍵留著也無害。
+        """
+        if key in self.expanded_thinking:
+            self.expanded_thinking.discard(key)
+        else:
+            self.expanded_thinking.add(key)
+        self._touch()
+
     def toggle_mouse(self) -> None:
         self.mouse_enabled = not self.mouse_enabled
         self.request_view("mouse", self.mouse_enabled)
-        self.notify("滑鼠滾輪已開啟——此時無法用滑鼠框選，"
+        self.notify("滑鼠已開啟——滾輪可捲動、思考摘要可點開；此時無法框選，"
                     "要複製請用 /copy，或按住 Option/Fn/Shift 繞過"
                     if self.mouse_enabled else
-                    "滑鼠滾輪已關閉——現在可以正常框選複製了（捲動用 PgUp/PgDn）")
+                    "滑鼠已關閉——現在可以正常框選複製了"
+                    "（捲動用 PgUp/PgDn，思考用 /think 展開）")
 
     def tool_layer_lines(self) -> list[str]:
         from ..agent.sandbox import Workspace
@@ -830,8 +846,6 @@ class TuiController:
                               {"permission": self.permission,
                                "sandbox": self.sandbox,
                                "qwen_permission": self.qwen_permission,
-            "expand_thinking": self.expand_thinking,
-            "context": compact_mod.auto_compact_state(self.project, self.conv),
                                "qwen_extra_roots": list(self.extra_roots)},
                               self._emit, self.control)
             self._accumulate_usage(result)
@@ -894,6 +908,7 @@ class TuiController:
                 self._add_part("img", ev["payload"])
         elif etype == "assistant_done":
             # conv 內已有這則 assistant 訊息（engine 於 done 前寫入），清掉串流緩衝
+            self._promote_thinking_keys()
             self.pending = None
             self.status = "" if ev.get("ok") else f"⚠ {ev.get('error') or '失敗'}"
         self._touch()
@@ -1059,9 +1074,25 @@ class TuiController:
             "rate_limit": dict(self.rate_limit),
             "qwen_permission": self.qwen_permission,
             "expand_thinking": self.expand_thinking,
+            "expanded_thinking": set(self.expanded_thinking),
             "context": compact_mod.auto_compact_state(self.project, self.conv),
             "mouse": self.mouse_enabled,
         }
+
+    def _promote_thinking_keys(self) -> None:
+        """回覆結束時，把「進行中」那則點開的思考接到它在對話裡的新身分。
+
+        進行中的區塊還沒有 ts，鍵是 `p#N`；寫進 conv 之後才有 ts。不接過去的話，
+        使用者點開讀到一半的思考會在回覆完成的那一瞬間自己收起來。
+        """
+        moved = {k for k in self.expanded_thinking if k.startswith("p#")}
+        if not moved or not self.conv.messages:
+            self.expanded_thinking -= moved
+            return
+        ts = self.conv.messages[-1].get("ts")
+        self.expanded_thinking -= moved
+        if isinstance(ts, (int, float)):
+            self.expanded_thinking |= {f"{ts:.6f}#{k[2:]}" for k in moved}
 
     def take_notices(self) -> list[str]:
         """取出並清空一次性提示（檢視層顯示後呼叫）。"""

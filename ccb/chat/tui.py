@@ -21,7 +21,7 @@ import time
 from ..config import Project
 from .controller import TuiController
 from .inputbuffer import InputBuffer
-from .tuiview import build_lines, display_width
+from .tuiview import build_lines_with_hits, display_width
 
 _STYLE_ATTR = {}
 
@@ -29,6 +29,8 @@ _STYLE_ATTR = {}
 _WHEEL_UP = "\x00wheel_up"
 _WHEEL_DOWN = "\x00wheel_down"
 _MOUSE_IGNORE = "\x00mouse_ignore"
+# 左鍵點擊：以 (_CLICK, x, y) 傳出去（0 起算的螢幕座標）
+_CLICK = "\x00click"
 
 
 def _fmt_n(n: int) -> str:
@@ -93,7 +95,8 @@ def set_bracketed_paste(enabled: bool) -> None:
 def set_mouse_reporting(enabled: bool) -> None:
     """開/關終端機的滑鼠回報。
 
-    開啟時可以用滾輪捲動，但**無法用滑鼠框選複製**（左鍵事件被程式收走）。
+    開啟時可以用滾輪捲動、可以點開收合起來的思考，但**無法用滑鼠框選複製**
+    （左鍵事件被程式收走——這是同一件事的兩面：要收得到點擊，就收得走框選）。
     多數終端機可按住修飾鍵繞過：iTerm2 是 Option、macOS 內建終端機是 Fn、
     多數 Linux 終端機是 Shift。
     """
@@ -227,6 +230,7 @@ class _View:
         self.scroll_off = 0
         self.frame = 0
         self.overlay = None          # {"kind","items","sel","scroll"}
+        self._hits: dict[int, str] = {}   # 螢幕列 → 點下去要切換的思考區塊鍵
         self.pasting = False         # 正在接收貼上的內容（換行不可當送出）
         # 目前的浮層是不是從啟動畫面進來的。是的話關掉它要**回啟動畫面**，
         # 而不是掉進對話裡——按「調整設定」不等於「決定接續上次對話」。
@@ -252,6 +256,7 @@ class _View:
         in_y0 = rows - 3 - input_h
         sep1_y = in_y0 - 1
         self._draw_header(snap, cols)
+        self._hits = {}
         # 啟動畫面與設定面板要獨佔版面：這兩個都是整頁的東西，讓對話從浮層
         # 兩側露出來會糊成一片（實際回報過「看不出改了什麼」）。
         # 模型/skill/對話清單那種小選單則維持疊在對話上，看得到脈絡比較好選。
@@ -304,7 +309,7 @@ class _View:
         view_h = bottom - top + 1
         if view_h < 1:
             return
-        lines = build_lines(snap, cols - 1)
+        lines, hits = build_lines_with_hits(snap, cols - 1)
         total = len(lines)
         max_off = max(0, total - view_h)
         self.scroll_off = min(self.scroll_off, max_off)
@@ -312,6 +317,9 @@ class _View:
         for i, (text, style) in enumerate(lines[start:start + view_h]):
             _addstr(self.stdscr, top + i, 0, text,
                     _STYLE_ATTR.get(style, curses.A_NORMAL), cols - 1)
+            # 捲動之後同一行會落在不同的螢幕列，所以對應表每次重畫都要重建
+            if hits[start + i]:
+                self._hits[top + i] = hits[start + i]
 
     def _draw_stats(self, snap, y, cols) -> None:
         mode = {"auto": "自動路由", "claude": "Claude", "codex": "Codex",
@@ -367,8 +375,9 @@ class _View:
                 "Ctrl+P模型 · Ctrl+L對話 · /help")
         # 滾輪關著時要讓人知道「可以框選」也知道「滾輪去哪了」——
         # 否則習慣用滾輪的人會以為壞掉。
-        hint += (" · 可框選複製（滾輪:/mouse）" if not snap.get("mouse", False)
-                 else " · 滾輪開（框選需 /mouse 關閉）")
+        hint += (" · 可框選複製（滾輪/點開思考:/mouse）"
+                 if not snap.get("mouse", False)
+                 else " · 滾輪＋點開思考（框選需 /mouse 關閉）")
         if self.scroll_off > 0:
             hint = f"[↑{self.scroll_off}行 PgDn回底] " + hint
         _addstr(self.stdscr, y, 0, ("  " + hint).ljust(cols),
@@ -498,7 +507,7 @@ class _View:
         return self._ESC_MAP.get(seq, "\x1b")   # 未知序列 → 當作 Esc
 
     def _read_mouse_params(self):
-        """KEY_MOUSE 之後，收齊漏出的 SGR 參數（如 64;10;5M）並判滾輪。"""
+        """KEY_MOUSE 之後，收齊漏出的 SGR 參數（如 64;10;5M）再判是什麼事件。"""
         seq = ""
         self.stdscr.nodelay(True)
         try:
@@ -514,22 +523,35 @@ class _View:
                     break
         finally:
             self.stdscr.timeout(60)
-        return self._wheel_from_cb(seq.split(";")[0])
+        return self._mouse_event(seq)
 
     @staticmethod
     def _sgr_mouse(seq: str):
-        return _View._wheel_from_cb(seq[2:].split(";")[0])
+        return _View._mouse_event(seq[2:])
 
     @staticmethod
-    def _wheel_from_cb(cb_str: str):
+    def _mouse_event(params: str):
+        """SGR 滑鼠參數 `Cb;Cx;Cy` 加結尾 M(按下)/m(放開) → 內部事件。
+
+        座標是 1 起算，轉成 curses 的 0 起算再往外傳。
+        """
+        final = params[-1:]
+        bits = (params[:-1] if final in "Mm" else params).split(";")
         try:
-            cb = int(cb_str)
-        except (ValueError, TypeError):
+            cb = int(bits[0])
+        except (ValueError, IndexError):
             return _MOUSE_IGNORE
         # 滾輪：bit6(64) 標示滾輪；最低位 0=上、1=下（可帶 Ctrl/Shift 等修飾位）
         if cb & 0x40:
             return _WHEEL_DOWN if (cb & 1) else _WHEEL_UP
-        return _MOUSE_IGNORE      # 其他滑鼠事件（點擊/移動）忽略
+        # 左鍵按下：低兩位 = 0（其他鍵不管），bit5(32) 是拖曳中的移動不算點擊。
+        # 只認「按下」不認「放開」，否則一次點擊會被算成兩次切換。
+        if final == "M" and not cb & 0x23:
+            try:
+                return (_CLICK, int(bits[1]) - 1, int(bits[2]) - 1)
+            except (ValueError, IndexError):
+                return _MOUSE_IGNORE
+        return _MOUSE_IGNORE      # 放開、中/右鍵、拖曳：都不處理
 
     def loop(self) -> None:
         self.stdscr.timeout(60)
@@ -555,6 +577,9 @@ class _View:
                 continue
             if key == _MOUSE_IGNORE:
                 continue
+            if isinstance(key, tuple) and key[:1] == (_CLICK,):
+                self._on_click(key[1], key[2])
+                continue
             if key in (_WHEEL_UP, _WHEEL_DOWN):
                 self._on_wheel(1 if key == _WHEEL_UP else -1)
             elif self.overlay:
@@ -570,6 +595,19 @@ class _View:
         else:
             self.scroll_off = max(0, self.scroll_off + direction * 3)  # 上=看更舊
         self.dirty.set()
+
+    def _on_click(self, x: int, y: int) -> None:
+        """點擊只有座標、沒有元件，所以靠 `_hits`（畫的時候記下的列→目標）對應。
+
+        點在沒有目標的地方就什麼都不做——不要順手把它當成「關掉浮層」之類的
+        額外行為，那會讓誤觸變成破壞性操作。
+        """
+        if self.overlay:
+            return
+        target = self._hits.get(y)
+        if target:
+            self.ctl.toggle_thinking_block(target)
+            self.dirty.set()
 
     def _on_ctrl_c(self) -> None:
         if self.overlay:
@@ -862,9 +900,10 @@ def _main(stdscr, project: Project, splash: bool | None = None) -> None:
     stdscr.keypad(True)
     _init_colors()
     ctl = TuiController(project)
-    # 滑鼠滾輪預設**關閉**。開啟 X11 滑鼠回報（?1000h）之後，終端機的左鍵
+    # 滑鼠預設**關閉**。開啟 X11 滑鼠回報（?1000h）之後，終端機的左鍵
     # 按下/放開會被程式吃掉，使用者就無法框選複製——而「複製 AI 的回覆」
-    # 是聊天工具的核心需求，比滾輪重要。要滾輪的人用 /mouse 打開。
+    # 是聊天工具的核心需求，比滾輪重要。要滾輪、或想點開收合的思考，用
+    # /mouse 打開（多數終端機仍可按住 Option/Fn/Shift 臨時框選）。
     set_mouse_reporting(ctl.mouse_enabled)
     set_bracketed_paste(True)
     set_alt_scroll(True)

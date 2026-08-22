@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ccb.chat.controller import TuiController
 from ccb.chat.inputbuffer import InputBuffer
-from ccb.chat.tui import _View, _common_prefix
+from ccb.chat.tui import (_CLICK, _MOUSE_IGNORE, _WHEEL_DOWN, _WHEEL_UP,
+                          _View, _common_prefix)
 from ccb.config import Project
 
 
@@ -318,6 +319,66 @@ class TerminalModeTest(unittest.TestCase):
             with redirect_stdout(buf):
                 set_alt_scroll(enabled)
             self.assertEqual(buf.getvalue(), expected)
+
+
+class MouseEventTest(unittest.TestCase):
+    """SGR 滑鼠序列 → 內部事件。滾輪早就在用了，這裡多認一個左鍵點擊。
+
+    序列長這樣：`ESC [ < Cb ; Cx ; Cy M`（按下）或 `… m`（放開），座標 1 起算。
+    """
+
+    def test_wheel_still_works(self):
+        self.assertEqual(_View._mouse_event("64;10;5M"), _WHEEL_UP)
+        self.assertEqual(_View._mouse_event("65;10;5M"), _WHEEL_DOWN)
+
+    def test_left_press_becomes_a_click_with_zero_based_coords(self):
+        self.assertEqual(_View._mouse_event("0;13;7M"), (_CLICK, 12, 6))
+
+    def test_release_is_ignored(self):
+        """按下＋放開是兩個事件；兩個都收下的話一次點擊會切換兩次。"""
+        self.assertEqual(_View._mouse_event("0;13;7m"), _MOUSE_IGNORE)
+
+    def test_drag_and_other_buttons_are_ignored(self):
+        self.assertEqual(_View._mouse_event("32;13;7M"), _MOUSE_IGNORE)  # 拖曳
+        self.assertEqual(_View._mouse_event("2;13;7M"), _MOUSE_IGNORE)   # 右鍵
+
+    def test_modifier_keys_still_count_as_a_click(self):
+        """Shift/Alt/Ctrl 只是加修飾位（4/8/16），按的還是左鍵。"""
+        self.assertEqual(_View._mouse_event("16;3;4M"), (_CLICK, 2, 3))
+
+    def test_malformed_sequences_never_raise(self):
+        for bad in ("", "abc", "0;M", "0;x;y M"):
+            self.assertEqual(_View._mouse_event(bad), _MOUSE_IGNORE, bad)
+
+    def test_prefixed_form_is_parsed_too(self):
+        """自行組裝跳脫序列時拿到的是含 `[<` 前綴的整串。"""
+        self.assertEqual(_View._sgr_mouse("[<0;3;9M"), (_CLICK, 2, 8))
+
+
+class ClickDispatchTest(unittest.TestCase):
+    """點擊只有座標、沒有元件，靠畫的時候記下的「螢幕列 → 目標」對應。"""
+
+    def setUp(self):
+        self.view = _make_view()
+        self.view.overlay = None
+        self.view.dirty = threading.Event()
+        self.view._hits = {7: "1000.500000#0"}
+
+    def test_clicking_a_summary_toggles_that_block(self):
+        self.view._on_click(4, 7)
+        self.assertEqual(self.view.ctl.expanded_thinking, {"1000.500000#0"})
+        self.view._on_click(4, 7)
+        self.assertEqual(self.view.ctl.expanded_thinking, set())
+
+    def test_clicking_empty_space_does_nothing(self):
+        self.view._on_click(4, 3)
+        self.assertEqual(self.view.ctl.expanded_thinking, set())
+
+    def test_clicks_are_ignored_while_an_overlay_is_open(self):
+        """浮層蓋在對話上，底下那些列的座標已經不代表原來的東西了。"""
+        self.view.overlay = {"kind": "info", "items": [], "sel": 0, "scroll": 0}
+        self.view._on_click(4, 7)
+        self.assertEqual(self.view.ctl.expanded_thinking, set())
 
 
 if __name__ == "__main__":

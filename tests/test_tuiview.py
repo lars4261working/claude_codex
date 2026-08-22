@@ -6,7 +6,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ccb.chat.tuiview import build_lines, char_width, display_width, wrap_text
+from ccb.chat.tuiview import (build_lines, build_lines_with_hits, char_width,
+                             display_width, thinking_key, wrap_text)
 
 
 class WidthTest(unittest.TestCase):
@@ -153,7 +154,7 @@ class InterleavedRenderTest(unittest.TestCase):
     def test_thinking_is_collapsed_by_default(self):
         """Qwen 開了思考會吐幾十上百行，全部攤開會把前面的對話推出畫面。"""
         texts = [t for t, _ in self._lines(self.MSG, expand=False)]
-        self.assertIn("💭 思考 1 段（/think 展開）", texts)
+        self.assertIn("💭 思考 1 段（/think 展開，/mouse 後可點）", texts)
         self.assertNotIn("💭 先列目錄", texts)
         # 工具與說明不受影響，照常交錯
         self.assertIn("⚙ list_dir .", texts)
@@ -163,7 +164,7 @@ class InterleavedRenderTest(unittest.TestCase):
         msg = dict(self.MSG, parts=[{"t": "act", "v": f"💭 想法{i}"} for i in range(5)]
                    + [{"t": "text", "v": "結論"}])
         texts = [t for t, _ in self._lines(msg, expand=False)]
-        self.assertIn("💭 思考 5 段（/think 展開）", texts)
+        self.assertIn("💭 思考 5 段（/think 展開，/mouse 後可點）", texts)
         self.assertEqual(len([t for t in texts if t.startswith("💭")]), 1)
 
     def test_live_message_shows_the_latest_thought(self):
@@ -184,6 +185,86 @@ class InterleavedRenderTest(unittest.TestCase):
         self.assertIn("Qwen·Q（回覆中…）：", texts)
         self.assertLess(texts.index("💭 先列目錄"), texts.index("⚙ list_dir ."))
         self.assertLess(texts.index("先看結構。"), texts.index("⚙ list_dir ."))
+
+
+class ThinkingClickTest(unittest.TestCase):
+    """收合起來的思考要能用滑鼠點開，不必用 /think 把整場對話全攤開。
+
+    curses 沒有元件樹，點擊只有 (x, y)，所以攤平的同時要記下每一行屬於誰。
+    """
+
+    def _msg(self, ts=1000.5, n=3):
+        return {"role": "assistant", "backend": "qwen", "model": "Q", "ts": ts,
+                "text": "結論", "ok": True,
+                "parts": [{"t": "act", "v": f"💭 想法{i}"} for i in range(n)]
+                         + [{"t": "text", "v": "結論"}]}
+
+    def _snap(self, **over):
+        snap = {"messages": [self._msg()], "expand_thinking": False}
+        snap.update(over)
+        return snap
+
+    def _find(self, snap, needle):
+        lines, hits = build_lines_with_hits(snap, 60)
+        for (text, _), hit in zip(lines, hits):
+            if needle in text:
+                return text.strip(), hit
+        return None, None
+
+    def test_hits_line_up_with_lines(self):
+        lines, hits = build_lines_with_hits(self._snap(), 60)
+        self.assertEqual(len(lines), len(hits))
+
+    def test_summary_line_carries_the_block_key(self):
+        text, hit = self._find(self._snap(), "思考 3 段")
+        self.assertEqual(hit, thinking_key(self._msg(), 0))
+        self.assertIn("/think 展開", text, "滑鼠沒開時不能叫人去點")
+
+    def test_label_says_click_once_mouse_is_on(self):
+        text, hit = self._find(self._snap(mouse=True), "思考 3 段")
+        self.assertEqual(text, "💭 思考 3 段（點一下展開）")
+        self.assertIsNotNone(hit)
+
+    def test_clicked_block_expands_and_keeps_a_header_to_click_back(self):
+        key = thinking_key(self._msg(), 0)
+        snap = self._snap(mouse=True, expanded_thinking={key})
+        texts = [t.strip() for t, _ in build_lines(snap, 60)]
+        self.assertIn("💭 思考 3 段（點一下收合）", texts,
+                      "展開後沒有標頭就沒東西可以點回去")
+        self.assertIn("💭 想法0", texts)
+        self.assertIn("💭 想法2", texts)
+
+    def test_other_blocks_stay_collapsed(self):
+        """點開一段不該把整場對話的思考都攤開——那是 /think 的事。"""
+        other = dict(self._msg(ts=2000.5), parts=[{"t": "act", "v": "💭 另一段"}])
+        snap = {"messages": [self._msg(), other], "expand_thinking": False,
+                "mouse": True, "expanded_thinking": {thinking_key(self._msg(), 0)}}
+        texts = [t.strip() for t, _ in build_lines(snap, 60)]
+        self.assertIn("💭 想法0", texts)
+        self.assertNotIn("💭 另一段", texts)
+
+    def test_think_toggle_still_wins_and_draws_no_header(self):
+        """/think 全開時維持舊行為：全部攤開、不畫摘要行。"""
+        texts = [t.strip() for t, _ in
+                 build_lines(self._snap(expand_thinking=True, mouse=True), 60)]
+        self.assertIn("💭 想法0", texts)
+        self.assertFalse([t for t in texts if "思考 3 段" in t])
+
+    def test_key_follows_the_message_not_its_position(self):
+        """/compact、/rewind 會讓索引整批位移，用索引當鍵會對到別段。"""
+        msg = self._msg(ts=1234.5)
+        self.assertEqual(thinking_key(msg, 0), thinking_key(dict(msg), 0))
+        self.assertNotEqual(thinking_key(msg, 0), thinking_key(self._msg(ts=9.5), 0))
+        self.assertNotEqual(thinking_key(msg, 0), thinking_key(msg, 1))
+
+    def test_live_message_gets_a_placeholder_key(self):
+        """進行中的回覆還沒有 ts；鍵先用 p 佔位，寫進對話後再接過去。"""
+        pending = {"backend": "qwen", "model": "", "text": "",
+                   "parts": [{"t": "act", "v": "💭 想法0"}], "activities": [],
+                   "images": []}
+        _, hit = self._find({"messages": [], "pending": pending,
+                             "expand_thinking": False, "mouse": True}, "思考 1 段")
+        self.assertEqual(hit, "p#0")
 
 
 if __name__ == "__main__":

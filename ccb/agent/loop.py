@@ -356,9 +356,13 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
     # 續寫：finish_reason == "length" 是「被砍斷」不是「寫完了」。只印一行
     # 「已達上限」等於把半句話丟給使用者；而且工具結果不會留到下一回合
     # （history 只帶 user/assistant），叫使用者「再問一次」等於整批檔案重讀。
+    # **刻意不看 `deadline`**：回合牆鐘是拿來停掉「探索停不下來」的，不是拿來
+    # 放棄一段已經寫了一半的答案。而截斷本來就發生在跑很久的回合尾巴——用回合
+    # 上限擋續寫，等於專挑最需要它的時候不做（實際發生過：23 次工具、11 輪之後
+    # 被砍斷，續寫因為超過 900 秒而整個跳過，使用者只拿到半句話）。
+    # 續寫的成本上限由 MAX_CONTINUATIONS 管，最多兩次呼叫，夠有界了。
     while (truncated and result.ok and not is_stopped()
-           and result.continuations < limits.MAX_CONTINUATIONS
-           and time.time() < deadline):
+           and result.continuations < limits.MAX_CONTINUATIONS):
         result.continuations += 1
         note(f"回答被長度上限截斷，自動接續第 {result.continuations} 段")
         # 被砍斷的那一段還沒回填過，先補進去；接續指示走 role="tool"，
