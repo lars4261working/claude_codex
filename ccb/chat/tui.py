@@ -69,6 +69,16 @@ def _write_term(seq: str) -> None:
         pass
 
 
+def set_alt_scroll(enabled: bool) -> None:
+    """開/關 alternate scroll mode（DECSET 1007）。
+
+    開啟後，在替代畫面（curses 用的那個）裡滾動滾輪，終端機會送出**方向鍵**
+    而不是滑鼠事件。這正是我們要的：不必開滑鼠回報（那會讓左鍵被程式吃掉、
+    無法框選複製），滾輪照樣能捲動。不支援的終端機會忽略這個序列。
+    """
+    _write_term("\x1b[?1007h" if enabled else "\x1b[?1007l")
+
+
 def set_bracketed_paste(enabled: bool) -> None:
     """開/關 bracketed paste。
 
@@ -353,8 +363,8 @@ class _View:
                     f"  沒有以 {prefix} 開頭的指令（/help 看全部）".ljust(cols),
                     _STYLE_ATTR.get("err"), cols)
             return
-        hint = ("Enter送出 · Tab補全 · Ctrl+P模型 · Ctrl+K skill · "
-                "Ctrl+L對話 · /help")
+        hint = ("Enter送出 · Tab補全 · ↑↓/PgUp/PgDn捲動 · "
+                "Ctrl+P模型 · Ctrl+L對話 · /help")
         # 滾輪關著時要讓人知道「可以框選」也知道「滾輪去哪了」——
         # 否則習慣用滾輪的人會以為壞掉。
         hint += (" · 可框選複製（滾輪:/mouse）" if not snap.get("mouse", False)
@@ -644,9 +654,17 @@ class _View:
         elif key == curses.KEY_RIGHT:
             self.inp.right()
         elif key == curses.KEY_UP:
-            self.inp.up()
+            # inp.up() 只在**邏輯行之間**移動，沒有換行時它本來就什麼都不做——
+            # 所以拿來捲動是免費的。配合 alternate scroll，滾輪也走這條路。
+            if "\n" in self.inp.text:
+                self.inp.up()
+            else:
+                self.scroll_off += 3
         elif key == curses.KEY_DOWN:
-            self.inp.down()
+            if "\n" in self.inp.text:
+                self.inp.down()
+            else:
+                self.scroll_off = max(0, self.scroll_off - 3)
         elif key == curses.KEY_HOME:
             self.inp.home()
         elif key == curses.KEY_END:
@@ -849,11 +867,13 @@ def _main(stdscr, project: Project, splash: bool | None = None) -> None:
     # 是聊天工具的核心需求，比滾輪重要。要滾輪的人用 /mouse 打開。
     set_mouse_reporting(ctl.mouse_enabled)
     set_bracketed_paste(True)
+    set_alt_scroll(True)
     view = _View(stdscr, ctl)
     if ctl.show_startup if splash is None else splash:
         view.open_startup()
     try:
         view.loop()
     finally:
+        set_alt_scroll(False)
         set_bracketed_paste(False)
         set_mouse_reporting(False)

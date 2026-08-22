@@ -254,5 +254,71 @@ class HeaderLayoutTest(unittest.TestCase):
         self.assertEqual(snap["project_path"], str(project.root))
 
 
+class ScrollKeysTest(unittest.TestCase):
+    """↑↓ 在單行輸入時拿來捲動對話。
+
+    滑鼠回報預設是關的（開了就不能框選複製），所以滾輪原本什麼都做不到，
+    使用者「滾輪上下無法看到之前跑了什麼」。開 alternate scroll（?1007h）
+    之後滾輪會送方向鍵，走的就是這條路。
+
+    這是免費的：InputBuffer.up()/down() 只在**邏輯行之間**移動，
+    沒有換行時它們本來就是無動作。
+    """
+
+    def setUp(self):
+        self.view = _make_view()
+        self.view.dirty = threading.Event()
+        self.view.scroll_off = 0
+
+    def test_arrows_scroll_when_input_has_no_newline(self):
+        import curses
+        self.view._handle_special(curses.KEY_UP)
+        self.assertEqual(self.view.scroll_off, 3)
+        self.view._handle_special(curses.KEY_UP)
+        self.assertEqual(self.view.scroll_off, 6)
+        self.view._handle_special(curses.KEY_DOWN)
+        self.assertEqual(self.view.scroll_off, 3)
+
+    def test_scroll_never_goes_negative(self):
+        import curses
+        for _ in range(5):
+            self.view._handle_special(curses.KEY_DOWN)
+        self.assertEqual(self.view.scroll_off, 0)
+
+    def test_arrows_move_the_cursor_when_input_is_multiline(self):
+        import curses
+        for ch in "第一行":
+            self.view.inp.insert(ch)
+        self.view.inp.newline()
+        for ch in "第二行":
+            self.view.inp.insert(ch)
+        before = self.view.scroll_off
+        self.view._handle_special(curses.KEY_UP)
+        self.assertEqual(self.view.scroll_off, before, "多行輸入時不該捲動")
+        self.assertEqual(self.view.inp.text[:self.view.inp.cursor].count("\n"), 0,
+                         "游標應該移到第一行")
+
+    def test_typing_a_single_long_line_still_scrolls(self):
+        """單行很長時 up()/down() 本來就無效，拿來捲動不損失任何功能。"""
+        import curses
+        for ch in "很長的一行輸入" * 5:
+            self.view.inp.insert(ch)
+        self.view._handle_special(curses.KEY_UP)
+        self.assertEqual(self.view.scroll_off, 3)
+
+
+class TerminalModeTest(unittest.TestCase):
+    def test_alt_scroll_sequences(self):
+        """?1007h 讓滾輪在替代畫面送方向鍵——不必開滑鼠回報就能捲動。"""
+        import io
+        from contextlib import redirect_stdout
+        from ccb.chat.tui import set_alt_scroll
+        for enabled, expected in ((True, "\x1b[?1007h"), (False, "\x1b[?1007l")):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                set_alt_scroll(enabled)
+            self.assertEqual(buf.getvalue(), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

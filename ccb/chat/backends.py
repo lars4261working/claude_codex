@@ -532,15 +532,27 @@ class _QwenServerManager:
     def shutdown(self) -> None:
         """關閉服務。這支會被 atexit 呼叫，所以必須擋下所有例外——
         在 atexit 裡拋例外只會印一堆 traceback，而模型行程照樣活著。"""
+        # 清理期間直接把 SIGINT 關掉。只靠 try/except 擋不住連按——
+        # 例外處理器本身跑到一半也會再被打斷，結果就是留下一個吃 52 GB 的
+        # 孤兒行程，外加一大坨沒人看得懂的 traceback。
+        previous = None
+        try:
+            previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        except (ValueError, OSError):            # 非主執行緒時不能設 handler
+            previous = None
         try:
             with self._lock:
                 self._shutdown_locked()
-        except KeyboardInterrupt:
+        except Exception:                        # noqa: BLE001
             proc = self.proc
             if proc and self._owned and proc.poll() is None:
                 _CLIBackend._signal_group(proc, signal.SIGKILL)
-        except Exception:                       # noqa: BLE001
-            pass
+        finally:
+            if previous is not None:
+                try:
+                    signal.signal(signal.SIGINT, previous)
+                except (ValueError, OSError):
+                    pass
 
 
 _QWEN_MANAGER = _QwenServerManager()

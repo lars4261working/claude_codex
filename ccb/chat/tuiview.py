@@ -6,6 +6,7 @@ East Asian Wide/Fullwidth 與常見 emoji 視為寬度 2，其餘 1。
 
 from __future__ import annotations
 
+import re
 import unicodedata
 
 # 常見 emoji / 符號區段（粗略，用於換行寬度估算）
@@ -71,6 +72,18 @@ def _activity_line(text: str) -> tuple[str, str]:
     return f"⚙ {text}", "meta"
 
 
+_BLANK_RUN = re.compile(r"\n{3,}")
+
+
+def _tidy(text: str) -> str:
+    """把模型吐出來的連續空行壓成一個。
+
+    它常在工具呼叫前後多打好幾個換行，畫面上就是一大片空白，
+    看起來像壞掉（實際回報：「還可以看到不開看的地方」）。
+    """
+    return _BLANK_RUN.sub("\n\n", text.strip())
+
+
 def _is_thinking(value: str) -> bool:
     return value.startswith("💭")
 
@@ -107,7 +120,7 @@ def _render_body(add, msg: dict, expand_thinking: bool = False,
             elif kind == "img":
                 add(f"🖼 圖片：{value}", "img", indent="  ")
             elif value.strip():
-                add(value.strip(), "text", indent="  ")
+                add(_tidy(value), "text", indent="  ")
             index += 1
         return
     thinking = [a for a in msg.get("activities", []) if _is_thinking(a)]
@@ -119,7 +132,7 @@ def _render_body(add, msg: dict, expand_thinking: bool = False,
         line, style = _activity_line(act)
         add(line, style, indent="  ")
     if (msg.get("text") or "").strip():
-        add(msg["text"], "text", indent="  ")
+        add(_tidy(msg["text"]), "text", indent="  ")
     for rel in msg.get("images", []):
         add(f"🖼 圖片：{rel}", "img", indent="  ")
 
