@@ -1023,6 +1023,10 @@ class TuiController:
             "busy": self.busy,
             "status": self.status,
             "title": self.conv.title or "（新對話）",
+            # 使用者會在不同專案間切換（claude_codex、mlx-lm…），
+            # 標題列只顯示對話標題的話，看不出自己現在在哪個資料夾動手。
+            "project": self.project.root.name,
+            "project_path": str(self.project.root),
             "conv_id": self.conv.id,
             "messages": list(self.conv.messages),
             "pending": dict(pending) if pending else None,

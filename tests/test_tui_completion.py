@@ -202,5 +202,57 @@ class StartupNavigationTest(unittest.TestCase):
         self.assertIsNone(self.view.overlay)
 
 
+class HeaderLayoutTest(unittest.TestCase):
+    """標題列的欄位重要性：用哪個 AI ＞ 在哪個資料夾 ＞ 一次性提示 ＞ 對話標題。
+
+    資料夾要在標題列，因為使用者會在不同專案間切換（claude_codex、mlx-lm…），
+    只顯示對話標題的話看不出自己現在在哪裡動手。
+    """
+
+    def _header(self, cols=100, tag="[Qwen 本機·Qwen3.8-27B]", folder="mlx-lm",
+                title="（新對話）", trailer=""):
+        # 直接用實作那支，不要在測試裡複製一份排版邏輯——
+        # 複製的話實作改了測試也抓不到。
+        from ccb.chat.tui import build_header
+        return build_header(cols, tag, folder, title, trailer)
+
+    def test_shows_folder_and_conversation(self):
+        out = self._header()
+        self.assertIn("📁 mlx-lm", out)
+        self.assertIn("💬 （新對話）", out)
+
+    def test_never_exceeds_the_terminal_width(self):
+        from ccb.chat.tuiview import display_width
+        cases = [
+            (120, "mlx-lm", "（新對話）", "已開新對話（Qwen（本機））"),
+            (100, "claude_codex", "查看這個專案的 codex 在哪裡實作", ""),
+            (80, "claude_codex", "查看這個專案的 codex 在哪裡實作", "意圖分類器：qwen"),
+            (60, "mlx-lm", "很長很長很長很長的對話標題", "設定已套用"),
+            (40, "some-really-long-folder-name", "標題", "提示訊息很長很長"),
+            (30, "x", "標題", "提示"),
+        ]
+        for cols, folder, title, trailer in cases:
+            out = self._header(cols, folder=folder, title=title, trailer=trailer)
+            self.assertLessEqual(display_width(out), cols,
+                                 f"寬 {cols} 時超出：{out!r}")
+
+    def test_folder_survives_when_space_is_tight(self):
+        """空間不夠時先犧牲標題，資料夾要留著——那是「我在哪」的答案。"""
+        out = self._header(70, title="很長很長很長很長很長的對話標題",
+                           trailer="這是一段很長的提示訊息")
+        self.assertIn("📁", out)
+
+    def test_snapshot_carries_project_name(self):
+        import tempfile
+        from ccb.config import Project
+        root = Path(tempfile.mkdtemp(prefix="ccb-hdr-"))
+        (root / ".ai-shared").mkdir()
+        project = Project(root)
+        snap = TuiController(project).snapshot()
+        # macOS 的 /var 實際是 /private/var，比對要跟 Project 解析後的一致
+        self.assertEqual(snap["project"], project.root.name)
+        self.assertEqual(snap["project_path"], str(project.root))
+
+
 if __name__ == "__main__":
     unittest.main()

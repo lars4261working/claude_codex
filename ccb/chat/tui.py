@@ -96,6 +96,44 @@ _PASTE_BEGIN = object()
 _PASTE_FINISH = object()
 
 
+def build_header(cols: int, tag: str, folder: str, title: str,
+                 trailer: str = "") -> str:
+    """組標題列。欄位重要性由高到低：
+
+        用哪個 AI（tag） ＞ 在哪個資料夾 ＞ 一次性的提示 ＞ 對話標題
+
+    資料夾要在標題列，因為使用者會在不同專案間切換（claude_codex、mlx-lm…），
+    只顯示對話標題的話看不出自己現在在哪裡動手。
+    提示排在標題前面，是因為提示只出現一次、標題隨時看得到。
+
+    版面預算：head ＋（" · 💬 " 6 欄 ＋ 標題）＋（"   " 3 欄 ＋ 提示）
+    """
+    title_sep, trailer_gap = 6, 3
+    base = f" ccb tui · {tag}"
+    # 資料夾名稱本身可能很長，不裁的話光是 head 就會超出畫面
+    available = cols - display_width(base)
+    if folder and available > 12:
+        head = base + f" · 📁 {_clip_display(folder, max(6, available // 2))}"
+    else:
+        head = base
+
+    def room_for(trail: str) -> int:
+        used = display_width(head) + title_sep
+        if trail:
+            used += trailer_gap + display_width(trail)
+        return cols - used
+
+    room = room_for(trailer)
+    if trailer and room < 6:
+        budget = cols - display_width(head) - trailer_gap - title_sep - 6
+        trailer = _clip_display(trailer, max(8, budget)) if budget >= 8 else ""
+        room = room_for(trailer)
+    shown = _clip_display(title, room) if room >= 4 else ""
+    out = head + (f" · 💬 {shown}" if shown else "") + (f"   {trailer}" if trailer else "")
+    # 最後一道保險：極窄畫面下前面的預算都不夠用時，直接硬裁
+    return out if display_width(out) <= cols else _clip_display(out, cols)
+
+
 def _clip_display(text: str, columns: int) -> str:
     """依顯示寬度截字串（CJK 佔兩欄），截到就補省略號。"""
     if columns <= 0:
@@ -239,18 +277,11 @@ class _View:
                        + (f" {_fmt_dur(spent)}" if spent >= 5 else ""))
         elif toast:
             trailer = str(toast)
-        head = f" ccb tui · {tag} 📁 "
-        title = snap["title"]
-        if trailer:
-            # 提示訊息比標題重要——標題隨時看得到，提示只出現一次。
-            # 空間不夠時截標題，不要讓提示被擠出畫面外（實際發生過：
-            # 改了設定卻完全看不到任何回饋，以為沒生效）。
-            room = cols - display_width(head) - display_width(trailer) - 4
-            if room < 8:
-                trailer = _clip_display(trailer, max(10, cols - display_width(head) - 12))
-                room = cols - display_width(head) - display_width(trailer) - 4
-            title = _clip_display(title, max(6, room))
-        h = head + title + (f"   {trailer}" if trailer else "")
+        # 欄位重要性由高到低：用哪個 AI ＞ 在哪個資料夾 ＞ 一次性的提示 ＞ 對話標題。
+        # 資料夾要在標題列，因為使用者會在不同專案間切換（claude_codex、mlx-lm…），
+        # 只顯示對話標題的話看不出自己現在在哪裡動手。
+        h = build_header(cols, tag, snap.get("project") or "",
+                         snap["title"], trailer)
         _addstr(self.stdscr, 0, 0, h.ljust(cols), curses.A_REVERSE, cols)
 
     def _toast(self):
