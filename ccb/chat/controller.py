@@ -626,6 +626,15 @@ class TuiController:
             lines.append(_clip_w("👁 唯讀範圍  " + "、".join(
                 _shorten_path(x, 40) for x in scopes), 74))
 
+        # 跑到一半原始碼被更新（例如剛 git pull 或正在開發）——Python 不會重載，
+        # 使用者會以為「修好的東西沒生效」。直接講出來。
+        from ..util import source_changed_since_start
+        changed = source_changed_since_start()
+        if changed:
+            lines.append(f"⚠ 程式碼在本次啟動後又更新了"
+                         f"（{time.strftime('%H:%M', time.localtime(changed))}）"
+                         f"——離開再重開 ccb 才會生效")
+
         handoff = self.project.handoff_file
         if handoff.is_file():
             stat = handoff.stat()

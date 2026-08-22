@@ -373,6 +373,35 @@ class RouteResetTest(unittest.TestCase):
         self.assertEqual(self.project.config["qwen_max_tokens"], 999)
 
 
+class StaleBuildWarningTest(unittest.TestCase):
+    """Python 只在啟動時讀一次 .py。跑到一半改原始碼對這個行程毫無影響，
+    但使用者看不出來，會以為「你說修好的東西沒生效」——實際發生過兩次。
+    """
+
+    def test_no_warning_when_source_is_untouched(self):
+        root = Path(tempfile.mkdtemp(prefix="ccb-stale-"))
+        (root / ".ai-shared").mkdir()
+        ctl = TuiController(Project(root))
+        self.assertFalse([l for l in ctl.startup_info() if "重開 ccb" in l])
+
+    def test_warns_when_a_source_file_is_newer_than_the_process(self):
+        import os
+        import time as _time
+        from ccb import util
+        root = Path(tempfile.mkdtemp(prefix="ccb-stale2-"))
+        (root / ".ai-shared").mkdir()
+        ctl = TuiController(Project(root))
+        target = Path(util.__file__)
+        original = target.stat().st_mtime
+        future = _time.time() + 120
+        os.utime(target, (future, future))
+        try:
+            warned = [l for l in ctl.startup_info() if "重開 ccb" in l]
+            self.assertTrue(warned, "原始碼比行程新時要提醒重開")
+        finally:
+            os.utime(target, (original, original))
+
+
 class SettingsOverlayTest(unittest.TestCase):
     """TUI 的設定浮層：沒有滑鼠可點的按鈕，這就是「設定」的入口。"""
 

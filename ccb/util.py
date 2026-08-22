@@ -2,6 +2,29 @@
 
 from __future__ import annotations
 
+import time
+from pathlib import Path
+
+# 這個 Python 行程載入 ccb 的時刻。Python 只在啟動時讀一次 .py，
+# 之後改原始碼對正在跑的行程沒有任何影響——但使用者看不出來，
+# 會以為「修好的東西沒生效」。用這個時間戳跟檔案 mtime 比對就講得出來。
+_LOADED_AT = time.time()
+
+
+def source_changed_since_start() -> float:
+    """ccb 套件裡有沒有 .py 比本行程啟動還新？有的話回傳最新的 mtime，否則 0。"""
+    newest = 0.0
+    try:
+        package = Path(__file__).resolve().parent
+        for path in package.rglob("*.py"):
+            try:
+                newest = max(newest, path.stat().st_mtime)
+            except OSError:
+                continue
+    except OSError:
+        return 0.0
+    return newest if newest > _LOADED_AT + 1 else 0.0
+
 import sys
 
 _USE_COLOR = sys.stdout.isatty()
