@@ -60,6 +60,45 @@ def wrap_text(text: str, width: int) -> list[str]:
     return lines
 
 
+def _activity_line(text: str) -> tuple[str, str]:
+    """一則活動 → (要顯示的文字, 樣式)。
+
+    思考（💭 開頭）本身就有記號了，再加一個 ⚙ 會變成「⚙ 💭 …」很醜，
+    而且思考跟工具是兩種不同的東西，視覺上該分得開。
+    """
+    if text.startswith("💭"):
+        return text, "hint"
+    return f"⚙ {text}", "meta"
+
+
+def _render_body(add, msg: dict) -> None:
+    """畫一則 AI 回覆的內容。
+
+    有 parts（時間序）就照順序交錯畫——思考、工具、說明本來就是交替發生的，
+    分成「活動全部在上、文字全部在下」會讓人完全對不起來哪段思考對應哪句話。
+    舊對話沒有 parts，退回舊的分段畫法。
+    """
+    parts = msg.get("parts")
+    if parts:
+        for part in parts:
+            kind, value = part.get("t"), part.get("v", "")
+            if kind == "act":
+                line, style = _activity_line(value)
+                add(line, style, indent="  ")
+            elif kind == "img":
+                add(f"🖼 圖片：{value}", "img", indent="  ")
+            elif value.strip():
+                add(value.strip(), "text", indent="  ")
+        return
+    for act in msg.get("activities", []):
+        line, style = _activity_line(act)
+        add(line, style, indent="  ")
+    if (msg.get("text") or "").strip():
+        add(msg["text"], "text", indent="  ")
+    for rel in msg.get("images", []):
+        add(f"🖼 圖片：{rel}", "img", indent="  ")
+
+
 def _backend_label(b: str) -> str:
     return {"claude": "Claude", "codex": "Codex", "qwen": "Qwen"}.get(b, b)
 
@@ -88,11 +127,7 @@ def build_lines(snapshot: dict, width: int) -> list[tuple[str, str]]:
             b = msg.get("backend", "claude")
             head = f"{_backend_label(b)}" + (f"·{msg['model']}" if msg.get("model") else "")
             add(head + "：", b)
-            for act in msg.get("activities", []):
-                add(f"⚙ {act}", "meta", indent="  ")
-            add(msg.get("text", ""), "text", indent="  ")
-            for rel in msg.get("images", []):
-                add(f"🖼 圖片：{rel}", "img", indent="  ")
+            _render_body(add, msg)
             if msg.get("error"):
                 add(f"⚠ {msg['error']}", "err", indent="  ")
         out.append(("", "text"))   # 訊息間空行
@@ -110,10 +145,5 @@ def build_lines(snapshot: dict, width: int) -> list[tuple[str, str]]:
         add(head + "（回覆中…）：", b)
         if p.get("route"):
             add(f"🧭 {p['route']}", "meta", indent="  ")
-        for act in p.get("activities", []):
-            add(f"⚙ {act}", "meta", indent="  ")
-        if p.get("text"):
-            add(p["text"], "text", indent="  ")
-        for rel in p.get("images", []):
-            add(f"🖼 圖片：{rel}", "img", indent="  ")
+        _render_body(add, p)
     return out

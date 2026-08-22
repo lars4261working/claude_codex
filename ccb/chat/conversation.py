@@ -131,7 +131,8 @@ class Conversation:
     def add_assistant(self, backend: str, model: str | None, text: str,
                       ok: bool, error: str | None = None,
                       activities: list[str] | None = None,
-                      images: list[str] | None = None) -> dict:
+                      images: list[str] | None = None,
+                      parts: list[dict] | None = None) -> dict:
         msg = {
             "role": "assistant", "backend": backend, "model": model,
             "text": text, "ts": time.time(), "ok": ok,
@@ -142,6 +143,12 @@ class Conversation:
             msg["activities"] = activities
         if images:
             msg["images"] = images   # 相對於 chat/images/ 的檔名（供 /api/image 服務）
+        if parts:
+            # 按發生順序排好的片段：{"t": "text"|"act"|"img", "v": …}。
+            # text/activities 兩個欄位是「分類收好」的版本（交接、複製、匯出都用它），
+            # parts 則保留**時間序**——渲染時才看得出哪段思考對應哪句話。
+            # 舊對話沒有這個欄位，渲染層要能退回舊行為。
+            msg["parts"] = parts
         self.messages.append(msg)
         return msg
 

@@ -103,5 +103,61 @@ class BuildLinesTest(unittest.TestCase):
             self.assertLessEqual(display_width(text), 12)
 
 
+class InterleavedRenderTest(unittest.TestCase):
+    """思考、工具、說明要照時間序交錯畫。
+
+    原本是「活動全部在上、文字全部在下」，使用者完全對不起來哪段思考
+    對應哪句話（實際回報：「我怎麼知道哪些思考對應哪些話」）。
+    """
+
+    MSG = {
+        "role": "assistant", "backend": "qwen", "model": "Q", "ok": True,
+        "text": "先看結構。\n找到了。",
+        "activities": ["💭 先列目錄", "list_dir .", "💭 該讀 bin/ccb", "read_file bin/ccb"],
+        "parts": [
+            {"t": "act", "v": "💭 先列目錄"},
+            {"t": "text", "v": "先看結構。"},
+            {"t": "act", "v": "list_dir ."},
+            {"t": "act", "v": "💭 該讀 bin/ccb"},
+            {"t": "act", "v": "read_file bin/ccb"},
+            {"t": "text", "v": "找到了。"},
+        ],
+    }
+
+    def _lines(self, msg):
+        return [(t.strip(), st) for t, st in build_lines({"messages": [msg]}, 60) if t.strip()]
+
+    def test_parts_are_rendered_in_order(self):
+        texts = [t for t, _ in self._lines(self.MSG)]
+        self.assertEqual(
+            texts,
+            ["Qwen·Q：", "💭 先列目錄", "先看結構。", "⚙ list_dir .",
+             "💭 該讀 bin/ccb", "⚙ read_file bin/ccb", "找到了。"])
+
+    def test_thinking_has_its_own_style_and_no_gear(self):
+        """思考本身已經有 💭，再加 ⚙ 會變成「⚙ 💭 …」；而且兩者該分得開。"""
+        pairs = dict(self._lines(self.MSG))
+        self.assertEqual(pairs["💭 先列目錄"], "hint")
+        self.assertEqual(pairs["⚙ list_dir ."], "meta")
+        self.assertFalse(any(t.startswith("⚙ 💭") for t, _ in self._lines(self.MSG)))
+
+    def test_old_messages_without_parts_still_render(self):
+        old = {k: v for k, v in self.MSG.items() if k != "parts"}
+        texts = [t for t, _ in self._lines(old)]
+        self.assertIn("⚙ list_dir .", texts)
+        self.assertIn("先看結構。", texts)
+        # 舊格式就是活動在前、文字在後，不強求順序，但不能漏東西
+        self.assertEqual(len([t for t in texts if t.startswith(("⚙", "💭"))]), 4)
+
+    def test_pending_message_also_interleaves(self):
+        pending = dict(self.MSG)
+        lines = [(t.strip(), st) for t, st in
+                 build_lines({"messages": [], "pending": pending}, 60) if t.strip()]
+        texts = [t for t, _ in lines]
+        self.assertIn("Qwen·Q（回覆中…）：", texts)
+        self.assertLess(texts.index("💭 先列目錄"), texts.index("⚙ list_dir ."))
+        self.assertLess(texts.index("先看結構。"), texts.index("⚙ list_dir ."))
+
+
 if __name__ == "__main__":
     unittest.main()

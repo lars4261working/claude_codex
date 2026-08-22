@@ -112,14 +112,27 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
 
     cid = conv.id
     stored_images: list[str] = []
+    # 按發生順序記錄，渲染層才有辦法把「思考 → 工具 → 說明」交錯畫出來
+    parts: list[dict] = []
+
+    def _append_part(kind: str, value: str) -> None:
+        if kind == "text" and parts and parts[-1]["t"] == "text":
+            parts[-1]["v"] += value        # 連續的文字片段併成一段
+            return
+        parts.append({"t": kind, "v": value})
 
     def on_ev(kind, payload):
         if kind == "image":
             rel = store_image(images_dir, cid, payload)
             if rel:
                 stored_images.append(rel)
+                _append_part("img", rel)
                 emit({"type": "image", "payload": rel})
             return
+        if kind == "delta":
+            _append_part("text", payload)
+        elif kind == "activity":
+            _append_part("act", payload)
         emit({"type": kind, "payload": payload})
 
     backend = BACKEND_CLASSES[backend_name]()
@@ -177,7 +190,7 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
         conv.set_session_id(backend_name, result["session_id"])
     conv.add_assistant(backend_name, model or None, result["text"],
                        result["ok"], error, result["activities"],
-                       images=stored_images)
+                       images=stored_images, parts=parts)
     # 成功、或雖失敗但模型已產出文字（代表它看過上下文）都推進水位線
     # （含自己剛給的回覆），避免下一輪把同段內容重送進同一個 session。
     if not result.get("resume_failed") and (result["ok"] or result["text"]):
@@ -187,5 +200,6 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
 
     emit({"type": "assistant_done", "backend": backend_name, "model": model,
           "text": result["text"], "ok": result["ok"], "error": error,
-          "activities": result["activities"], "images": stored_images})
+          "activities": result["activities"], "images": stored_images,
+          "parts": parts})
     return result

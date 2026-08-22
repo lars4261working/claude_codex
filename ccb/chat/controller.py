@@ -835,30 +835,43 @@ class TuiController:
                     + (f"·{ev['model']}" if ev.get("model") else "")
                     + f"（{ev.get('reason', '')}）")
             self.pending = {"backend": ev["backend"], "model": ev.get("model", ""),
-                            "text": "", "activities": [], "images": [], "route": note}
+                            "text": "", "activities": [], "images": [],
+                            "parts": [], "route": note}
         elif etype == "assistant_start":
             self.pending_user = None
             self.status = f"{self._backend_label(ev['backend'])} 回覆中…"
             if self.pending is None:
                 self.pending = {"backend": ev["backend"], "model": ev.get("model", ""),
-                                "text": "", "activities": [], "images": [], "route": None}
+                                "text": "", "activities": [], "images": [],
+                                "parts": [], "route": None}
             else:
                 self.pending["backend"] = ev["backend"]
                 self.pending["model"] = ev.get("model", "")
         elif etype == "delta":
             if self.pending:
                 self.pending["text"] += ev["payload"]
+                self._add_part("text", ev["payload"])
         elif etype == "activity":
             if self.pending:
                 self.pending["activities"].append(ev["payload"])
+                self._add_part("act", ev["payload"])
         elif etype == "image":
             if self.pending:
                 self.pending["images"].append(ev["payload"])
+                self._add_part("img", ev["payload"])
         elif etype == "assistant_done":
             # conv 內已有這則 assistant 訊息（engine 於 done 前寫入），清掉串流緩衝
             self.pending = None
             self.status = "" if ev.get("ok") else f"⚠ {ev.get('error') or '失敗'}"
         self._touch()
+
+    def _add_part(self, kind: str, value: str) -> None:
+        """把事件按發生順序記進 pending，渲染層才畫得出交錯的時間軸。"""
+        parts = self.pending.setdefault("parts", [])
+        if kind == "text" and parts and parts[-1]["t"] == "text":
+            parts[-1]["v"] += value
+            return
+        parts.append({"t": kind, "v": value})
 
     @staticmethod
     def _backend_label(b: str) -> str:

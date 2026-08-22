@@ -378,6 +378,63 @@ class EmptyAnswerTest(LoopTestBase):
         self.assertIn("每回合上限", result["error"], "要告訴使用者可以怎麼辦")
 
 
+class PartsRecordingTest(unittest.TestCase):
+    """engine 要把事件按發生順序記進訊息，渲染層才畫得出交錯的時間軸。"""
+
+    def test_engine_records_parts_in_order(self):
+        import tempfile as _tf
+        import ccb.chat.engine as engine_mod
+        from ccb.chat.conversation import Conversation
+        from ccb.chat.engine import TurnControl, run_turn
+        from ccb.config import Project
+        from tests.fake_backend import make_fake
+
+        root = Path(_tf.mkdtemp(prefix="ccb-parts-"))
+        (root / ".ai-shared").mkdir()
+        conv = Conversation.new(root / ".ai-shared" / "chat")
+        fake = make_fake(reply="", deltas=["先看結構。", "找到了。"],
+                         activities=["💭 想一下", "list_dir ."], session_id=None)
+        original = engine_mod.BACKEND_CLASSES
+        engine_mod.BACKEND_CLASSES = {"qwen": fake}
+        try:
+            run_turn(Project(root), conv, root / ".ai-shared" / "chat" / "images",
+                     "qwen", "", "問題", {}, lambda ev: None, TurnControl())
+        finally:
+            engine_mod.BACKEND_CLASSES = original
+
+        parts = conv.messages[-1]["parts"]
+        self.assertTrue(parts, "訊息要帶上時間序")
+        # 假後端先送 deltas 再送 activities，所以順序應該是 text → act → act
+        self.assertEqual([p["t"] for p in parts], ["text", "act", "act"])
+        self.assertEqual(parts[0]["v"], "先看結構。找到了。",
+                         "連續的文字片段要併成一段")
+        self.assertEqual(parts[1]["v"], "💭 想一下")
+
+    def test_text_and_activities_fields_are_still_populated(self):
+        """parts 是新增的，交接/複製/匯出仍然靠 text 與 activities。"""
+        import tempfile as _tf
+        import ccb.chat.engine as engine_mod
+        from ccb.chat.conversation import Conversation
+        from ccb.chat.engine import TurnControl, run_turn
+        from ccb.config import Project
+        from tests.fake_backend import make_fake
+
+        root = Path(_tf.mkdtemp(prefix="ccb-parts2-"))
+        (root / ".ai-shared").mkdir()
+        conv = Conversation.new(root / ".ai-shared" / "chat")
+        fake = make_fake(reply="完整回答", activities=["list_dir ."], session_id=None)
+        original = engine_mod.BACKEND_CLASSES
+        engine_mod.BACKEND_CLASSES = {"qwen": fake}
+        try:
+            run_turn(Project(root), conv, root / ".ai-shared" / "chat" / "images",
+                     "qwen", "", "問題", {}, lambda ev: None, TurnControl())
+        finally:
+            engine_mod.BACKEND_CLASSES = original
+        msg = conv.messages[-1]
+        self.assertEqual(msg["text"], "完整回答")
+        self.assertEqual(msg["activities"], ["list_dir ."])
+
+
 class FallbackParsingTest(LoopTestBase):
     def test_xml_tool_call_in_plain_text_is_still_executed(self):
         """推論層沒切出 tool call 時，ccb 自己從文字裡解析（保底路徑）。"""

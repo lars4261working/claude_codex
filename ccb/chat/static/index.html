@@ -69,6 +69,8 @@
   .msg.error .body { border-color: var(--err); }
   .msg .errline { color: var(--err); font-size: 13px; margin-top: 6px; }
   .activity { font-size: 12px; color: var(--dim); margin: 2px 0 2px 4px; }
+  .activity.think { font-style: italic; opacity: .78; }
+  .msg .stream > .body { margin: 4px 0; }
   .msg.summary { opacity: .82; border-left: 3px solid var(--dim); padding-left: 10px; }
   .msg.summary .chip.meta { background: transparent; border: 1px solid var(--dim); color: var(--dim); }
   .body code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; font-size: 13px; }
@@ -413,11 +415,26 @@ function addMessage(msg) {
     whoHtml = `<div class="who"><span class="chip ${b}">${backendLabel(b)}</span>` +
               (msg.model ? `<span>${esc(msg.model)}</span>` : "") + `</div>`;
   }
-  const actHtml = (msg.activities || [])
-    .map(a => `<div class="activity">⚙ ${esc(a)}</div>`).join("");
-  div.innerHTML = whoHtml + actHtml +
-    `<div class="body">${renderMarkdown(msg.text || "")}</div>` +
-    imagesHtml(msg.images) +
+  let bodyHtml;
+  if (msg.parts && msg.parts.length) {
+    // 有時間序就照順序交錯：思考、工具、說明本來就是交替發生的
+    bodyHtml = `<div class="stream">` + msg.parts.map(part => {
+      if (part.t === "act") {
+        const think = (part.v || "").startsWith("💭");
+        return `<div class="activity${think ? " think" : ""}">` +
+               `${think ? esc(part.v) : "⚙ " + esc(part.v)}</div>`;
+      }
+      if (part.t === "img") return imagesHtml([part.v]);
+      return (part.v || "").trim()
+        ? `<div class="body">${renderMarkdown(part.v)}</div>` : "";
+    }).join("") + `</div>`;
+  } else {
+    bodyHtml = (msg.activities || [])
+      .map(a => activityNode(a).outerHTML).join("") +
+      `<div class="body">${renderMarkdown(msg.text || "")}</div>` +
+      imagesHtml(msg.images);
+  }
+  div.innerHTML = whoHtml + bodyHtml +
     (msg.error ? `<div class="errline">⚠ ${esc(msg.error)}</div>` : "");
   $("messages").appendChild(div);
   scrollBottom();
@@ -436,11 +453,13 @@ function startPending(b, model) {
   div.className = "msg assistant";
   div.innerHTML = `<div class="who"><span class="chip ${b}">${backendLabel(b)}</span>` +
     (model ? `<span>${esc(model)}</span>` : "") +
-    `</div><div class="acts"></div><div class="body"><span class="cursor"></span></div>` +
-    `<div class="imgs"></div>`;
+    `</div><div class="stream"></div><div class="imgs"></div>`;
   $("messages").appendChild(div);
   scrollBottom();
-  pendingBubble = { div, rawText: "" };
+  // textBlock：目前正在長的那一段文字。遇到活動就把它設回 null，
+  // 下一段文字會另起一塊——這樣「思考→工具→說明」才會照時間交錯，
+  // 而不是活動全擠在上面、文字全擠在下面。
+  pendingBubble = { div, rawText: "", textBlock: null };
 }
 function pendingImage(rel) {
   if (!pendingBubble) startPending(streamMeta.backend, streamMeta.model);
@@ -450,19 +469,33 @@ function pendingImage(rel) {
   pendingBubble.div.querySelector(".imgs").appendChild(img);
   scrollBottom();
 }
+function activityNode(text) {
+  const div = document.createElement("div");
+  const think = text.startsWith("💭");
+  div.className = think ? "activity think" : "activity";
+  // 思考本身已經有 💭 記號，再加 ⚙ 會變成「⚙ 💭 …」
+  div.textContent = think ? text : "⚙ " + text;
+  return div;
+}
 function pendingDelta(text) {
   if (!pendingBubble) startPending(streamMeta.backend, streamMeta.model);
   pendingBubble.rawText += text;
-  pendingBubble.div.querySelector(".body").innerHTML =
-    renderMarkdown(pendingBubble.rawText) + '<span class="cursor"></span>';
+  const stream = pendingBubble.div.querySelector(".stream");
+  if (!pendingBubble.textBlock) {
+    pendingBubble.textBlock = document.createElement("div");
+    pendingBubble.textBlock.className = "body";
+    pendingBubble.textBlock.dataset.raw = "";
+    stream.appendChild(pendingBubble.textBlock);
+  }
+  const block = pendingBubble.textBlock;
+  block.dataset.raw += text;
+  block.innerHTML = renderMarkdown(block.dataset.raw) + '<span class="cursor"></span>';
   scrollBottom();
 }
 function pendingActivity(text) {
   if (!pendingBubble) startPending(streamMeta.backend, streamMeta.model);
-  const div = document.createElement("div");
-  div.className = "activity";
-  div.textContent = "⚙ " + text;
-  pendingBubble.div.querySelector(".acts").appendChild(div);
+  pendingBubble.textBlock = null;      // 活動之後的文字另起一段
+  pendingBubble.div.querySelector(".stream").appendChild(activityNode(text));
   scrollBottom();
 }
 function finishPending(ev) {
@@ -470,7 +503,8 @@ function finishPending(ev) {
   pendingBubble = null;
   addMessage({ role: "assistant", backend: ev.backend, model: ev.model,
                text: ev.text, ok: ev.ok, error: ev.error,
-               activities: ev.activities || [], images: ev.images || [] });
+               activities: ev.activities || [], images: ev.images || [],
+               parts: ev.parts || [] });
 }
 
 // ---------------- 後端 / 模型控制 ----------------
