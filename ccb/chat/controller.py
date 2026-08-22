@@ -257,6 +257,7 @@ class TuiController:
         ("qwen_show_thinking", "顯示思考過程", (True, False)),
         ("claude_permission", "Claude 權限", tuple(_PERMISSIONS)),
         ("codex_sandbox", "Codex 沙箱", tuple(_SANDBOXES)),
+        ("auto_compact", "自動壓縮對話", (True, False)),
         ("tui_mouse", "滑鼠滾輪", (False, True)),
     )
 
@@ -281,6 +282,8 @@ class TuiController:
         ("qwen_enable_thinking", False): "關（快，但看不到推導）",
         ("qwen_show_thinking", True): "顯示（💭 出現在活動列）",
         ("qwen_show_thinking", False): "不顯示",
+        ("auto_compact", True): "開（達門檻自動摘要舊訊息）",
+        ("auto_compact", False): "關（要自己 /compact）",
         ("qwen_reasoning_effort", "low"): "low（簡短，建議本機用這個）",
         ("qwen_reasoning_effort", "medium"): "medium",
         ("qwen_reasoning_effort", "xhigh"): "xhigh（很慢，本機不建議）",
@@ -808,6 +811,7 @@ class TuiController:
                                "sandbox": self.sandbox,
                                "qwen_permission": self.qwen_permission,
             "expand_thinking": self.expand_thinking,
+            "context": compact_mod.auto_compact_state(self.project, self.conv),
                                "qwen_extra_roots": list(self.extra_roots)},
                               self._emit, self.control)
             self._accumulate_usage(result)
@@ -1031,6 +1035,7 @@ class TuiController:
             "rate_limit": dict(self.rate_limit),
             "qwen_permission": self.qwen_permission,
             "expand_thinking": self.expand_thinking,
+            "context": compact_mod.auto_compact_state(self.project, self.conv),
             "mouse": self.mouse_enabled,
         }
 

@@ -205,6 +205,63 @@ def compact(conv, summary: str, keep_recent: int = KEEP_RECENT_DEFAULT
     return cut, backup
 
 
+def context_tokens(conv, ratio: float | None = None) -> int:
+    from .tokens import DEFAULT_CHARS_PER_TOKEN, estimate_tokens
+    if ratio is None:
+        ratio = (conv.ui or {}).get("chars_per_token", DEFAULT_CHARS_PER_TOKEN)
+    return estimate_tokens(context_stats(conv)["chars"], ratio)
+
+
+def auto_compact_state(project, conv) -> dict:
+    """自動壓縮的判斷依據，同時給狀態列顯示用。"""
+    cfg = project.config
+    try:
+        window = max(1000, int(cfg.get("context_window_tokens") or 120000))
+    except (TypeError, ValueError):
+        window = 120000
+    try:
+        at = min(0.99, max(0.1, float(cfg.get("auto_compact_at") or 0.75)))
+    except (TypeError, ValueError):
+        at = 0.75
+    used = context_tokens(conv)
+    return {"used": used, "window": window, "at": at,
+            "percent": int(used * 100 / window) if window else 0,
+            "enabled": bool(cfg.get("auto_compact", True)),
+            "due": bool(cfg.get("auto_compact", True)) and used >= window * at}
+
+
+def maybe_auto_compact(project, conv, note) -> bool:
+    """需要的話就自動壓一次。回傳有沒有真的壓。note(文字) 用來回報進度。
+
+    壓縮會呼叫一次模型，是有感的延遲——所以一定要講出來，
+    不然使用者會以為送個訊息怎麼卡住了。
+    """
+    state = auto_compact_state(project, conv)
+    if not state["due"]:
+        return False
+    keep = int(project.config.get("compact_keep_recent", KEEP_RECENT_DEFAULT))
+    if len(conv.messages) <= keep:
+        return False
+    backend, _ = resolve_backend(project, project.config.get("compact_backend"))
+    note(f"上下文已達 {state['percent']}%（約 {state['used']:,} tokens），"
+         f"自動壓縮中…（{backend}）")
+    summary, error = summarize(project, conv.messages, backend=backend,
+                               model=str(project.config.get("compact_model") or ""))
+    if error:
+        note(f"自動壓縮失敗（{error}）——這回合先照原樣送出")
+        return False
+    try:
+        covered, backup = compact(conv, summary, keep)
+    except BackupFailed as exc:
+        note(f"自動壓縮已中止：{exc}")
+        return False
+    if covered:
+        after = auto_compact_state(project, conv)
+        note(f"已自動壓縮 {covered} 則訊息（{state['percent']}% → {after['percent']}%）"
+             + (f"，原對話備份在 {backup.name}" if backup else ""))
+    return bool(covered)
+
+
 def context_stats(conv) -> dict:
     """/context 用：粗估這個對話目前佔多少上下文。"""
     per_role = {"user": 0, "assistant": 0, "summary": 0}

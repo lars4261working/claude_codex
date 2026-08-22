@@ -333,6 +333,22 @@
     </fieldset>
 
     <fieldset>
+      <legend>對話上下文</legend>
+      <div class="row">
+        <label for="setAutoCompact">自動壓縮</label>
+        <select id="setAutoCompact">
+          <option value="on">開（達門檻自動摘要舊訊息）</option>
+          <option value="off">關（要自己按 /compact）</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="setWindow">參考視窗</label>
+        <input id="setWindow" type="number" min="4000" max="1000000" step="10000"> tokens
+      </div>
+      <div class="row"><div class="note" id="ctxNote"></div></div>
+    </fieldset>
+
+    <fieldset>
       <legend>Claude / Codex 的預設權限</legend>
       <div class="row">
         <label for="setClaudePerm">Claude</label>
@@ -797,6 +813,11 @@ function renderSettings(s) {
   $("setEffort").disabled = !s.qwen_enable_thinking;
   $("setIters").value = s.qwen_max_iterations || 12;
   $("setCtx").value = s.qwen_context_chars || 80000;
+  $("setAutoCompact").value = s.auto_compact ? "on" : "off";
+  $("setWindow").value = s.context_window_tokens || 120000;
+  $("setWindow").disabled = !s.auto_compact;
+  $("ctxNote").textContent =
+    "字元→token 的比例會用每次回覆回報的真實用量自動校準，不必自己算。";
   const qwarn = [];
   if (s.qwen_permission === "full-access")
     qwarn.push("⚠ full-access：路徑邊界與危險指令攔截全部解除，等同把 shell 交給模型。");
@@ -847,6 +868,8 @@ $("setEffort").onchange = (e) => applySetting({ qwen_reasoning_effort: e.target.
 $("setShowThink").onchange = (e) => applySetting({ qwen_show_thinking: e.target.value === "on" });
 $("setIters").onchange = (e) => applySetting({ qwen_max_iterations: e.target.value });
 $("setCtx").onchange = (e) => applySetting({ qwen_context_chars: e.target.value });
+$("setAutoCompact").onchange = (e) => applySetting({ auto_compact: e.target.value === "on" });
+$("setWindow").onchange = (e) => applySetting({ context_window_tokens: e.target.value });
 $("setClaudePerm").onchange = (e) => applySetting({ claude_permission: e.target.value });
 $("setSandbox").onchange = (e) => applySetting({ codex_sandbox: e.target.value });
 

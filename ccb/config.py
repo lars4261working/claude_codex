@@ -116,6 +116,13 @@ DEFAULTS = {
     "compact_backend": "auto",            # auto / claude / codex / qwen
     "compact_model": "haiku",             # 空字串 = 該後端預設
     "compact_keep_recent": 6,             # 壓縮後保留最近幾則原文
+    # 自動壓縮：對話累積到視窗的這個比例就自己壓一次。手動 /compact 的前提是
+    # 使用者先注意到，但通常是撞牆了才發現——所以預設要自動。
+    "auto_compact": True,
+    "auto_compact_at": 0.75,
+    # 拿來算「用了幾成」的參考視窗（tokens）。Qwen3.8 標稱 262K，
+    # 但本機跑起來真正的瓶頸是記憶體與速度，所以取一個保守值。
+    "context_window_tokens": 120000,
 
     # ccb tui ---------------------------------------------------------
     # 滑鼠滾輪捕捉。預設 false——開啟後終端機的左鍵會被程式吃掉，

@@ -87,6 +87,11 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
         emit({"type": "route", "backend": backend_name, "model": model,
               "reason": route["reason"]})
 
+    # 組 prompt 之前先看要不要壓縮——壓完才有意義，不然這回合照樣送整份。
+    from .compact import maybe_auto_compact
+    maybe_auto_compact(project, conv,
+                       lambda text: emit({"type": "activity", "payload": text}))
+
     cfg = project.config
     # Qwen 走本機 stateless HTTP API，沒有 Claude/Codex 那種原生 session；
     # 因此每回合重帶近期完整對話。其他後端仍只補 seen 水位線之後的缺口。
@@ -190,6 +195,15 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
                  f"請直接重送這則訊息（會帶完整交接內容）。")
     elif result["session_id"]:
         conv.set_session_id(backend_name, result["session_id"])
+    # 用真實用量校準字元→token 比例。ccb 載不進 tokenizer，但每次回覆都會
+    # 拿到真實的 prompt_tokens，用它反推比下次繼續猜準得多。
+    usage = result.get("usage") or {}
+    if usage.get("input") and usage.get("input_chars"):
+        from .tokens import DEFAULT_CHARS_PER_TOKEN, calibrate
+        conv.ui["chars_per_token"] = calibrate(
+            conv.ui.get("chars_per_token", DEFAULT_CHARS_PER_TOKEN),
+            usage["input_chars"], usage["input"])
+
     conv.add_assistant(backend_name, model or None, result["text"],
                        result["ok"], error, result["activities"],
                        images=stored_images, parts=parts)

@@ -651,6 +651,10 @@ class QwenBackend:
                 messages.append({"role": item["role"],
                                  "content": str(item["content"])})
         messages.append({"role": "user", "content": prompt})
+        # 送出的字元數：拿來跟回報的 prompt_tokens 對照，校準字元→token 比例。
+        # ccb 跑在系統 python、mlx_lm 在另一個 venv，載不進真正的 tokenizer，
+        # 所以用「真實用量反推」是唯一不必多裝東西的準確做法。
+        sent_chars = sum(len(m.get("content") or "") for m in messages)
 
         # ---------------------------------------------------- 取樣與迴圈設定
         max_tokens = _cfg_int(cfg.get("qwen_max_tokens"), 2048, 1, 32768)
@@ -721,9 +725,12 @@ class QwenBackend:
                     f"或用 /settings 把「每回合上限」調低讓它早點收斂。",
                     activities=merged)
             return _fail("Qwen 串流未正常完成", activities=merged)
+        usage = dict(outcome.usage)
+        if usage.get("input"):
+            usage["input_chars"] = sent_chars
         return {"text": outcome.text, "session_id": None, "ok": True,
                 "error": None, "activities": merged,
-                "resume_failed": False, "images": [], "usage": outcome.usage,
+                "resume_failed": False, "images": [], "usage": usage,
                 "rate_limit": {}}
 
 

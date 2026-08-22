@@ -281,5 +281,105 @@ class BackupFailureTest(unittest.TestCase):
         self.assertEqual(conv.backends, before_seen, "水位線也不該被更動")
 
 
+class TokenEstimateTest(unittest.TestCase):
+    """ccb 載不進 tokenizer（mlx_lm 在另一個 venv），所以用真實用量反推比例。"""
+
+    def test_calibration_moves_toward_observed_ratio(self):
+        from ccb.chat.tokens import DEFAULT_CHARS_PER_TOKEN, calibrate
+        ratio = DEFAULT_CHARS_PER_TOKEN
+        for _ in range(20):
+            ratio = calibrate(ratio, 40000, 10000)      # 觀察值 4.0
+        self.assertGreater(ratio, 3.0, "多次觀察後要收斂到觀察值附近")
+
+    def test_calibration_ignores_garbage(self):
+        from ccb.chat.tokens import calibrate
+        for chars, tokens in ((0, 100), (100, 0), (100, -5), (1, 1000)):
+            self.assertEqual(calibrate(2.0, chars, tokens), 2.0, (chars, tokens))
+
+    def test_out_of_range_ratio_falls_back_to_default(self):
+        from ccb.chat.tokens import DEFAULT_CHARS_PER_TOKEN, estimate_tokens
+        self.assertEqual(estimate_tokens(1000, 0),
+                         estimate_tokens(1000, DEFAULT_CHARS_PER_TOKEN))
+        self.assertEqual(estimate_tokens(1000, "亂寫"),
+                         estimate_tokens(1000, DEFAULT_CHARS_PER_TOKEN))
+
+
+class AutoCompactTest(unittest.TestCase):
+    """手動 /compact 的前提是使用者先注意到，但通常撞牆了才發現。"""
+
+    def _project_with_long_conversation(self, turns=30):
+        root = Path(tempfile.mkdtemp(prefix="ccb-auto-"))
+        (root / ".ai-shared").mkdir()
+        project = Project(root)
+        project.update_config({"context_window_tokens": 20000,
+                               "auto_compact_at": 0.75,
+                               "compact_backend": "claude"})
+        conv = Conversation.new(root / ".ai-shared" / "chat")
+        for i in range(turns):
+            conv.add_user(f"問題{i}" + "字" * 500)
+            conv.add_assistant("qwen", "Q", f"回答{i}" + "字" * 500, True)
+        conv.save()
+        return project, conv
+
+    def _fake_summarizer(self):
+        original = backends_mod.BACKEND_CLASSES
+        backends_mod.BACKEND_CLASSES = dict(
+            original, claude=make_fake(reply="‧ 摘要重點"))
+        return original
+
+    def test_state_reports_percentage_and_due(self):
+        project, conv = self._project_with_long_conversation()
+        state = compact_mod.auto_compact_state(project, conv)
+        self.assertGreater(state["percent"], 75)
+        self.assertTrue(state["due"])
+
+    def test_short_conversation_is_not_due(self):
+        root = Path(tempfile.mkdtemp(prefix="ccb-auto2-"))
+        (root / ".ai-shared").mkdir()
+        project = Project(root)
+        conv = Conversation.new(root / ".ai-shared" / "chat")
+        conv.add_user("短")
+        self.assertFalse(compact_mod.auto_compact_state(project, conv)["due"])
+
+    def test_auto_compact_shrinks_and_reports(self):
+        project, conv = self._project_with_long_conversation()
+        before = len(conv.messages)
+        original = self._fake_summarizer()
+        notes = []
+        try:
+            changed = compact_mod.maybe_auto_compact(project, conv, notes.append)
+        finally:
+            backends_mod.BACKEND_CLASSES = original
+        self.assertTrue(changed)
+        self.assertLess(len(conv.messages), before)
+        self.assertEqual(conv.messages[0]["role"], "summary")
+        joined = " ".join(notes)
+        self.assertIn("自動壓縮中", joined, "有感的延遲一定要講出來")
+        self.assertIn("已自動壓縮", joined)
+
+    def test_disabled_setting_stops_it(self):
+        project, conv = self._project_with_long_conversation()
+        project.update_config({"auto_compact": False})
+        before = len(conv.messages)
+        notes = []
+        self.assertFalse(compact_mod.maybe_auto_compact(project, conv, notes.append))
+        self.assertEqual(len(conv.messages), before)
+        self.assertEqual(notes, [])
+
+    def test_summariser_failure_leaves_conversation_intact(self):
+        project, conv = self._project_with_long_conversation()
+        before = [dict(m) for m in conv.messages]
+        original = backends_mod.BACKEND_CLASSES
+        backends_mod.BACKEND_CLASSES = dict(
+            original, claude=make_fake(reply="", ok=False, error="摘要器掛了"))
+        notes = []
+        try:
+            self.assertFalse(compact_mod.maybe_auto_compact(project, conv, notes.append))
+        finally:
+            backends_mod.BACKEND_CLASSES = original
+        self.assertEqual(conv.messages, before, "壓縮失敗不可以動到對話")
+        self.assertTrue(any("失敗" in n for n in notes))
+
+
 if __name__ == "__main__":
     unittest.main()

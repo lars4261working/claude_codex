@@ -279,6 +279,13 @@ class _View:
         label = f"[{mode}{'·' + model if model else ''}]"
         s = snap["session"]
         parts = [label, f"⏱ {_fmt_dur(snap['elapsed'])}"]
+        ctx = snap.get("context") or {}
+        if ctx.get("used"):
+            # 使用者撞過記憶體牆，沒有數字就不知道離牆多遠
+            tag = f"🧮 {_fmt_n(ctx['used'])}/{_fmt_n(ctx['window'])} ({ctx['percent']}%)"
+            if ctx["percent"] >= int(ctx["at"] * 100):
+                tag += " ⚠"
+            parts.append(tag)
         if snap["mode"] == "claude":
             parts.append(f"🔑 {snap['permission']}")
         elif snap["mode"] == "codex":

@@ -91,7 +91,7 @@ class ChatServer:
         "qwen_reasoning_effort": ("low", "medium", "xhigh"),
     }
     _BOOLS = ("qwen_tools", "qwen_allow_network", "qwen_project_memory",
-              "qwen_enable_thinking", "qwen_show_thinking")
+              "qwen_enable_thinking", "qwen_show_thinking", "auto_compact")
 
     def settings(self) -> dict:
         """給設定面板的完整狀態。"""
@@ -112,7 +112,9 @@ class ChatServer:
                 "profiles": profiles, "routes": routes,
                 "router_model": cfg.get("router_model", "haiku"),
                 "qwen_max_iterations": cfg.get("qwen_max_iterations", 12),
-                "qwen_context_chars": cfg.get("qwen_context_chars", 80000)}
+                "qwen_context_chars": cfg.get("qwen_context_chars", 80000),
+                "auto_compact": cfg.get("auto_compact", True),
+                "context_window_tokens": cfg.get("context_window_tokens", 120000)}
         for key in list(self._ENUMS) + list(self._BOOLS):
             data[key] = cfg.get(key)
         return data
@@ -135,6 +137,11 @@ class ChatServer:
                     clean[key] = max(1, min(40, int(value)))
                 except (TypeError, ValueError):
                     return False, "qwen_max_iterations 必須是整數"
+            elif key == "context_window_tokens":
+                try:
+                    clean[key] = max(4_000, min(1_000_000, int(value)))
+                except (TypeError, ValueError):
+                    return False, "context_window_tokens 必須是整數"
             elif key == "qwen_context_chars":
                 try:
                     clean[key] = max(8_000, min(400_000, int(value)))
