@@ -164,6 +164,9 @@ class _View:
         self.frame = 0
         self.overlay = None          # {"kind","items","sel","scroll"}
         self.pasting = False         # 正在接收貼上的內容（換行不可當送出）
+        # 目前的浮層是不是從啟動畫面進來的。是的話關掉它要**回啟動畫面**，
+        # 而不是掉進對話裡——按「調整設定」不等於「決定接續上次對話」。
+        self.from_startup = False
         self.dirty = threading.Event()
         self.dirty.set()
         ctl.on_update = self.dirty.set
@@ -313,7 +316,8 @@ class _View:
                   "conv": "對話（↑↓，Enter 開啟，d 刪除，Esc 取消）",
                   "info": "說明（任意鍵關閉）",
                   "startup": "ccb tui（↑↓ 選，Enter 確定，Esc 直接開始）",
-                  "settings": "設定（↑↓ 選，Enter 切換下一個值，Esc 關閉）"}
+                  "settings": ("設定（↑↓ 選，Enter 切換下一個值，Esc "
+                               + ("回上一頁）" if self.from_startup else "關閉）"))}
         items = ov["items"]
         head = ov.get("head") or []          # 選項上方的環境摘要（啟動畫面用）
         box_w = min(cols - 4, 78)
@@ -622,6 +626,12 @@ class _View:
         self.dirty.set()
 
     # ------------------------------------------------ 選單輸入
+    def _back_to_startup(self) -> None:
+        """子選單關閉後，如果是從啟動畫面進來的就回去。"""
+        if self.from_startup:
+            self.from_startup = False
+            self.open_startup()
+
     def open_settings(self) -> None:
         """設定浮層。Enter 就地切到下一個值、不關閉——調設定通常要連調好幾項。"""
         self.overlay = {"kind": "settings", "items": self.ctl.settings_items(),
@@ -661,6 +671,7 @@ class _View:
         ov = self.overlay
         if ov["kind"] == "info":          # 任意鍵關閉
             self.overlay = None
+            self._back_to_startup()
             self.dirty.set()
             return
         n = len(ov["items"])
@@ -672,6 +683,7 @@ class _View:
             self._overlay_select()
         elif key in ("\x1b", "\x03"):     # Esc / Ctrl+C
             self.overlay = None
+            self._back_to_startup()
         elif key in ("d", "D", curses.KEY_DC) and ov["kind"] == "conv":
             self._overlay_delete()
         self.dirty.set()
@@ -691,10 +703,13 @@ class _View:
         self.overlay = None
         if kind == "model":
             self.ctl.apply_choice(item["mode"], item["model"])
+            self._back_to_startup()      # 換完 AI 回啟動畫面，還沒選對話
         elif kind == "skills":
             self.inp.set(self.ctl.skill_prefix(item["name"]) + self.inp.text)
             self.inp.end()
         elif kind == "conv":
+            # 這裡是真的挑好對話了，就進去，不要再回啟動畫面
+            self.from_startup = False
             if item.get("__new__"):
                 self.ctl.new_conversation()
             else:
@@ -702,6 +717,9 @@ class _View:
             self.scroll_off = 0
         elif kind == "startup":
             action = item["action"]
+            # 「開新對話 / 繼續」是**決定了對話**；「選其他對話 / 換 AI / 設定」
+            # 只是中途繞路，關掉之後要回到這個畫面重新選。
+            self.from_startup = action in ("pick", "model", "settings")
             if action == "new":
                 if self.ctl.conv.messages:      # 目前已是空白對話就別再開一個
                     self.ctl.new_conversation()

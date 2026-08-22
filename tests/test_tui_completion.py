@@ -126,5 +126,81 @@ class PasteTest(unittest.TestCase):
         self.assertEqual(self.submitted, ["貼上的\n"])
 
 
+class StartupNavigationTest(unittest.TestCase):
+    """從啟動畫面繞去子選單，關掉之後要**回啟動畫面**。
+
+    原本的行為是：按「⚙ 調整設定…」→ 啟動畫面關掉 → 設定關掉之後就直接
+    掉進「上次那個對話」。可是按設定不等於決定了要接續哪個對話，
+    使用者只是想調個東西。這條測試把「繞路不算做決定」鎖住。
+    """
+
+    def setUp(self):
+        self.view = _make_view()
+        self.view.dirty = threading.Event()
+        self.view.from_startup = False
+        self.view.pasting = False
+        self.view.scroll_off = 0
+        self.view.overlay = None
+
+    def _pick(self, keyword):
+        """在目前的浮層裡選到含 keyword 的那一項並按 Enter。"""
+        items = self.view.overlay["items"]
+        index = next(i for i, it in enumerate(items)
+                     if keyword in self.view._overlay_label(
+                         self.view.overlay["kind"], it))
+        self.view.overlay["sel"] = index
+        self.view._overlay_select()
+
+    def test_settings_from_startup_returns_to_startup(self):
+        self.view.open_startup()
+        self._pick("調整設定")
+        self.assertEqual(self.view.overlay["kind"], "settings")
+        self.assertTrue(self.view.from_startup)
+
+        self.view._handle_overlay_key("\x1b")           # Esc
+        self.assertIsNotNone(self.view.overlay)
+        self.assertEqual(self.view.overlay["kind"], "startup",
+                         "關掉設定應該回啟動畫面，不是掉進對話")
+        self.assertFalse(self.view.from_startup)
+
+        self.view._handle_overlay_key("\x1b")           # 再 Esc 才真的進對話
+        self.assertIsNone(self.view.overlay)
+
+    def test_switching_ai_from_startup_returns_to_startup(self):
+        self.view.open_startup()
+        self._pick("切換 AI")
+        self.assertEqual(self.view.overlay["kind"], "model")
+        self.view.overlay["sel"] = 1
+        self.view._overlay_select()                     # 選一個模型
+        self.assertEqual(self.view.overlay["kind"], "startup",
+                         "換完 AI 還沒選對話，要回啟動畫面")
+
+    def test_choosing_a_conversation_does_not_return(self):
+        """真的挑好對話就該進去，不要再問一次。"""
+        self.view.open_startup()
+        before = len(self.view.overlay["items"])
+        self.view.from_startup = True
+        self.view._open_overlay("conv")
+        self.view.overlay["sel"] = 0                    # ＋ 新對話
+        self.view._overlay_select()
+        self.assertIsNone(self.view.overlay)
+        self.assertFalse(self.view.from_startup)
+        self.assertGreater(before, 0)
+
+    def test_deciding_actions_do_not_set_the_flag(self):
+        for keyword in ("開一個新對話",):
+            self.view.open_startup()
+            self._pick(keyword)
+            self.assertIsNone(self.view.overlay, keyword)
+            self.assertFalse(self.view.from_startup, keyword)
+
+    def test_settings_opened_by_command_just_closes(self):
+        """用 /settings 開的（不是從啟動畫面），Esc 就該直接關掉。"""
+        self.view.open_settings()
+        self.assertFalse(self.view.from_startup)
+        self.view._handle_overlay_key("\x1b")
+        self.assertIsNone(self.view.overlay)
+
+
 if __name__ == "__main__":
     unittest.main()
