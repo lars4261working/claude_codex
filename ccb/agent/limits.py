@@ -1,0 +1,83 @@
+"""工具層的輸出上限與截斷工具。
+
+所有上限集中在這裡，理由：
+  1. 本機 Qwen3.8-27B 的 context 雖大（262K），但**填滿它就會很慢**——
+     工具輸出才是 agentic 迴圈裡最容易爆掉的東西，必須主動截斷。
+  2. 截斷一定要「看得見」：模型看到 `…（已省略 N 行）…` 才知道要換更精確的
+     查詢；靜默截斷會讓模型以為自己看到了全部，做出錯誤結論。
+
+數字參考 Claude Code 的公開行為規格（read 預設 2000 行、grep head_limit 250、
+bash 預設 120 秒），再依本機模型的吞吐往下調。
+"""
+
+from __future__ import annotations
+
+# ---- 單一工具結果 -------------------------------------------------------
+# 一次工具呼叫回給模型的最大字元數（超過取頭尾）
+TOOL_RESULT_MAX_CHARS = 20_000
+
+# ---- 一整個回合 ---------------------------------------------------------
+# 一個回合裡所有工具結果加總的字元預算；用完就強制收尾，避免無限探索
+TURN_TOOL_BUDGET_CHARS = 120_000
+
+# ---- read_file ----------------------------------------------------------
+READ_DEFAULT_LINES = 2000        # 不指定 limit 時最多讀幾行
+READ_MAX_LINES = 5000            # limit 的硬上限
+READ_MAX_LINE_CHARS = 2000       # 單行超過就截斷（避免 minified / 資料檔炸掉）
+READ_MAX_FILE_BYTES = 20 * 1024 * 1024   # 超過就拒讀，請模型改用 search_text
+
+# ---- list_dir / glob_files / search_text --------------------------------
+LIST_MAX_ENTRIES = 200
+GLOB_MAX_RESULTS = 250
+GREP_DEFAULT_RESULTS = 100
+GREP_MAX_RESULTS = 400
+GREP_MAX_LINE_CHARS = 500        # 對齊 ripgrep 的 --max-columns
+GREP_MAX_SCAN_BYTES = 5 * 1024 * 1024    # 單檔超過此大小就跳過不掃
+
+# ---- run_bash -----------------------------------------------------------
+BASH_DEFAULT_TIMEOUT = 120
+BASH_MAX_TIMEOUT = 600
+BASH_MAX_OUTPUT_CHARS = 30_000
+
+# ---- 迴圈 ---------------------------------------------------------------
+DEFAULT_MAX_ITERATIONS = 12      # 一個回合最多幾輪「模型→工具→模型」
+MAX_ITERATIONS_CEILING = 40
+DEFAULT_TURN_TIMEOUT = 900       # 一個回合的牆鐘上限（秒）
+MAX_CONSECUTIVE_TOOL_ERRORS = 3  # 連續工具錯誤達此數即熔斷（來自 Claude Code 實務值）
+MAX_REPEATED_CALLS = 3           # 同一個 (工具, 參數) 重複到第幾次就拒絕執行
+
+# ---- 專案記憶（CLAUDE.md / AGENTS.md）-----------------------------------
+MEMORY_MAX_FILE_CHARS = 4_000
+MEMORY_MAX_TOTAL_CHARS = 12_000
+
+
+def clip(text: str, limit: int, unit: str = "字元") -> str:
+    """超過 limit 就取頭尾各半，中間插入明確的省略說明。
+
+    只截尾巴會讓模型看不到檔案結尾（例如 traceback 的最後一行才是重點），
+    所以頭尾都保留。
+    """
+    if limit <= 0 or len(text) <= limit:
+        return text
+    head = limit * 2 // 3
+    tail = limit - head
+    omitted = len(text) - head - tail
+    return (text[:head]
+            + f"\n\n…（中間省略 {omitted} {unit}；輸出超過 {limit} {unit}上限，"
+              f"請縮小查詢範圍或分段讀取）…\n\n"
+            + (text[-tail:] if tail else ""))
+
+
+def clip_lines(lines: list[str], limit: int) -> tuple[list[str], int]:
+    """行數截斷：回傳 (保留的行, 被省略的行數)。保留最前面的行。"""
+    if len(lines) <= limit:
+        return lines, 0
+    return lines[:limit], len(lines) - limit
+
+
+def human_size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024.0
+    return f"{n:.1f}GB"

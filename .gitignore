@@ -1,0 +1,10 @@
+# Python
+__pycache__/
+*.pyc
+
+# ccb 對自身 dogfooding 產生的執行期狀態（可用 ccb init / ccb hook 重建，不屬工具本體）
+.ai-shared/
+.claude/
+
+# macOS
+.DS_Store

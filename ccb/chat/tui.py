@@ -1,0 +1,569 @@
+"""全螢幕終端聊天介面（curses 檢視層）。
+
+跟 `ccb chat`（網頁）共用 engine.run_turn，行為一致，只是留在終端機。
+
+功能：自動路由 / 手動選後端與模型（Ctrl+P 彈出選單）、各後端內建 skill
+（Ctrl+K）、對話清單切換（Ctrl+L）、多行輸入與游標編輯、Codex 生圖顯示路徑
+（Ctrl+O 開圖）、權限/沙箱切換（/perm、/sandbox）。
+
+設計：單執行緒事件迴圈（畫面→有 timeout 讀鍵→依 dirty 重繪）；後端串流在背景
+執行緒，透過 controller.on_update 觸發重繪；換行寬度用 CJK-aware 的 tuiview。
+"""
+
+from __future__ import annotations
+
+import curses
+import locale
+import subprocess
+import threading
+import time
+
+from ..config import Project
+from .controller import TuiController
+from .inputbuffer import InputBuffer
+from .tuiview import build_lines, display_width
+
+_STYLE_ATTR = {}
+
+# 滑鼠滾輪的內部標記（不會與真實按鍵字元相撞）
+_WHEEL_UP = "\x00wheel_up"
+_WHEEL_DOWN = "\x00wheel_down"
+_MOUSE_IGNORE = "\x00mouse_ignore"
+
+
+def _fmt_n(n: int) -> str:
+    """314700 → 314.7k、1_500_000 → 1.5M。"""
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(n)
+
+
+def _fmt_dur(sec: int) -> str:
+    h, rem = divmod(max(0, sec), 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f"{h}h{m}m"
+    if m:
+        return f"{m}m{s}s"
+    return f"{s}s"
+
+
+def run_tui(project: Project) -> None:
+    locale.setlocale(locale.LC_ALL, "")
+    curses.wrapper(_main, project)
+
+
+def _init_colors() -> None:
+    names = ("user", "claude", "codex", "qwen", "meta", "err", "img", "text", "hint", "sel")
+    if not curses.has_colors():
+        for n in names:
+            _STYLE_ATTR[n] = curses.A_NORMAL
+        _STYLE_ATTR["user"] = curses.A_BOLD
+        _STYLE_ATTR["sel"] = curses.A_REVERSE
+        return
+    curses.start_color()
+    curses.use_default_colors()
+    pairs = {"user": curses.COLOR_CYAN, "claude": curses.COLOR_YELLOW,
+             "codex": curses.COLOR_GREEN, "meta": curses.COLOR_BLUE,
+             "qwen": curses.COLOR_MAGENTA,
+             "err": curses.COLOR_RED, "img": curses.COLOR_MAGENTA,
+             "hint": curses.COLOR_BLUE}
+    idx = 1
+    for name, color in pairs.items():
+        curses.init_pair(idx, color, -1)
+        _STYLE_ATTR[name] = curses.color_pair(idx)
+        idx += 1
+    _STYLE_ATTR["user"] |= curses.A_BOLD
+    _STYLE_ATTR["text"] = curses.A_NORMAL
+    _STYLE_ATTR["sel"] = curses.A_REVERSE
+
+
+def _addstr(win, y, x, text, attr, max_w) -> None:
+    if max_w <= 0:
+        return
+    out, w = "", 0
+    for ch in text:
+        cw = display_width(ch)
+        if w + cw > max_w:
+            break
+        out += ch
+        w += cw
+    try:
+        win.addstr(y, x, out, attr)
+    except curses.error:
+        pass
+
+
+class _View:
+    def __init__(self, stdscr, ctl: TuiController):
+        self.stdscr = stdscr
+        self.ctl = ctl
+        self.inp = InputBuffer()
+        self.scroll_off = 0
+        self.frame = 0
+        self.overlay = None          # {"kind","items","sel","scroll"}
+        self.dirty = threading.Event()
+        self.dirty.set()
+        ctl.on_update = self.dirty.set
+
+    # ============================================================ 繪製
+    def draw(self) -> None:
+        stdscr = self.stdscr
+        rows, cols = stdscr.getmaxyx()
+        if rows < 8 or cols < 24:      # 版面固定佔約 6 行，太小就不畫
+            return
+        stdscr.erase()
+        snap = self.ctl.snapshot()
+        # 由下往上算版面：提示列(常駐) / 狀態列 / 分隔線 / 輸入 / 分隔線 / 對話 / 表頭
+        input_rows, cur_row, cur_col = self.inp.layout(cols - 3)
+        input_h = min(max(1, len(input_rows)), 6)
+        hint_y = rows - 1
+        stat_y = rows - 2
+        sep2_y = rows - 3
+        in_y0 = rows - 3 - input_h
+        sep1_y = in_y0 - 1
+        self._draw_header(snap, cols)
+        self._draw_conversation(snap, 1, sep1_y - 1, cols)
+        _addstr(self.stdscr, sep1_y, 0, "─" * cols, curses.A_DIM, cols)
+        in_start = self._draw_input(snap, in_y0, input_rows, cur_row, input_h, cols)
+        _addstr(self.stdscr, sep2_y, 0, "─" * cols, curses.A_DIM, cols)
+        self._draw_stats(snap, stat_y, cols)
+        self._draw_hint(snap, hint_y, cols)
+        if self.overlay:
+            self._draw_overlay(rows, cols)
+        else:
+            try:
+                stdscr.move(in_y0 + (cur_row - in_start), 2 + cur_col)
+            except curses.error:
+                pass
+        stdscr.refresh()
+
+    def _draw_header(self, snap, cols) -> None:
+        mode = {"auto": "自動", "claude": "Claude", "codex": "Codex",
+                "qwen": "Qwen"}[snap["mode"]]
+        h = f" ccb tui · 📁 {snap['title']}"
+        toast = self._toast()
+        if snap["busy"]:
+            h += f"   {'·✢✳✴✻✽✻✴✳'[self.frame % 9]} {snap['status'] or '處理中…'}"
+        elif toast:
+            h += f"   {toast}"
+        _addstr(self.stdscr, 0, 0, h.ljust(cols), curses.A_REVERSE, cols)
+
+    def _toast(self):
+        notices = self.ctl.take_notices()
+        if notices:
+            self._last_notice = notices[-1]
+        return getattr(self, "_last_notice", None)
+
+    def _draw_conversation(self, snap, top, bottom, cols) -> None:
+        view_h = bottom - top + 1
+        if view_h < 1:
+            return
+        lines = build_lines(snap, cols - 1)
+        total = len(lines)
+        max_off = max(0, total - view_h)
+        self.scroll_off = min(self.scroll_off, max_off)
+        start = max(0, total - view_h - self.scroll_off)
+        for i, (text, style) in enumerate(lines[start:start + view_h]):
+            _addstr(self.stdscr, top + i, 0, text,
+                    _STYLE_ATTR.get(style, curses.A_NORMAL), cols - 1)
+
+    def _draw_stats(self, snap, y, cols) -> None:
+        mode = {"auto": "自動路由", "claude": "Claude", "codex": "Codex",
+                "qwen": "Qwen 本機"}[snap["mode"]]
+        model = snap["model"] or ("" if snap["mode"] == "auto" else "預設")
+        label = f"[{mode}{'·' + model if model else ''}]"
+        s = snap["session"]
+        parts = [label, f"⏱ {_fmt_dur(snap['elapsed'])}"]
+        if snap["mode"] == "claude":
+            parts.append(f"🔑 {snap['permission']}")
+        elif snap["mode"] == "codex":
+            parts.append(f"📦 {snap['sandbox']}")
+        if s["turns"]:
+            parts.append(f"🪙 in {_fmt_n(s['input'])} · out {_fmt_n(s['output'])}")
+            if s["last_input"]:
+                parts.append(f"🧮 ctx {_fmt_n(s['last_input'])}")
+            if s["cost"] > 0:
+                parts.append(f"💰 ~${s['cost']:.2f}")
+            parts.append(f"回合 {s['turns']}")
+        rl = snap.get("rate_limit") or {}
+        if rl.get("resetsAt"):        # claude 5h 窗：真實重置倒數（無百分比）
+            rem = int(rl["resetsAt"] - time.time())
+            tag = "📊 5h 剩 " + (_fmt_dur(rem) if rem > 0 else "即將重置")
+            if rl.get("status") and rl["status"] != "allowed":
+                tag += f" ⚠{rl['status']}"
+            parts.append(tag)
+        _addstr(self.stdscr, y, 0, ("  " + " · ".join(parts)).ljust(cols),
+                _STYLE_ATTR.get("meta"), cols)
+
+    def _draw_hint(self, snap, y, cols) -> None:
+        hint = ("Enter送出 · Ctrl+J換行 · Ctrl+P模型 · Ctrl+K skill · "
+                "Ctrl+L對話 · Ctrl+O圖 · /help")
+        if self.scroll_off > 0:
+            hint = f"[↑{self.scroll_off}行 PgDn回底] " + hint
+        _addstr(self.stdscr, y, 0, ("  " + hint).ljust(cols),
+                _STYLE_ATTR.get("hint"), cols)
+
+    def _draw_input(self, snap, y0, input_rows, cur_row, input_h, cols) -> int:
+        """畫輸入區，回傳可視起始行（供游標定位）。"""
+        start = max(0, min(cur_row, len(input_rows) - input_h)) if \
+            len(input_rows) > input_h else 0
+        if cur_row >= start + input_h:
+            start = cur_row - input_h + 1
+        prompt = "❯ " if not snap["busy"] else "⏳ "
+        for i in range(input_h):
+            ri = start + i
+            line = input_rows[ri] if ri < len(input_rows) else ""
+            pfx = prompt if i == 0 else "  "
+            _addstr(self.stdscr, y0 + i, 0, pfx + line, curses.A_NORMAL, cols)
+        return start
+
+    def _draw_overlay(self, rows, cols) -> None:
+        ov = self.overlay
+        titles = {"model": "選擇後端 / 模型（↑↓ 選，Enter 確定，Esc 取消）",
+                  "skills": "選擇 skill（↑↓，Enter 套用，Esc 取消）",
+                  "conv": "對話（↑↓，Enter 開啟，d 刪除，Esc 取消）",
+                  "info": "說明（任意鍵關閉）"}
+        items = ov["items"]
+        box_w = min(cols - 4, 70)
+        box_h = min(rows - 4, max(3, len(items) + 2))
+        y0 = (rows - box_h) // 2
+        x0 = (cols - box_w) // 2
+        for r in range(box_h):
+            _addstr(self.stdscr, y0 + r, x0, " " * box_w, curses.A_REVERSE, box_w)
+        _addstr(self.stdscr, y0, x0 + 1, titles.get(ov["kind"], ""),
+                curses.A_REVERSE | curses.A_BOLD, box_w - 2)
+        view = box_h - 2
+        ov["scroll"] = max(0, min(ov.get("scroll", 0), max(0, len(items) - view)))
+        if ov["sel"] < ov["scroll"]:
+            ov["scroll"] = ov["sel"]
+        elif ov["sel"] >= ov["scroll"] + view:
+            ov["scroll"] = ov["sel"] - view + 1
+        for i in range(view):
+            ii = ov["scroll"] + i
+            if ii >= len(items):
+                break
+            if ov["kind"] == "info":       # 純顯示，無選取游標
+                _addstr(self.stdscr, y0 + 1 + i, x0 + 1, str(items[ii]),
+                        curses.A_REVERSE, box_w - 2)
+                continue
+            label = self._overlay_label(ov["kind"], items[ii])
+            attr = _STYLE_ATTR["sel"] if ii == ov["sel"] else curses.A_REVERSE
+            marker = "▶ " if ii == ov["sel"] else "  "
+            _addstr(self.stdscr, y0 + 1 + i, x0 + 1, marker + label, attr, box_w - 2)
+
+    @staticmethod
+    def _overlay_label(kind, item) -> str:
+        if kind == "model":
+            return item["label"]
+        if kind == "skills":
+            d = f" — {item['description']}" if item.get("description") else ""
+            return f"{item['name']}{d}"
+        if kind == "conv":
+            if item.get("__new__"):
+                return "＋ 新對話"
+            return f"{item.get('title', '(空白)')}  ({item.get('count', 0)} 則)"
+        return str(item)
+
+    # ============================================================ 事件迴圈
+    _ESC_MAP = {
+        "[A": curses.KEY_UP, "OA": curses.KEY_UP,
+        "[B": curses.KEY_DOWN, "OB": curses.KEY_DOWN,
+        "[C": curses.KEY_RIGHT, "OC": curses.KEY_RIGHT,
+        "[D": curses.KEY_LEFT, "OD": curses.KEY_LEFT,
+        "[H": curses.KEY_HOME, "OH": curses.KEY_HOME, "[1~": curses.KEY_HOME,
+        "[F": curses.KEY_END, "OF": curses.KEY_END, "[4~": curses.KEY_END,
+        "[5~": curses.KEY_PPAGE, "[6~": curses.KEY_NPAGE, "[3~": curses.KEY_DC,
+    }
+
+    def _next_key(self):
+        """讀一個鍵；自行組裝跳脫序列（防止分片的 [A 等漏成文字，SSH 下更穩）。"""
+        key = self.stdscr.get_wch()          # 可能 raise curses.error（timeout）
+        if key == curses.KEY_MOUSE:
+            # 未用 mousemask：ncurses 把 CSI< 前綴回成 KEY_MOUSE，參數（64;10;5M）
+            # 以逐字元漏出，這裡自己收齊參數再判滾輪（連 button5 向下也吃得到）。
+            return self._read_mouse_params()
+        if key != "\x1b":
+            return key
+        seq = ""
+        self.stdscr.nodelay(True)
+        try:
+            for _ in range(16):
+                try:
+                    k = self.stdscr.get_wch()
+                except curses.error:
+                    break
+                if isinstance(k, int):
+                    break
+                seq += k
+                # SGR 滑鼠序列以 M/m 結尾（[<Cb;Cx;Cy M）；一般鍵序列以字母/~ 結尾
+                if k in "Mm" and seq.startswith("[<"):
+                    break
+                if (k.isalpha() or k == "~") and not seq.startswith("[<"):
+                    break
+        finally:
+            self.stdscr.timeout(60)          # 還原有 timeout 的阻塞
+        if seq.startswith("[<") and seq[-1:] in "Mm":   # SGR 滑鼠（含滾輪）
+            return self._sgr_mouse(seq)
+        return self._ESC_MAP.get(seq, "\x1b")   # 未知序列 → 當作 Esc
+
+    def _read_mouse_params(self):
+        """KEY_MOUSE 之後，收齊漏出的 SGR 參數（如 64;10;5M）並判滾輪。"""
+        seq = ""
+        self.stdscr.nodelay(True)
+        try:
+            for _ in range(24):
+                try:
+                    k = self.stdscr.get_wch()
+                except curses.error:
+                    break
+                if isinstance(k, int):
+                    break
+                seq += k
+                if k in "Mm":
+                    break
+        finally:
+            self.stdscr.timeout(60)
+        return self._wheel_from_cb(seq.split(";")[0])
+
+    @staticmethod
+    def _sgr_mouse(seq: str):
+        return _View._wheel_from_cb(seq[2:].split(";")[0])
+
+    @staticmethod
+    def _wheel_from_cb(cb_str: str):
+        try:
+            cb = int(cb_str)
+        except (ValueError, TypeError):
+            return _MOUSE_IGNORE
+        # 滾輪：bit6(64) 標示滾輪；最低位 0=上、1=下（可帶 Ctrl/Shift 等修飾位）
+        if cb & 0x40:
+            return _WHEEL_DOWN if (cb & 1) else _WHEEL_UP
+        return _MOUSE_IGNORE      # 其他滑鼠事件（點擊/移動）忽略
+
+    def loop(self) -> None:
+        self.stdscr.timeout(60)
+        while not self.ctl.should_quit:
+            if self.dirty.is_set() or self.ctl.busy:
+                self.dirty.clear()
+                if self.ctl.busy:
+                    self.frame += 1
+                self.draw()
+            try:
+                key = self._next_key()
+            except curses.error:
+                continue
+            except KeyboardInterrupt:
+                self._on_ctrl_c()
+                continue
+            if key == _MOUSE_IGNORE:
+                continue
+            if key in (_WHEEL_UP, _WHEEL_DOWN):
+                self._on_wheel(1 if key == _WHEEL_UP else -1)
+            elif self.overlay:
+                self._handle_overlay_key(key)
+            else:
+                self._handle_key(key)
+
+    def _on_wheel(self, direction: int) -> None:
+        if self.overlay and self.overlay["kind"] != "info":
+            n = len(self.overlay["items"])
+            if n:
+                self.overlay["sel"] = (self.overlay["sel"] - direction) % n
+        else:
+            self.scroll_off = max(0, self.scroll_off + direction * 3)  # 上=看更舊
+        self.dirty.set()
+
+    def _on_ctrl_c(self) -> None:
+        if self.overlay:
+            self.overlay = None
+        elif self.ctl.busy:
+            self.ctl.stop()
+        else:
+            self.ctl.should_quit = True
+        self.dirty.set()
+
+    # ------------------------------------------------ 主輸入
+    def _handle_key(self, key) -> None:
+        if isinstance(key, int):
+            self._handle_special(key)
+            self.dirty.set()
+            return
+        if key == "\r" or key == curses.KEY_ENTER:
+            self._submit()
+        elif key == "\n":                 # Ctrl+J：換行
+            self.inp.newline()
+        elif key in ("\x7f", "\b"):
+            self.inp.backspace()
+        elif key == "\x03":               # Ctrl+C
+            self._on_ctrl_c(); return
+        elif key == "\x10":               # Ctrl+P：模型選單
+            self._open_overlay("model")
+        elif key == "\x0b":               # Ctrl+K：skill 選單
+            self._open_overlay("skills")
+        elif key == "\x0c":               # Ctrl+L：對話清單
+            self._open_overlay("conv")
+        elif key == "\x0f":               # Ctrl+O：開最新圖
+            self._open_latest_image()
+        elif key == "\x15":               # Ctrl+U：清空輸入
+            self.inp.clear()
+        elif key == "\x01":               # Ctrl+A：行首
+            self.inp.home()
+        elif key == "\x05":               # Ctrl+E：行尾
+            self.inp.end()
+        elif key.isprintable():
+            self.inp.insert(key)
+        self.dirty.set()
+
+    def _handle_special(self, key) -> None:
+        if key in (curses.KEY_BACKSPACE, 127, 8):
+            self.inp.backspace()
+        elif key in (curses.KEY_ENTER,):
+            self._submit()
+        elif key == curses.KEY_LEFT:
+            self.inp.left()
+        elif key == curses.KEY_RIGHT:
+            self.inp.right()
+        elif key == curses.KEY_UP:
+            self.inp.up()
+        elif key == curses.KEY_DOWN:
+            self.inp.down()
+        elif key == curses.KEY_HOME:
+            self.inp.home()
+        elif key == curses.KEY_END:
+            self.inp.end()
+        elif key == curses.KEY_DC:
+            self.inp.delete()
+        elif key == curses.KEY_PPAGE:
+            self.scroll_off += 5
+        elif key == curses.KEY_NPAGE:
+            self.scroll_off = max(0, self.scroll_off - 5)
+
+    def _submit(self) -> None:
+        text = self.inp.text.strip()
+        if not text:
+            return
+        if text == "/help":                       # 用資訊浮層顯示（提示列放不下）
+            self.inp.clear()
+            self.overlay = {"kind": "info", "items": self.ctl.help_lines(),
+                            "sel": 0, "scroll": 0}
+            return
+        # 回覆進行中且這是一般訊息（非指令）：保留輸入、不清空，提示使用者
+        if self.ctl.busy and not text.startswith("/"):
+            self.ctl.notices.append("回覆進行中，訊息已保留；請 /stop 或待完成後再送")
+            self.dirty.set()
+            return
+        self.inp.clear()
+        self.scroll_off = 0
+        self.ctl.handle_input(text)
+
+    # ------------------------------------------------ 選單輸入
+    def _open_overlay(self, kind) -> None:
+        if kind == "model":
+            items = self.ctl.model_choices()
+        elif kind == "skills":
+            items = self.ctl.skill_choices()
+            if not items:
+                self.ctl.notices.append(
+                    "此模式無可用 skill（請先 /claude 或 /codex 切到後端）")
+                self.dirty.set()
+                return
+        else:  # conv
+            items = [{"__new__": True}] + self.ctl.list_conversations()
+        self.overlay = {"kind": kind, "items": items, "sel": 0, "scroll": 0}
+        self.dirty.set()
+
+    def _handle_overlay_key(self, key) -> None:
+        ov = self.overlay
+        if ov["kind"] == "info":          # 任意鍵關閉
+            self.overlay = None
+            self.dirty.set()
+            return
+        n = len(ov["items"])
+        if key in (curses.KEY_UP,) or key == "\x10":
+            ov["sel"] = (ov["sel"] - 1) % n
+        elif key in (curses.KEY_DOWN,) or key == "\x0e":
+            ov["sel"] = (ov["sel"] + 1) % n
+        elif key in ("\r", "\n", curses.KEY_ENTER):
+            self._overlay_select()
+        elif key in ("\x1b", "\x03"):     # Esc / Ctrl+C
+            self.overlay = None
+        elif key in ("d", "D", curses.KEY_DC) and ov["kind"] == "conv":
+            self._overlay_delete()
+        self.dirty.set()
+
+    def _overlay_select(self) -> None:
+        ov = self.overlay
+        item = ov["items"][ov["sel"]]
+        kind = ov["kind"]
+        self.overlay = None
+        if kind == "model":
+            self.ctl.apply_choice(item["mode"], item["model"])
+        elif kind == "skills":
+            self.inp.set(self.ctl.skill_prefix(item["name"]) + self.inp.text)
+            self.inp.end()
+        elif kind == "conv":
+            if item.get("__new__"):
+                self.ctl.new_conversation()
+            else:
+                self.ctl.select_conversation(item["id"])
+            self.scroll_off = 0
+
+    def _overlay_delete(self) -> None:
+        ov = self.overlay
+        item = ov["items"][ov["sel"]]
+        if item.get("__new__"):
+            return
+        self.ctl.delete_conversation(item["id"])
+        ov["items"] = [{"__new__": True}] + self.ctl.list_conversations()
+        ov["sel"] = min(ov["sel"], len(ov["items"]) - 1)
+
+    def _open_latest_image(self) -> None:
+        snap = self.ctl.snapshot()
+        rel = None
+        for msg in reversed(snap["messages"]):
+            if msg.get("images"):
+                rel = msg["images"][-1]
+                break
+        if not rel:
+            self.ctl.notices.append("目前沒有可開啟的圖片")
+            self.dirty.set()
+            return
+        path = self.ctl.image_abspath(rel)
+        try:
+            subprocess.Popen(["xdg-open", str(path)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.ctl.notices.append(f"已開啟 {rel}")
+        except OSError:
+            self.ctl.notices.append(f"無法開啟（{path}）")
+        self.dirty.set()
+
+
+def _main(stdscr, project: Project) -> None:
+    curses.curs_set(1)
+    curses.nonl()          # 不把 CR 譯成 NL：Enter=\r（送出）、Ctrl+J=\n（換行）可區分
+    try:
+        curses.set_escdelay(25)   # 預設 1000ms 會讓按 Esc 後的下一鍵被吞掉
+    except (curses.error, AttributeError):
+        pass
+    stdscr.keypad(True)
+    # 滑鼠滾輪：不用 ncurses 的解析（它對「滾輪向下 / button5」支援常殘缺），
+    # 直接開 SGR 1006 回報、由 _next_key 自己解析——上下都吃得到。
+    try:
+        import sys as _sys
+        _sys.stdout.write("\x1b[?1000h\x1b[?1006h")
+        _sys.stdout.flush()
+    except OSError:
+        pass
+    _init_colors()
+    try:
+        _View(stdscr, TuiController(project)).loop()
+    finally:
+        try:
+            import sys as _sys
+            _sys.stdout.write("\x1b[?1006l\x1b[?1000l")   # 離開時關閉滑鼠回報
+            _sys.stdout.flush()
+        except OSError:
+            pass

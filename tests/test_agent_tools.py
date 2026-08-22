@@ -1,0 +1,583 @@
+"""工具層測試：Workspace 沙箱（路徑邊界／權限／指令攔截）與 7 個工具。
+
+涵蓋 ccb/agent/sandbox.py、ccb/agent/tools.py、ccb/agent/limits.py。
+一律用 tempfile 建暫存工作區，絕不碰使用者的真實檔案；不執行任何網路或
+破壞性指令（check_command 的「放行」只驗證不拋例外，不會真的跑 curl/pip 等）。
+"""
+
+import dataclasses
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from ccb.agent import limits
+from ccb.agent.sandbox import ToolError, Workspace
+from ccb.agent.tools import (
+    TOOL_SPECS,
+    TOOLS,
+    ToolContext,
+    available_tools,
+    execute,
+    openai_schema,
+)
+
+
+def _mk(root, rel, content=""):
+    """在暫存工作區底下建立一個檔案（自動建父目錄），回傳絕對路徑。"""
+    path = Path(root) / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+class _TmpDirMixin:
+    """所有測試共用：一個 tempfile 暫存目錄當工作區根目錄，測完自動清掉。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="ccb-agent-tools-")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def ws(self, permission="workspace-write", **kw):
+        return Workspace(self.root, permission=permission, **kw)
+
+    def ctx(self, permission="workspace-write", **kw):
+        return ToolContext(workspace=self.ws(permission=permission))
+
+
+# ============================================================ 1. 路徑邊界
+
+class PathBoundaryTest(_TmpDirMixin, unittest.TestCase):
+    """Workspace.resolve() 是所有工具唯一的路徑出入口，這裡的邊界一旦漏了，
+    後面所有工具（尤其 write_file/run_bash）的沙箱等於形同虛設。"""
+
+    def test_dotdot_escape_is_blocked(self):
+        ws = self.ws()
+        with self.assertRaises(ToolError):
+            ws.resolve("../../../../etc/passwd")
+
+    def test_absolute_path_escape_is_blocked(self):
+        # 專案外的另一個暫存目錄，模擬模型直接給絕對路徑想跳出沙箱。
+        with tempfile.TemporaryDirectory(prefix="ccb-agent-outside-") as outside:
+            ws = self.ws()
+            with self.assertRaises(ToolError):
+                ws.resolve(str(Path(outside) / "secret.txt"))
+
+    def test_symlink_pointing_outside_root_is_blocked(self):
+        # resolve() 用 Path.resolve() 會跟著解 symlink；參考實作（claw-code）
+        # 只 canonicalize、沒比對根目錄，這裡專門鎖住這個坑。
+        with tempfile.TemporaryDirectory(prefix="ccb-agent-outside-") as outside:
+            outside_file = Path(outside) / "real.txt"
+            outside_file.write_text("外部檔案", encoding="utf-8")
+            link = self.root / "escape_link"
+            os.symlink(outside_file, link)
+
+            ws = self.ws()
+            with self.assertRaises(ToolError):
+                ws.resolve("escape_link")
+
+    def test_symlink_pointing_outside_dir_is_blocked(self):
+        # symlink 目標若是「目錄」也要擋（例如指到 node_modules 之外整個資料夾）。
+        with tempfile.TemporaryDirectory(prefix="ccb-agent-outside-") as outside:
+            link = self.root / "escape_dir"
+            os.symlink(outside, link, target_is_directory=True)
+            ws = self.ws()
+            with self.assertRaises(ToolError):
+                ws.resolve("escape_dir")
+
+    def test_tilde_expands_to_home_and_is_blocked(self):
+        # ~ 會展開成使用者真實家目錄，一定不在暫存工作區底下，理應被擋。
+        # resolve() 本身不做檔案 I/O（must_exist 預設 False），所以這裡不會
+        # 真的去碰任何家目錄下的檔案。
+        ws = self.ws()
+        with self.assertRaises(ToolError):
+            ws.resolve("~/some_file_that_should_never_be_touched.txt")
+
+    def test_full_access_permits_all_of_the_above(self):
+        # full-access 是刻意解除路徑邊界（docstring：等於把整台機器交出去），
+        # 這裡驗證「解除」是真的解除，而不是漏網之魚。
+        with tempfile.TemporaryDirectory(prefix="ccb-agent-outside-") as outside:
+            ws = self.ws(permission="full-access")
+            try:
+                ws.resolve("../../../../etc/hosts")
+                ws.resolve(str(Path(outside) / "x.txt"))
+                ws.resolve("~/x.txt")
+            except ToolError as exc:
+                self.fail(f"full-access 模式下不該擋路徑：{exc}")
+
+    def test_empty_path_is_rejected(self):
+        ws = self.ws()
+        with self.assertRaises(ToolError):
+            ws.resolve("")
+        with self.assertRaises(ToolError):
+            ws.resolve("   ")
+
+    def test_null_byte_in_path_is_rejected(self):
+        ws = self.ws()
+        with self.assertRaises(ToolError):
+            ws.resolve("a\x00b.txt")
+
+    def test_path_inside_root_is_allowed(self):
+        # 正常情況也要驗證一下，避免邊界規則寫得太嚴，正常路徑反而被誤殺。
+        _mk(self.root, "a/b.txt", "hi")
+        ws = self.ws()
+        resolved = ws.resolve("a/b.txt")
+        self.assertEqual(resolved, (self.root / "a" / "b.txt").resolve())
+
+
+# ============================================================ 2. 權限等級
+
+class PermissionLevelTest(_TmpDirMixin, unittest.TestCase):
+    """read-only 必須真的「唯讀」：available_tools() 與 execute() 兩層都要擋，
+    因為模型可能繞過工具清單直接呼叫名字（尤其小模型常常亂猜）。"""
+
+    def test_read_only_filters_write_and_exec_tools(self):
+        ws = self.ws(permission="read-only")
+        names = {spec.name for spec in available_tools(ws)}
+        self.assertEqual(names, {"read_file", "list_dir", "glob_files", "search_text"})
+
+    def test_workspace_write_exposes_all_seven_tools(self):
+        ws = self.ws(permission="workspace-write")
+        names = {spec.name for spec in available_tools(ws)}
+        self.assertEqual(names, set(TOOLS.keys()))
+        self.assertEqual(len(names), 7)
+
+    def test_read_only_execute_rejects_write_file(self):
+        ctx = self.ctx(permission="read-only")
+        result, failed = execute(ctx, "write_file", {"path": "x.txt", "content": "y"})
+        self.assertTrue(failed)
+        self.assertIn("需要更高的權限", result)
+        self.assertIn("read-only", result)
+        # 真的沒有寫入才算數，不能只看回傳訊息。
+        self.assertFalse((self.root / "x.txt").exists())
+
+    def test_read_only_execute_rejects_edit_file_and_run_bash(self):
+        _mk(self.root, "existing.txt", "hello")
+        ctx = self.ctx(permission="read-only")
+        result, failed = execute(
+            ctx, "edit_file",
+            {"path": "existing.txt", "old_text": "hello", "new_text": "bye"})
+        self.assertTrue(failed)
+        self.assertIn("需要更高的權限", result)
+
+        result, failed = execute(ctx, "run_bash", {"command": "echo hi"})
+        self.assertTrue(failed)
+        self.assertIn("需要更高的權限", result)
+
+
+# ============================================================ 3. 指令攔截
+
+class CommandInterceptionTest(_TmpDirMixin, unittest.TestCase):
+    """黑名單是軟邊界（docstring 說得很清楚：擋不住蓄意繞過），
+    但至少要把常見的「模型手滑」擋下來——這裡鎖住每一類代表性樣本。"""
+
+    def test_rm_rf_root_is_blocked(self):
+        ws = self.ws()
+        with self.assertRaises(ToolError):
+            ws.check_command("rm -rf /")
+
+    def test_sudo_is_blocked(self):
+        ws = self.ws()
+        with self.assertRaises(ToolError):
+            ws.check_command("sudo apt-get update")
+
+    def test_fork_bomb_is_blocked(self):
+        ws = self.ws()
+        with self.assertRaises(ToolError):
+            ws.check_command(":(){ :|:& };:")
+
+    def test_git_push_is_blocked(self):
+        ws = self.ws()
+        with self.assertRaises(ToolError):
+            ws.check_command("git push origin main")
+
+    def test_network_commands_blocked_by_default(self):
+        ws = self.ws(allow_network=False)
+        for cmd in ("curl https://example.com", "pip install requests",
+                    "git clone https://example.com/x.git"):
+            with self.assertRaises(ToolError, msg=cmd):
+                ws.check_command(cmd)
+
+    def test_network_commands_allowed_when_opted_in(self):
+        # 只驗證 check_command 不拋例外，絕不真的執行網路指令。
+        ws = self.ws(allow_network=True)
+        for cmd in ("curl https://example.com", "pip install requests",
+                    "git clone https://example.com/x.git"):
+            try:
+                ws.check_command(cmd)
+            except ToolError as exc:
+                self.fail(f"allow_network=True 時 {cmd!r} 不該被擋：{exc}")
+
+    def test_extra_denylist_pattern_takes_effect(self):
+        ws = self.ws(extra_denylist=[r"\bdo-not-run\b"])
+        with self.assertRaises(ToolError) as cm:
+            ws.check_command("do-not-run --now")
+        self.assertIn("專案自訂黑名單", str(cm.exception))
+        # 不相關的指令不該被自訂樣式誤傷。
+        ws.check_command("echo hi")
+
+    def test_malformed_extra_denylist_pattern_does_not_crash_init(self):
+        # config.json 手寫壞掉的正規表示式很常見，不該讓整個工具層起不來
+        # （sandbox.py 裡有明講這個取捨：try/except re.error: continue）。
+        ws = self.ws(extra_denylist=["(unclosed["])
+        ws.check_command("echo hi")   # 仍然可以正常放行合法指令
+
+    def test_plain_command_is_allowed(self):
+        ws = self.ws()
+        ws.check_command("echo hi")   # 不拋例外即通過
+
+
+# ============================================================ 4. read_file
+
+class ReadFileTest(_TmpDirMixin, unittest.TestCase):
+    def test_line_number_format(self):
+        _mk(self.root, "a.txt", "one\ntwo\nthree")
+        result, failed = execute(self.ctx(), "read_file", {"path": "a.txt"})
+        self.assertFalse(failed)
+        self.assertIn("1\tone", result)
+        self.assertIn("2\ttwo", result)
+        self.assertIn("3\tthree", result)
+
+    def test_offset_limit_pagination(self):
+        lines = "\n".join(f"line{i}" for i in range(1, 11))   # 10 行
+        _mk(self.root, "b.txt", lines)
+        result, failed = execute(
+            self.ctx(), "read_file", {"path": "b.txt", "offset": "3", "limit": "3"})
+        self.assertFalse(failed)
+        self.assertIn("3\tline3", result)
+        self.assertIn("4\tline4", result)
+        self.assertIn("5\tline5", result)
+        self.assertNotIn("line6", result)
+        self.assertIn("本次顯示 3–5 行", result)
+        self.assertIn("後面還有 5 行未讀", result)
+
+    def test_overlong_line_is_truncated(self):
+        long_line = "x" * (limits.READ_MAX_LINE_CHARS + 500)
+        _mk(self.root, "c.txt", long_line)
+        result, failed = execute(self.ctx(), "read_file", {"path": "c.txt"})
+        self.assertFalse(failed)
+        self.assertIn("本行剩餘 500 字元省略", result)
+        # 保留的內容長度應該剛好卡在上限，不多不少。
+        kept = "x" * limits.READ_MAX_LINE_CHARS
+        self.assertIn(f"1\t{kept}", result)
+
+    def test_offset_past_end_message(self):
+        # 唯一能穩定觸發「offset 超過檔尾」訊息的情況是空檔案：
+        # 對非空檔案，程式碼會把 offset 夾回檔案最後一行而不是回報超出範圍。
+        _mk(self.root, "empty.txt", "")
+        result, failed = execute(self.ctx(), "read_file", {"path": "empty.txt"})
+        self.assertFalse(failed)
+        self.assertIn("共 0 行", result)
+        self.assertIn("已超過檔案結尾", result)
+
+    def test_binary_file_is_rejected(self):
+        path = self.root / "bin.dat"
+        path.write_bytes(b"abc\x00def\x00\x00\x00")
+        result, failed = execute(self.ctx(), "read_file", {"path": "bin.dat"})
+        self.assertTrue(failed)
+        self.assertIn("二進位", result)
+
+    def test_directory_is_rejected(self):
+        (self.root / "adir").mkdir()
+        result, failed = execute(self.ctx(), "read_file", {"path": "adir"})
+        self.assertTrue(failed)
+        self.assertIn("不是一般檔案", result)
+
+    def test_nonexistent_file_error_message(self):
+        result, failed = execute(self.ctx(), "read_file", {"path": "nope.txt"})
+        self.assertTrue(failed)
+        self.assertIn("找不到", result)
+        self.assertIn("nope.txt", result)
+
+
+# ============================================================ 5. write_file
+
+class WriteFileTest(_TmpDirMixin, unittest.TestCase):
+    def test_new_file_creates_parent_dirs(self):
+        ctx = self.ctx()
+        result, failed = execute(
+            ctx, "write_file",
+            {"path": "sub/dir/new.txt", "content": "hello\nworld"})
+        self.assertFalse(failed)
+        target = self.root / "sub" / "dir" / "new.txt"
+        self.assertTrue(target.exists())
+        self.assertEqual(target.read_text(encoding="utf-8"), "hello\nworld")
+
+    def test_overwrite_without_prior_read_is_rejected(self):
+        # 這是防呆的核心規則：本回合沒讀過就覆寫，是最容易造成資料遺失的
+        # 一步（Claude Code 同款規則），必須硬性擋下，不能只是提醒。
+        _mk(self.root, "existing.txt", "原始內容")
+        ctx = self.ctx()   # 全新 ctx，read_files 是空的
+        result, failed = execute(
+            ctx, "write_file", {"path": "existing.txt", "content": "覆蓋"})
+        self.assertTrue(failed)
+        self.assertIn("還沒讀過它", result)
+        # 內容真的沒被動到。
+        self.assertEqual(
+            (self.root / "existing.txt").read_text(encoding="utf-8"), "原始內容")
+
+    def test_overwrite_after_read_succeeds(self):
+        _mk(self.root, "existing.txt", "原始內容")
+        ctx = self.ctx()
+        result, failed = execute(ctx, "read_file", {"path": "existing.txt"})
+        self.assertFalse(failed)
+        result, failed = execute(
+            ctx, "write_file", {"path": "existing.txt", "content": "新內容"})
+        self.assertFalse(failed)
+        self.assertEqual(
+            (self.root / "existing.txt").read_text(encoding="utf-8"), "新內容")
+
+
+# ============================================================ 6. edit_file
+
+class EditFileTest(_TmpDirMixin, unittest.TestCase):
+    # 註：edit_file 跟 write_file 不同，不要求本回合先 read_file 過——
+    # 因為它是「取代一段文字」而不是整檔覆蓋，風險模型不同。
+
+    def test_unique_match_succeeds(self):
+        _mk(self.root, "a.txt", "hello world")
+        result, failed = execute(
+            self.ctx(), "edit_file",
+            {"path": "a.txt", "old_text": "world", "new_text": "there"})
+        self.assertFalse(failed)
+        self.assertIn("取代 1 處", result)
+        self.assertEqual(
+            (self.root / "a.txt").read_text(encoding="utf-8"), "hello there")
+
+    def test_old_text_not_found(self):
+        _mk(self.root, "a.txt", "hello world")
+        result, failed = execute(
+            self.ctx(), "edit_file",
+            {"path": "a.txt", "old_text": "not_here", "new_text": "x"})
+        self.assertTrue(failed)
+        self.assertIn("找不到 old_text", result)
+
+    def test_multiple_matches_without_replace_all_errors_with_count(self):
+        _mk(self.root, "a.txt", "abcabcabc")
+        result, failed = execute(
+            self.ctx(), "edit_file",
+            {"path": "a.txt", "old_text": "abc", "new_text": "X"})
+        self.assertTrue(failed)
+        self.assertIn("出現 3 次", result)
+
+    def test_replace_all_replaces_every_occurrence(self):
+        _mk(self.root, "a.txt", "abcabcabc")
+        result, failed = execute(
+            self.ctx(), "edit_file",
+            {"path": "a.txt", "old_text": "abc", "new_text": "X",
+             "replace_all": True})
+        self.assertFalse(failed)
+        self.assertIn("取代 3 處", result)
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "XXX")
+
+    def test_identical_old_and_new_text_errors(self):
+        _mk(self.root, "a.txt", "hello")
+        result, failed = execute(
+            self.ctx(), "edit_file",
+            {"path": "a.txt", "old_text": "hello", "new_text": "hello"})
+        self.assertTrue(failed)
+        self.assertIn("沒有意義", result)
+
+
+# ================================================ 7. glob_files / list_dir / search_text
+
+class DirSearchToolsTest(_TmpDirMixin, unittest.TestCase):
+    def test_list_dir_basic_hit(self):
+        _mk(self.root, "sub/inner.txt", "x")
+        _mk(self.root, "f.txt", "hello")
+        result, failed = execute(self.ctx(), "list_dir", {})
+        self.assertFalse(failed)
+        self.assertIn("sub/", result)
+        self.assertIn("f.txt", result)
+
+    def test_glob_files_basic_hit(self):
+        _mk(self.root, "src/a.py", "1")
+        _mk(self.root, "src/b.py", "2")
+        _mk(self.root, "src/c.txt", "3")
+        result, failed = execute(self.ctx(), "glob_files", {"pattern": "*.py"})
+        self.assertFalse(failed)
+        self.assertIn("src/a.py", result)
+        self.assertIn("src/b.py", result)
+        self.assertNotIn("c.txt", result)
+
+    def test_search_text_basic_hit(self):
+        _mk(self.root, "src/a.py", "line one\nFOO BAR\nline three")
+        result, failed = execute(self.ctx(), "search_text", {"pattern": "FOO"})
+        self.assertFalse(failed)
+        self.assertIn("src/a.py:2:FOO BAR", result)
+
+    def test_skip_dirs_excluded_from_glob_and_search(self):
+        # _SKIP_DIRS 的目的是「掃描時」跳過（省時間、避免把 .git 內容餵給模型），
+        # 只影響會遞迴走訪的 glob_files/search_text（透過 _walk）；
+        # list_dir 只列當前這一層，不遞迴，因此不受 _SKIP_DIRS 影響
+        # ——這裡刻意只驗證真的會遞迴掃描的兩個工具。
+        _mk(self.root, "keep/app.py", "NEEDLE")
+        _mk(self.root, ".git/config.py", "NEEDLE")
+        _mk(self.root, "node_modules/pkg/index.py", "NEEDLE")
+        _mk(self.root, "__pycache__/note.py", "NEEDLE")
+
+        glob_result, failed = execute(self.ctx(), "glob_files", {"pattern": "*.py"})
+        self.assertFalse(failed)
+        self.assertIn("keep/app.py", glob_result)
+        for skipped in (".git", "node_modules", "__pycache__"):
+            self.assertNotIn(skipped, glob_result)
+
+        search_result, failed = execute(self.ctx(), "search_text", {"pattern": "NEEDLE"})
+        self.assertFalse(failed)
+        self.assertIn("找到 1 筆", search_result)
+        self.assertIn("keep/app.py", search_result)
+        for skipped in (".git", "node_modules", "__pycache__"):
+            self.assertNotIn(skipped, search_result)
+
+    def test_search_text_glob_filter(self):
+        _mk(self.root, "a.py", "TARGET")
+        _mk(self.root, "b.md", "TARGET")
+        result, failed = execute(
+            self.ctx(), "search_text", {"pattern": "TARGET", "glob": "*.py"})
+        self.assertFalse(failed)
+        self.assertIn("a.py", result)
+        self.assertNotIn("b.md", result)
+
+    def test_search_text_max_results_cap_and_notice(self):
+        content = "\n".join("HIT line" for _ in range(6))   # 6 行都命中
+        _mk(self.root, "many.txt", content)
+        result, failed = execute(
+            self.ctx(), "search_text", {"pattern": "HIT", "max_results": "3"})
+        self.assertFalse(failed)
+        self.assertIn("已達 max_results=3 上限", result)
+        self.assertEqual(result.count("many.txt:"), 3)
+
+    def test_search_text_invalid_regex_error(self):
+        _mk(self.root, "a.txt", "content")
+        result, failed = execute(
+            self.ctx(), "search_text", {"pattern": "(unclosed["})
+        self.assertTrue(failed)
+        self.assertIn("不是合法的正規表示式", result)
+
+
+# ============================================================ 8. run_bash
+
+class RunBashTest(_TmpDirMixin, unittest.TestCase):
+    def test_exit_code_and_stdout_stderr_present(self):
+        # 注意：非 0 退出碼不算「工具層失敗」（execute() 的 failed 只反映
+        # ToolError／例外），它只是把退出碼原樣回報給模型自己判斷——
+        # 這跟 shell 指令本身失敗與否是兩回事，故意不讓 exit 3 中斷會話。
+        ctx = self.ctx()
+        cmd = "echo out_line; echo err_line 1>&2; exit 3"
+        result, failed = execute(ctx, "run_bash", {"command": cmd})
+        self.assertFalse(failed)
+        self.assertIn("退出碼 3", result)
+        self.assertIn("out_line", result)
+        self.assertIn("err_line", result)
+
+    def test_cwd_is_project_root(self):
+        ctx = self.ctx()
+        result, failed = execute(ctx, "run_bash", {"command": "pwd"})
+        self.assertFalse(failed)
+        # ws.root 已經是 resolve() 過的絕對路徑，跟子行程回報的 pwd 應該一致
+        self.assertIn(str(ctx.workspace.root), result)
+
+    def test_timeout_aborts_long_running_command(self):
+        # 逾時也不是 ToolError（跟上面 exit code 同理：訊息回給模型，
+        # 讓它自己決定要不要重試，不觸發工具層的失敗計數）。
+        ctx = self.ctx()
+        import time
+        started = time.time()
+        result, failed = execute(
+            ctx, "run_bash", {"command": "sleep 5", "timeout": "1"})
+        elapsed = time.time() - started
+        self.assertFalse(failed)
+        self.assertIn("逾時", result)
+        self.assertLess(elapsed, 4, "逾時應該在遠小於 sleep 5 的時間內就回來")
+
+
+# ============================================================ 9. execute() 契約
+
+class ExecuteContractTest(_TmpDirMixin, unittest.TestCase):
+    def test_unknown_tool_lists_available_tools(self):
+        result, failed = execute(self.ctx(), "does_not_exist", {})
+        self.assertTrue(failed)
+        self.assertIn("沒有名為 does_not_exist 的工具", result)
+        for name in TOOLS:
+            self.assertIn(name, result)
+
+    def test_non_dict_args_is_rejected_cleanly(self):
+        # 額外驗證：execute() 對畸形參數（不是物件）也不該往外炸例外。
+        result, failed = execute(self.ctx(), "list_dir", "not-a-dict")
+        self.assertTrue(failed)
+        self.assertIn("必須是物件", result)
+
+    def test_unexpected_exception_in_handler_is_wrapped_not_raised(self):
+        # 工具失敗不能中斷整個會話（教材 ch5 故障恢復原則）：就算 handler
+        # 自己爆了一個非 ToolError 的例外，execute() 也要包成錯誤字串。
+        original = TOOLS["list_dir"]
+
+        def _boom(_ctx, _args):
+            raise RuntimeError("突然的意外")
+
+        TOOLS["list_dir"] = dataclasses.replace(original, handler=_boom)
+        try:
+            result, failed = execute(self.ctx(), "list_dir", {})
+        finally:
+            TOOLS["list_dir"] = original   # 一定要還原，不然會污染其他測試
+
+        self.assertTrue(failed)
+        self.assertIn("非預期例外", result)
+        self.assertIn("RuntimeError", result)
+
+    def test_result_longer_than_result_max_chars_is_clipped(self):
+        original = TOOLS["list_dir"]
+        long_text = "A" * 500
+
+        TOOLS["list_dir"] = dataclasses.replace(
+            original, handler=lambda _ctx, _args: long_text)
+        try:
+            ctx = ToolContext(workspace=self.ws(), result_max_chars=100)
+            result, failed = execute(ctx, "list_dir", {})
+        finally:
+            TOOLS["list_dir"] = original
+
+        self.assertFalse(failed)
+        self.assertEqual(result, limits.clip(long_text, 100))
+        self.assertLess(len(result), len(long_text))
+
+
+# ============================================================ 10. openai_schema
+
+class OpenAISchemaTest(_TmpDirMixin, unittest.TestCase):
+    def test_every_tool_has_name_description_parameters(self):
+        schema = openai_schema(list(TOOL_SPECS))
+        self.assertEqual(len(schema), len(TOOL_SPECS))
+        for item in schema:
+            self.assertEqual(item["type"], "function")
+            fn = item["function"]
+            self.assertTrue(fn["name"])
+            self.assertTrue(fn["description"])
+            self.assertEqual(fn["parameters"]["type"], "object")
+            self.assertIn("properties", fn["parameters"])
+
+    def test_parameter_types_are_only_string_or_boolean(self):
+        # 鎖住刻意的設計取捨（tools.py 開頭的說明）：mlx_lm 的
+        # tool_parsers/qwen3_coder.py 會依 schema 的 type 對參數做轉型，
+        # 轉型失敗（例如 int("2000 行")）會讓整個 tool call 被靜默丟掉。
+        # 所以 schema 一律只能宣告 string / boolean，數字一律自己用
+        # _as_int() 寬鬆轉型。這條規則以後絕對不能被隨手加的 "type":"integer"
+        # 之類的參數破壞。
+        allowed = {"string", "boolean"}
+        offending = []
+        for spec in TOOL_SPECS:
+            for pname, pschema in spec.parameters.get("properties", {}).items():
+                if pschema.get("type") not in allowed:
+                    offending.append((spec.name, pname, pschema.get("type")))
+        self.assertEqual(
+            offending, [],
+            f"以下參數型別不是 string/boolean，會讓 qwen3_coder parser 轉型失敗："
+            f"{offending}")
+
+
+if __name__ == "__main__":
+    unittest.main()

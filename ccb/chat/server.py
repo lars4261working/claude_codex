@@ -1,0 +1,336 @@
+"""ccb chat 的本機伺服器：HTTP API + SSE 即時推送。
+
+只綁 127.0.0.1（不對外），只用標準函式庫。
+
+API：
+    GET  /                靜態頁（static/index.html）
+    GET  /api/state       對話清單 + 目前對話 + 忙碌狀態 + 預設模型
+    GET  /api/events      SSE 事件流（delta / activity / assistant_done…）
+    POST /api/send        {text, backend, model, permission, sandbox}
+    POST /api/stop        停止進行中的回覆
+    POST /api/new         開新對話
+    POST /api/select      {id} 切換對話
+    POST /api/delete      {id} 刪除對話
+
+一次只處理一則訊息（busy 旗標）；回覆在背景執行緒跑，
+過程事件透過 SSE 廣播給所有分頁。
+"""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from ..config import Project
+from ..util import info, ok
+from .conversation import BACKENDS, Conversation
+from .engine import TurnControl, resolve_image, run_turn
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class ChatServer:
+    """狀態中樞：目前對話、忙碌旗標、SSE 訂閱者。"""
+
+    def __init__(self, project: Project):
+        self.project = project
+        self.chat_dir = project.shared_dir / "chat"
+        self.images_dir = self.chat_dir / "images"   # 對話內顯示的圖存這裡
+        self.busy = False
+        self.busy_lock = threading.Lock()
+        self.control = TurnControl()        # 本回合的停止控制（供 /api/stop）
+        self.subscribers: list[queue.Queue] = []
+        self.sub_lock = threading.Lock()
+        self.conv = self._load_latest_or_new()
+
+    # ------------------------------------------------------------ 對話管理
+
+    def _load_latest_or_new(self) -> Conversation:
+        items = Conversation.list_all(self.chat_dir)
+        if items:
+            conv = Conversation.load(self.chat_dir, items[0]["id"])
+            if conv:
+                return conv
+        return Conversation.new(self.chat_dir)
+
+    def state(self) -> dict:
+        cfg = self.project.config
+        return {
+            "project": self.project.root.name,
+            "conversations": Conversation.list_all(self.chat_dir),
+            "current": self.conv.to_dict(),
+            "busy": self.busy,
+            "default_models": {
+                "claude": cfg.get("claude_model") or "",
+                "codex": cfg.get("codex_model") or "",
+                "qwen": cfg.get("qwen_model") or "Qwen3.8-27B",
+            },
+            "default_permission": cfg.get("claude_permission", "acceptEdits"),
+            "default_sandbox": cfg.get("codex_sandbox", "workspace-write"),
+            "routes": cfg.get("routes") or {},   # 給 UI 顯示「自動」模式的規則
+        }
+
+    # ------------------------------------------------------------ SSE
+
+    def broadcast(self, event: dict) -> None:
+        payload = json.dumps(event, ensure_ascii=False)
+        with self.sub_lock:
+            for q in list(self.subscribers):
+                try:
+                    q.put_nowait(payload)
+                except queue.Full:          # 消費端卡死：踢掉，避免記憶體無限成長
+                    self.subscribers.remove(q)
+
+    def subscribe(self) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=512)
+        with self.sub_lock:
+            self.subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue) -> None:
+        with self.sub_lock:
+            if q in self.subscribers:
+                self.subscribers.remove(q)
+
+    # ------------------------------------------------------------ 送訊息
+
+    def send(self, text: str, backend: str, model: str, options: dict) -> tuple[bool, str]:
+        with self.busy_lock:
+            if self.busy:
+                return False, "上一則訊息還在處理中"
+            self.busy = True
+            self.control = TurnControl()   # 讓 stop 隨時可觸及本回合
+        try:
+            threading.Thread(target=self._process, daemon=True,
+                             args=(text, backend, model, options)).start()
+        except Exception:
+            self.busy = False   # 執行緒沒起來就得放掉 busy，否則永久卡死
+            raise
+        return True, ""
+
+    def _process(self, text: str, backend_name: str, model: str, options: dict) -> None:
+        conv = self.conv
+        cid = conv.id
+
+        def emit(ev: dict) -> None:
+            # 收到 done 就先解鎖再廣播，讓前端收到時可立即再送（避免 409）
+            if ev["type"] == "assistant_done":
+                self.busy = False
+            self.broadcast({**ev, "conv": cid})
+
+        try:
+            run_turn(self.project, conv, self.images_dir,
+                     backend_name, model, text, options, emit, self.control)
+        except Exception as exc:  # 任何意外都不能讓伺服器卡死在 busy
+            self.busy = False
+            err = f"內部錯誤：{exc}"
+            # 把錯誤也寫進對話，避免只剩懸空的使用者訊息（重開後看得到）
+            try:
+                be = backend_name if backend_name in BACKENDS else "claude"
+                conv.add_assistant(be, model or None, "", False, err)
+                conv.save()
+            except Exception:
+                pass
+            self.broadcast({"type": "assistant_done", "conv": cid,
+                            "backend": backend_name, "model": model, "text": "",
+                            "ok": False, "error": err,
+                            "activities": [], "images": []})
+        finally:
+            self.busy = False
+
+    def stop_current(self) -> None:
+        self.control.stop()
+
+    def image_path(self, rel: str) -> Path | None:
+        """把 /api/image 的相對路徑解析成實際檔案；擋路徑穿越（委派 engine）。"""
+        return resolve_image(self.images_dir, rel)
+
+
+def serve(project: Project, port: int = 8765, open_browser: bool = True) -> None:
+    """啟動伺服器（阻塞直到 Ctrl+C）。"""
+    hub = ChatServer(project)
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        # ---------- 工具 ----------
+        def _origin_ok(self) -> bool:
+            """擋 DNS rebinding / 惡意網頁跨站打本機 API。
+
+            Host 必須是本機；Origin 若存在也必須是本機來源。
+            """
+            host = (self.headers.get("Host") or "").split(":")[0]
+            if host not in ("127.0.0.1", "localhost", "[::1]"):
+                return False
+            origin = self.headers.get("Origin")
+            if origin and not origin.startswith(
+                    ("http://127.0.0.1", "http://localhost", "http://[::1]")):
+                return False
+            return True
+
+        def _json(self, data: dict, status: int = 200) -> None:
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_body(self) -> dict:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:            # Content-Length 非整數
+                return {}
+            if length <= 0:
+                return {}
+            try:
+                data = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+                return {}
+            return data if isinstance(data, dict) else {}   # 合法 JSON 但非物件 → 空
+
+        def log_message(self, *args) -> None:  # 安靜；錯誤仍會丟例外
+            pass
+
+        # ---------- GET ----------
+        def do_GET(self) -> None:
+            if not self._origin_ok():
+                return self._json({"error": "forbidden"}, 403)
+            if self.path == "/" or self.path == "/index.html":
+                body = (_STATIC_DIR / "index.html").read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/api/state":
+                self._json(hub.state())
+            elif self.path == "/api/events":
+                self._serve_sse()
+            elif self.path.startswith("/api/image?"):
+                self._serve_image()
+            else:
+                self._json({"error": "not found"}, 404)
+
+        def _serve_image(self) -> None:
+            from urllib.parse import parse_qs, urlparse
+            rel = (parse_qs(urlparse(self.path).query).get("p") or [""])[0]
+            path = hub.image_path(rel)
+            if path is None:
+                return self._json({"error": "not found"}, 404)
+            ctype = {
+                ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".webp": "image/webp", ".gif": "image/gif",
+            }.get(path.suffix.lower(), "application/octet-stream")
+            data = path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "max-age=86400")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _serve_sse(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            q = hub.subscribe()
+            try:
+                while True:
+                    try:
+                        payload = q.get(timeout=15)
+                        self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+                    except queue.Empty:
+                        self.wfile.write(b": ping\n\n")  # keepalive
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                hub.unsubscribe(q)
+
+        # ---------- POST ----------
+        def do_POST(self) -> None:
+            if not self._origin_ok():
+                return self._json({"error": "forbidden"}, 403)
+            body = self._read_body()
+            if self.path == "/api/send":
+                self._handle_send(body)
+            elif self.path == "/api/stop":
+                hub.stop_current()
+                self._json({"ok": True})
+            elif self.path in ("/api/new", "/api/select", "/api/delete"):
+                # 回覆進行中不可換/刪對話：worker 手上的 conv 物件會與
+                # hub.conv 分裂，導致覆寫或已刪對話復活（審查發現 #4/#5）
+                if hub.busy:
+                    return self._json({"error": "回覆進行中，請先停止或等它完成"}, 409)
+                self._handle_conv_ops(body)
+            else:
+                self._json({"error": "not found"}, 404)
+
+        def _handle_conv_ops(self, body: dict) -> None:
+            if self.path == "/api/new":
+                hub.conv = Conversation.new(hub.chat_dir)
+                hub.conv.save()
+            elif self.path == "/api/select":
+                cid = str(body.get("id", ""))
+                if cid != hub.conv.id:      # 選到目前對話就不重載，避免物件分裂
+                    conv = Conversation.load(hub.chat_dir, cid)
+                    if conv is None:
+                        return self._json({"error": "找不到對話"}, 404)
+                    hub.conv = conv
+            elif self.path == "/api/delete":
+                conv = Conversation.load(hub.chat_dir, str(body.get("id", "")))
+                if conv:
+                    conv.delete()
+                    if conv.id == hub.conv.id:
+                        hub.conv = hub._load_latest_or_new()
+            hub.broadcast({"type": "conv_changed"})   # 其他分頁重新同步
+            self._json(hub.state())
+
+        def _handle_send(self, body: dict) -> None:
+            text = str(body.get("text", "")).strip()
+            backend = str(body.get("backend", ""))
+            if not text:
+                return self._json({"error": "訊息不可為空"}, 400)
+            if backend != "auto" and backend not in BACKENDS:
+                return self._json({"error": f"未知後端：{backend}"}, 400)
+            conv_id = str(body.get("conv_id", ""))
+            if conv_id and conv_id != hub.conv.id:
+                # 多分頁：這個分頁顯示的對話已不是伺服器目前的對話
+                return self._json({"error": "對話已在其他分頁切換，畫面已重新同步"}, 409)
+            options = {
+                "permission": str(body.get("permission", "default")),
+                "sandbox": str(body.get("sandbox", "read-only")),
+            }
+            accepted, reason = hub.send(text, backend,
+                                        str(body.get("model", "")).strip(), options)
+            if accepted:
+                self._json({"ok": True}, 202)
+            else:
+                self._json({"error": reason}, 409)
+
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as exc:
+        from ..util import error
+        error(f"無法在埠 {port} 啟動（{exc}）。"
+              f"可能已有 ccb chat 在跑，或換個埠：ccb chat -p {port + 1}")
+        return
+    server.daemon_threads = True
+    url = f"http://127.0.0.1:{port}"
+    ok(f"ccb chat 已啟動：{url}（Ctrl+C 結束）")
+    info("VSCode 使用者：Ctrl+Shift+P → 「Simple Browser: Show」貼上網址即可內嵌。")
+    if open_browser:
+        import webbrowser
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        info("已停止。")
+    finally:
+        hub.stop_current()      # 別留下孤兒 CLI 子行程
+        server.server_close()

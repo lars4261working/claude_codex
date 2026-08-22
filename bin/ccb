@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""ccb 執行檔入口：把套件目錄加進 sys.path 後轉交給 ccb.cli。
+
+這個檔案會被 symlink 到 ~/.local/bin/ccb；resolve() 會追到真實位置，
+所以不管從哪裡執行都找得到套件。
+"""
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+
+from ccb.cli import main  # noqa: E402
+
+sys.exit(main())

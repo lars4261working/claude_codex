@@ -1,0 +1,286 @@
+"""與本機 mlx_lm server 對話的串流客戶端（含 tool_call 解析與保底解析）。
+
+從 backends.py 抽出來獨立成一層的原因：agentic 迴圈一個回合要呼叫模型
+**很多次**（模型→工具→模型→…），原本那段「一次性 POST 然後讀 SSE」的程式碼
+沒辦法重複使用，也沒有地方接 tool_calls。
+
+關於 tool_call 的兩條路徑（實測 mlx_lm 0.31.3 + Qwen3.8）：
+
+1. **原生路徑（正常情況）**：我們在請求裡帶 `tools`，mlx_lm 的產生器有一個
+   狀態機會盯住 `<tool_call>` / `</tool_call>` token，把中間的文字切出來交給
+   `mlx_lm/tool_parsers/qwen3_coder.py` 解析（Qwen3.8 的模板用的是
+   `<function=名稱><parameter=名稱>值</parameter></function>` 這種 XML 格式，
+   不是 JSON），最後以 OpenAI 格式放進 `choices[0].delta.tool_calls`。
+   好處是這些文字不會混進 `content`，UI 不會看到一堆 XML。
+
+2. **保底路徑**：mlx_lm 解析失敗時**會靜默丟掉整個 tool call**（只在它自己的
+   log 印 warning），我們這邊會看到「finish_reason=tool_calls 但一個 tool_call
+   都沒有」。所以這裡自己再實作一份文字解析：既處理 XML 格式，也處理
+   `<tool_call>{"name":…,"arguments":{…}}</tool_call>` 的 JSON 格式，
+   讓換模型或換推論後端時不會整組壞掉。
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import re
+import threading
+import uuid
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit
+
+
+class ClientError(Exception):
+    """連線層級的錯誤（連不上、HTTP 非 200、串流中斷）。"""
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict
+
+
+@dataclass
+class StreamResult:
+    text: str = ""
+    reasoning: str = ""
+    tool_calls: list[ToolCall] = field(default_factory=list)
+    finish_reason: str | None = None
+    usage: dict = field(default_factory=dict)
+    saw_done: bool = False
+    # mlx 判定有 tool call 但一個都沒解析出來 → 模型格式寫壞了，要回饋給它
+    dropped_tool_calls: bool = False
+
+
+def parse_endpoint(base_url: str) -> tuple[str, int, str]:
+    """解析且限制為本機 HTTP endpoint，避免把對話意外送往外部主機。"""
+    parsed = urlsplit(base_url)
+    host = parsed.hostname or ""
+    if parsed.scheme != "http" or host not in ("127.0.0.1", "localhost", "::1"):
+        raise ClientError("qwen_base_url 必須是本機 http://127.0.0.1 位址")
+    try:
+        port = parsed.port or 80
+    except ValueError as exc:
+        raise ClientError(f"URL 埠號錯誤：{exc}") from exc
+    return host, port, parsed.path.rstrip("/")
+
+
+# ------------------------------------------------------------ 保底文字解析
+
+_XML_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+_XML_FUNC_RE = re.compile(r"<function=([^>]*)>(.*)", re.DOTALL)
+_XML_PARAM_RE = re.compile(r"<parameter=([^>]*)>(.*?)</parameter>", re.DOTALL)
+
+
+def parse_tool_calls_from_text(text: str) -> tuple[str, list[ToolCall]]:
+    """從純文字裡撈出 tool call；回傳 (清掉標記後的文字, 呼叫清單)。"""
+    calls: list[ToolCall] = []
+    for block in _XML_CALL_RE.findall(text or ""):
+        parsed = _parse_one_block(block)
+        if parsed:
+            calls.append(parsed)
+    cleaned = _XML_CALL_RE.sub("", text or "").strip()
+    return cleaned, calls
+
+
+def _parse_one_block(block: str) -> ToolCall | None:
+    block = block.strip()
+    # JSON 格式：{"name": "...", "arguments": {...}}
+    if block.startswith("{"):
+        try:
+            data = json.loads(block)
+        except json.JSONDecodeError:
+            return None
+        name = data.get("name") or (data.get("function") or {}).get("name")
+        args = data.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except json.JSONDecodeError:
+                args = {"_raw": args}
+        if not name:
+            return None
+        return ToolCall(id=uuid.uuid4().hex[:12], name=str(name),
+                        arguments=args if isinstance(args, dict) else {})
+    # XML 格式：<function=名稱><parameter=名稱>值</parameter></function>
+    match = _XML_FUNC_RE.search(block)
+    if not match:
+        return None
+    name = match.group(1).strip()
+    if not name:
+        return None
+    args = {}
+    for key, value in _XML_PARAM_RE.findall(match.group(2)):
+        args[key.strip()] = value.strip("\n")
+    return ToolCall(id=uuid.uuid4().hex[:12], name=name, arguments=args)
+
+
+def _normalise_native_call(raw: dict) -> ToolCall | None:
+    """把 OpenAI 格式的 tool_call 物件轉成內部型別。"""
+    if not isinstance(raw, dict):
+        return None
+    function = raw.get("function") or {}
+    name = function.get("name") or raw.get("name")
+    if not name:
+        return None
+    arguments = function.get("arguments", raw.get("arguments", {}))
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments) if arguments.strip() else {}
+        except json.JSONDecodeError:
+            arguments = {"_raw": arguments}
+    if not isinstance(arguments, dict):
+        arguments = {"_raw": arguments}
+    return ToolCall(id=str(raw.get("id") or uuid.uuid4().hex[:12]),
+                    name=str(name), arguments=arguments)
+
+
+# ------------------------------------------------------------ 客戶端
+
+class MlxClient:
+    """對 mlx_lm server 的 /v1/chat/completions 做串流呼叫。執行緒安全的 close()。"""
+
+    def __init__(self, base_url: str, timeout: float = 600.0):
+        self.host, self.port, self.prefix = parse_endpoint(base_url)
+        self.timeout = timeout
+        self._lock = threading.Lock()
+        self._connection = None
+        self._response = None
+        self._closed = False
+
+    def close(self) -> None:
+        """中斷進行中的串流；已載入的模型服務保持不動（下一回合秒回）。"""
+        with self._lock:
+            self._closed = True
+            targets = (self._response, self._connection)
+        for obj in targets:
+            try:
+                if obj:
+                    obj.close()
+            except OSError:
+                pass
+
+    @property
+    def closed(self) -> bool:
+        with self._lock:
+            return self._closed
+
+    def stream(self, messages: list[dict], *, tools: list[dict] | None = None,
+               sampling: dict | None = None, on_delta=None,
+               on_reasoning=None) -> StreamResult:
+        """跑一次模型呼叫。on_delta(text) 會即時收到回覆文字片段。"""
+        result = StreamResult()
+        if self.closed:
+            raise ClientError("已由使用者停止")
+
+        payload = {
+            # mlx_lm server 用 default_model 對應啟動時的本機權重路徑；
+            # 傳 UI 顯示名稱會被誤當成另一個 Hugging Face repo。
+            "model": "default_model",
+            "messages": messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }
+        payload.update(sampling or {})
+        if tools:
+            payload["tools"] = tools
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+        connection = http.client.HTTPConnection(self.host, self.port,
+                                                timeout=self.timeout)
+        with self._lock:
+            if self._closed:
+                raise ClientError("已由使用者停止")
+            self._connection = connection
+
+        chunks: list[str] = []
+        reasoning: list[str] = []
+        native_calls: list[ToolCall] = []
+        try:
+            connection.request(
+                "POST", f"{self.prefix}/v1/chat/completions", body=body,
+                headers={"Content-Type": "application/json",
+                         "Content-Length": str(len(body))})
+            response = connection.getresponse()
+            with self._lock:
+                self._response = response
+            if response.status != 200:
+                detail = response.read(8192).decode("utf-8", errors="replace")
+                raise ClientError(f"HTTP {response.status}：{detail[:500]}")
+
+            for raw in response:
+                if self.closed:
+                    break
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line or line.startswith(":") or not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    result.saw_done = True
+                    break
+                try:
+                    record = json.loads(data)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                if record.get("usage"):
+                    u = record["usage"]
+                    result.usage = {"input": u.get("prompt_tokens", 0),
+                                    "output": u.get("completion_tokens", 0),
+                                    "cost": 0.0}
+                choices = record.get("choices") or []
+                if not choices or not isinstance(choices[0], dict):
+                    continue
+                choice = choices[0]
+                result.finish_reason = choice.get("finish_reason") or result.finish_reason
+                delta = choice.get("delta") or choice.get("message") or {}
+                if not isinstance(delta, dict):
+                    continue
+                content = delta.get("content")
+                if content:
+                    chunks.append(content)
+                    if on_delta:
+                        on_delta(content)
+                think = delta.get("reasoning")
+                if think:
+                    reasoning.append(think)
+                    if on_reasoning:
+                        on_reasoning(think)
+                for raw_call in (delta.get("tool_calls") or []):
+                    call = _normalise_native_call(raw_call)
+                    if call:
+                        native_calls.append(call)
+        except (OSError, http.client.HTTPException, TimeoutError) as exc:
+            if self.closed:
+                raise ClientError("已由使用者停止") from exc
+            raise ClientError(f"串流中斷：{exc}") from exc
+        finally:
+            try:
+                connection.close()
+            except OSError:
+                pass
+            with self._lock:
+                self._response = None
+                self._connection = None
+
+        text = "".join(chunks)
+        result.reasoning = "".join(reasoning)
+        if native_calls:
+            result.text = text
+            result.tool_calls = native_calls
+            return result
+
+        # 沒有原生 tool_calls：試著自己從文字裡撈（保底路徑）
+        cleaned, parsed = parse_tool_calls_from_text(text)
+        if parsed:
+            result.text = cleaned
+            result.tool_calls = parsed
+            return result
+
+        result.text = text
+        # mlx 說有 tool call、卻一個都沒送出來 → 是它解析失敗丟掉了
+        result.dropped_tool_calls = (result.finish_reason == "tool_calls")
+        return result

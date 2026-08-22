@@ -1,0 +1,232 @@
+"""Agentic 迴圈（harness）：模型 → 工具 → 模型 → …直到它給出最終回答。
+
+Agent = Model + Harness。Harness 要負責的事在這裡全部到齊：
+
+    約束(Constrain)  最大輪數、牆鐘逾時、工具輸出總預算、每輪最多幾個呼叫
+    驗證(Verify)     參數轉型、沙箱檢查、重複呼叫偵測
+    糾正(Correct)    工具錯誤原樣回饋給模型讓它自己修；連續失敗才熔斷
+    收斂(Converge)   代理狀態列 + 最後一輪強制關閉工具，逼出最終答案
+
+刻意不做的事：不自動重試整個回合、不做多代理、不做動態工具發現。
+本機 27B 模型的失敗模式主要是「停不下來」而不是「想不出來」，
+所以 harness 的重點放在收斂，不在擴張。
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+
+from . import limits, prompt as prompt_mod
+from .client import ClientError, MlxClient, StreamResult, ToolCall
+from .sandbox import Workspace
+from .tools import ToolContext, ToolSpec, execute, openai_schema
+
+# 一輪裡最多接受幾個工具呼叫（Qwen3 偶爾會一口氣噴一串，全跑完會失控）
+MAX_CALLS_PER_ITERATION = 4
+
+
+@dataclass
+class LoopConfig:
+    max_iterations: int = limits.DEFAULT_MAX_ITERATIONS
+    turn_timeout: float = limits.DEFAULT_TURN_TIMEOUT
+    tool_budget_chars: int = limits.TURN_TOOL_BUDGET_CHARS
+    result_max_chars: int = limits.TOOL_RESULT_MAX_CHARS
+    bash_timeout: int = limits.BASH_DEFAULT_TIMEOUT
+    sampling: dict = field(default_factory=dict)
+
+
+@dataclass
+class LoopResult:
+    text: str = ""
+    ok: bool = True
+    error: str | None = None
+    activities: list[str] = field(default_factory=list)
+    usage: dict = field(default_factory=dict)
+    iterations: int = 0
+    tool_calls: int = 0
+    finish_reason: str | None = None
+    messages: list[dict] = field(default_factory=list)
+
+
+def _args_key(call: ToolCall) -> str:
+    try:
+        return call.name + "|" + json.dumps(call.arguments, sort_keys=True,
+                                            ensure_ascii=False)
+    except (TypeError, ValueError):
+        return call.name + "|" + repr(call.arguments)
+
+
+def _assistant_message(text: str, calls: list[ToolCall]) -> dict:
+    """組回填給模型的 assistant 訊息。
+
+    注意 `arguments` 必須是 **dict** 不是 JSON 字串——Qwen3 的 chat template
+    會對它做 `|items` 迭代（`{%- for args_name, args_value in
+    tool_call.arguments|items %}`），傳字串會直接把模板炸掉。
+    """
+    message: dict = {"role": "assistant", "content": text or ""}
+    if calls:
+        message["tool_calls"] = [
+            {"type": "function", "id": call.id,
+             "function": {"name": call.name, "arguments": call.arguments}}
+            for call in calls
+        ]
+    return message
+
+
+def run_agent_loop(client: MlxClient, workspace: Workspace,
+                   messages: list[dict], specs: list[ToolSpec],
+                   config: LoopConfig, emit, is_stopped) -> LoopResult:
+    """跑完一個回合。emit(kind, payload)：kind = delta / activity。"""
+    result = LoopResult(messages=list(messages))
+    schema = openai_schema(specs) if specs else None
+    ctx = ToolContext(workspace=workspace, bash_timeout=config.bash_timeout,
+                      result_max_chars=config.result_max_chars)
+    deadline = time.time() + config.turn_timeout
+    used_chars = 0
+    consecutive_errors = 0
+    repeat_counter: dict[str, int] = {}
+    total_in = total_out = 0
+    retried_dropped = False
+
+    def note(text: str) -> None:
+        result.activities.append(text)
+        try:
+            emit("activity", text)
+        except Exception:                       # noqa: BLE001 —— UI 出事不該拖垮回合
+            pass
+
+    def call_model(with_tools: bool) -> StreamResult:
+        return client.stream(
+            result.messages,
+            tools=schema if (with_tools and schema) else None,
+            sampling=config.sampling,
+            on_delta=lambda piece: emit("delta", piece),
+        )
+
+    iteration = 0
+    while True:
+        if is_stopped():
+            result.ok, result.error = False, "已由使用者停止"
+            break
+        if time.time() > deadline:
+            note(f"回合已達時間上限 {int(config.turn_timeout)} 秒，停止呼叫工具")
+            result.text += _forced_note("時間上限")
+            break
+
+        iteration += 1
+        result.iterations = iteration
+        last_round = iteration >= config.max_iterations
+
+        try:
+            # 最後一輪關掉工具：模型沒有工具可選，只能給出最終答案
+            stream = call_model(with_tools=not last_round)
+        except ClientError as exc:
+            result.ok = False
+            result.error = str(exc)
+            break
+
+        total_in += int(stream.usage.get("input", 0) or 0)
+        total_out += int(stream.usage.get("output", 0) or 0)
+        result.finish_reason = stream.finish_reason
+
+        if not stream.tool_calls:
+            if stream.dropped_tool_calls and not retried_dropped and not last_round:
+                # mlx 判定有 tool call 卻解析失敗（格式寫壞），給模型一次重來的機會
+                retried_dropped = True
+                note("模型的工具呼叫格式有誤（已被推論層丟棄），重試一次")
+                iteration -= 1
+                continue
+            result.text += stream.text
+            if last_round and stream.text:
+                pass                            # 正常收尾
+            break
+
+        if last_round:                          # 理論上不會發生（已關工具），防呆
+            result.text += stream.text
+            break
+
+        calls = stream.tool_calls[:MAX_CALLS_PER_ITERATION]
+        if len(stream.tool_calls) > MAX_CALLS_PER_ITERATION:
+            note(f"這一輪收到 {len(stream.tool_calls)} 個工具呼叫，"
+                 f"只執行前 {MAX_CALLS_PER_ITERATION} 個")
+        if stream.text.strip():
+            result.text += stream.text          # 呼叫工具前的說明文字也留給使用者
+
+        result.messages.append(_assistant_message(stream.text, calls))
+
+        round_errors = 0
+        for call in calls:
+            result.tool_calls += 1
+            key = _args_key(call)
+            repeat_counter[key] = repeat_counter.get(key, 0) + 1
+
+            if used_chars >= config.tool_budget_chars:
+                output, failed = (
+                    "錯誤：本回合的工具輸出額度已用完，請直接根據目前已知的資訊回答使用者。",
+                    True)
+                note("工具輸出額度用盡，停止執行更多工具")
+            elif repeat_counter[key] > limits.MAX_REPEATED_CALLS:
+                output, failed = (
+                    f"錯誤：{call.name} 已用完全相同的參數呼叫 "
+                    f"{repeat_counter[key] - 1} 次，結果不會改變。"
+                    f"請換個做法，或直接用已有的資訊回答。", True)
+                note(f"擋下重複呼叫：{call.name}")
+            else:
+                spec_summary = _summarise(specs, call)
+                note(f"⚙ {spec_summary}")
+                output, failed = execute(ctx, call.name, call.arguments)
+                used_chars += len(output)
+
+            round_errors += 1 if failed else 0
+            result.messages.append({
+                "role": "tool", "name": call.name,
+                "tool_call_id": call.id, "content": output,
+            })
+
+        consecutive_errors = consecutive_errors + 1 if round_errors == len(calls) else 0
+        if consecutive_errors >= limits.MAX_CONSECUTIVE_TOOL_ERRORS:
+            note(f"連續 {consecutive_errors} 輪工具全部失敗，停止嘗試")
+            result.messages.append({
+                "role": "tool", "name": "system",
+                "content": ("錯誤：連續多輪工具呼叫都失敗，工具層已停用。"
+                            "請用目前已知的資訊回答使用者，並說明哪一步卡住了。"),
+            })
+            try:
+                final = call_model(with_tools=False)
+                result.text += final.text
+                total_in += int(final.usage.get("input", 0) or 0)
+                total_out += int(final.usage.get("output", 0) or 0)
+            except ClientError as exc:
+                result.ok, result.error = False, str(exc)
+            break
+
+        # 代理狀態列：附在最後一則工具結果尾巴（不可另開 user 訊息，見 prompt.py）
+        status = prompt_mod.build_status_bar(
+            iteration=iteration, max_iterations=config.max_iterations,
+            tool_calls=result.tool_calls, used_chars=used_chars,
+            budget_chars=config.tool_budget_chars,
+            consecutive_errors=consecutive_errors)
+        result.messages[-1]["content"] += "\n\n" + status
+
+    if total_in or total_out:
+        result.usage = {"input": total_in, "output": total_out, "cost": 0.0}
+    if result.tool_calls:
+        note(f"本回合共呼叫工具 {result.tool_calls} 次、模型 {result.iterations} 輪")
+    return result
+
+
+def _forced_note(reason: str) -> str:
+    return (f"\n\n（本回合因{reason}提前結束，上面是目前已完成的部分。"
+            f"需要的話請再問一次，我會接著做。）")
+
+
+def _summarise(specs: list[ToolSpec], call: ToolCall) -> str:
+    for spec in specs:
+        if spec.name == call.name:
+            try:
+                return spec.summary(call.arguments)
+            except Exception:                   # noqa: BLE001
+                break
+    return call.name

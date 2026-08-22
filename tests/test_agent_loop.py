@@ -1,0 +1,424 @@
+"""Agentic 迴圈測試：用腳本化的假 mlx_lm server，不載入任何真模型。
+
+這裡測的是 harness 的行為契約，不是模型聰不聰明：
+    * 工具結果有沒有以 role="tool" 回填（Qwen3 的多步推理靠這個）
+    * assistant 的 tool_calls.arguments 是不是 dict（Qwen3 的 chat template
+      會對它做 |items 迭代，傳字串會直接把模板炸掉）
+    * 收斂機制（最大輪數、重複呼叫、工具輸出預算、連續失敗熔斷）真的會踩煞車
+    * 推論層把 tool call 丟掉時有沒有保底路徑
+"""
+
+import json
+import sys
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from ccb.agent.client import MlxClient
+from ccb.agent.loop import LoopConfig, run_agent_loop
+from ccb.agent.sandbox import Workspace
+from ccb.agent.tools import available_tools
+
+
+def turn(text="", tool_calls=None, finish_reason=None):
+    """描述假模型的一輪輸出。tool_calls = [(工具名, 參數 dict), …]"""
+    return {"text": text, "tool_calls": tool_calls or [],
+            "finish_reason": finish_reason}
+
+
+class _ScriptedHandler(BaseHTTPRequestHandler):
+    """依 script 逐次回覆；腳本用完就一直重播最後一則。"""
+
+    script: list = []
+    requests: list = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path.endswith("/health"):
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        cls = type(self)
+        cls.requests.append(body)
+        index = len(cls.requests) - 1
+        spec = cls.script[index] if index < len(cls.script) else cls.script[-1]
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        try:
+            if spec["text"]:
+                self._send({"choices": [{"delta": {"role": "assistant",
+                                                   "content": spec["text"]},
+                                         "finish_reason": None}]})
+            calls = [
+                {"type": "function", "id": f"call_{i}", "index": i,
+                 "function": {"name": name,
+                              "arguments": json.dumps(args, ensure_ascii=False)}}
+                for i, (name, args) in enumerate(spec["tool_calls"])
+            ]
+            final_delta = {"role": "assistant"}
+            if calls:
+                final_delta["tool_calls"] = calls
+            reason = spec["finish_reason"] or ("tool_calls" if calls else "stop")
+            self._send({"choices": [{"delta": final_delta,
+                                     "finish_reason": reason}]})
+            self._send({"choices": [], "usage": {"prompt_tokens": 10,
+                                                 "completion_tokens": 5,
+                                                 "total_tokens": 15}})
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _send(self, payload):
+        self.wfile.write(("data: " + json.dumps(payload, ensure_ascii=False)
+                          + "\n\n").encode("utf-8"))
+        self.wfile.flush()
+
+
+class _RawHandler(_ScriptedHandler):
+    """回傳純文字（含 <tool_call> 標記）用的變體，驗證保底解析路徑。"""
+
+
+class LoopTestBase(unittest.TestCase):
+    def setUp(self):
+        _ScriptedHandler.requests = []
+        _ScriptedHandler.script = [turn(text="好的")]
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _ScriptedHandler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+        self.tmp = TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "a.txt").write_text("第一行\n第二行\n", encoding="utf-8")
+        self.events = []
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    # -------------------------------------------------- 輔助
+
+    def run_loop(self, script, *, permission="workspace-write", tools=True,
+                 stopped=None, **config_kwargs):
+        _ScriptedHandler.script = script
+        workspace = Workspace(self.root, permission=permission)
+        specs = available_tools(workspace) if tools else []
+        client = MlxClient(self.base, timeout=20)
+        messages = [{"role": "system", "content": "系統"},
+                    {"role": "user", "content": "使用者問題"}]
+        config = LoopConfig(**config_kwargs)
+        return run_agent_loop(
+            client, workspace, messages, specs, config,
+            lambda kind, payload: self.events.append((kind, payload)),
+            stopped or (lambda: False))
+
+    @staticmethod
+    def request(index):
+        return _ScriptedHandler.requests[index]
+
+    def activities(self):
+        return [p for k, p in self.events if k == "activity"]
+
+
+class ToolRoundTripTest(LoopTestBase):
+    def test_tool_result_is_fed_back_as_role_tool(self):
+        """工具結果一定要以 role="tool" 回填——這是 Qwen3 多步推理的前提。"""
+        result = self.run_loop([
+            turn(tool_calls=[("read_file", {"path": "a.txt"})]),
+            turn(text="檔案有兩行。"),
+        ])
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(result.text, "檔案有兩行。")
+        self.assertEqual(result.tool_calls, 1)
+
+        second = self.request(1)["messages"]
+        roles = [m["role"] for m in second]
+        self.assertEqual(roles[:2], ["system", "user"])
+        self.assertIn("tool", roles)
+        tool_msg = next(m for m in second if m["role"] == "tool")
+        self.assertIn("第一行", tool_msg["content"])
+        self.assertIn("a.txt", tool_msg["content"])
+
+    def test_assistant_tool_call_arguments_stay_a_dict(self):
+        """Qwen3 的 chat template 會對 arguments 做 |items；傳字串會炸掉模板。"""
+        self.run_loop([
+            turn(tool_calls=[("read_file", {"path": "a.txt"})]),
+            turn(text="好"),
+        ])
+        assistant = next(m for m in self.request(1)["messages"]
+                         if m["role"] == "assistant" and m.get("tool_calls"))
+        arguments = assistant["tool_calls"][0]["function"]["arguments"]
+        self.assertIsInstance(arguments, dict)
+        self.assertEqual(arguments["path"], "a.txt")
+
+    def test_status_bar_is_appended_to_last_tool_result(self):
+        """狀態列附在工具結果尾巴，不另開 user 訊息（會切斷 Qwen3 的思考脈絡）。"""
+        self.run_loop([
+            turn(tool_calls=[("read_file", {"path": "a.txt"})]),
+            turn(text="好"),
+        ])
+        second = self.request(1)["messages"]
+        self.assertNotIn("user", [m["role"] for m in second[2:]])
+        self.assertIn("[代理狀態]", second[-1]["content"])
+        self.assertEqual(second[-1]["role"], "tool")
+
+    def test_tools_schema_is_sent_and_can_be_disabled(self):
+        self.run_loop([turn(text="嗨")])
+        names = {t["function"]["name"] for t in self.request(0)["tools"]}
+        self.assertIn("read_file", names)
+        self.assertIn("run_bash", names)
+
+        _ScriptedHandler.requests = []
+        self.run_loop([turn(text="嗨")], tools=False)
+        self.assertNotIn("tools", self.request(0))
+
+    def test_read_only_permission_hides_mutating_tools(self):
+        self.run_loop([turn(text="嗨")], permission="read-only")
+        names = {t["function"]["name"] for t in self.request(0)["tools"]}
+        self.assertIn("read_file", names)
+        self.assertNotIn("write_file", names)
+        self.assertNotIn("run_bash", names)
+
+    def test_tool_error_is_returned_to_the_model_not_raised(self):
+        """工具失敗不中斷會話：錯誤原樣回給模型，讓它自己修正。"""
+        result = self.run_loop([
+            turn(tool_calls=[("read_file", {"path": "不存在.txt"})]),
+            turn(text="那個檔案不存在。"),
+        ])
+        self.assertTrue(result.ok, result.error)
+        tool_msg = next(m for m in self.request(1)["messages"]
+                        if m["role"] == "tool")
+        self.assertIn("錯誤：", tool_msg["content"])
+        self.assertIn("找不到", tool_msg["content"])
+
+
+class ConvergenceTest(LoopTestBase):
+    def test_last_iteration_drops_tools_to_force_an_answer(self):
+        """最後一輪不給工具，模型只能給最終答案——避免永遠停不下來。"""
+        script = [turn(tool_calls=[("list_dir", {"path": f"sub{i}"})])
+                  for i in range(5)]
+        script.append(turn(text="收工"))
+        result = self.run_loop(script, max_iterations=3)
+        self.assertEqual(result.iterations, 3)
+        self.assertIn("tools", self.request(0))
+        self.assertIn("tools", self.request(1))
+        self.assertNotIn("tools", self.request(2))   # 最後一輪關掉工具
+
+    def test_repeated_identical_call_is_refused(self):
+        """同一個工具、同樣參數重複呼叫不會有新資訊，超過上限就擋下。"""
+        same = turn(tool_calls=[("read_file", {"path": "a.txt"})])
+        result = self.run_loop([same] * 6 + [turn(text="好")],
+                               max_iterations=8)
+        blocked = [m for m in self.request(5)["messages"]
+                   if m["role"] == "tool" and "完全相同的參數" in m["content"]]
+        self.assertTrue(blocked, "重複呼叫應該要被擋下並回饋給模型")
+        self.assertTrue(any("擋下重複呼叫" in a for a in self.activities()))
+        self.assertTrue(result.ok, result.error)
+
+    def test_tool_output_budget_stops_further_execution(self):
+        result = self.run_loop([
+            turn(tool_calls=[("read_file", {"path": "a.txt"})]),
+            turn(tool_calls=[("list_dir", {"path": "."})]),
+            turn(text="夠了"),
+        ], tool_budget_chars=10, max_iterations=6)   # 第一次呼叫就會把額度用光
+        second_round = [m for m in self.request(2)["messages"]
+                        if m["role"] == "tool"]
+        self.assertTrue(any("額度已用完" in m["content"] for m in second_round))
+        self.assertTrue(result.ok, result.error)
+
+    def test_consecutive_failures_trip_the_circuit_breaker(self):
+        """連續三輪工具全掛就停手，並強制模型用現有資訊作答。"""
+        fail = turn(tool_calls=[("read_file", {"path": "沒有這個檔.txt"})])
+        result = self.run_loop([fail, fail, fail, turn(text="卡在讀檔。")],
+                               max_iterations=10)
+        self.assertTrue(any("連續" in a and "失敗" in a for a in self.activities()))
+        self.assertEqual(result.text, "卡在讀檔。")
+        self.assertNotIn("tools", self.request(3))   # 熔斷後的收尾呼叫不給工具
+
+    def test_extra_tool_calls_in_one_round_are_capped(self):
+        many = turn(tool_calls=[("list_dir", {"path": "."}),
+                                ("read_file", {"path": "a.txt"}),
+                                ("glob_files", {"pattern": "*.txt"}),
+                                ("search_text", {"pattern": "第一"}),
+                                ("list_dir", {"path": "沒有"})])
+        result = self.run_loop([many, turn(text="好")], max_iterations=4)
+        self.assertEqual(result.tool_calls, 4)       # MAX_CALLS_PER_ITERATION
+        self.assertTrue(any("只執行前" in a for a in self.activities()))
+
+    def test_stop_request_aborts_before_calling_the_model(self):
+        result = self.run_loop([turn(text="不該看到")],
+                               stopped=lambda: True)
+        self.assertFalse(result.ok)
+        self.assertIn("停止", result.error)
+        self.assertEqual(_ScriptedHandler.requests, [])
+
+
+class FallbackParsingTest(LoopTestBase):
+    def test_xml_tool_call_in_plain_text_is_still_executed(self):
+        """推論層沒切出 tool call 時，ccb 自己從文字裡解析（保底路徑）。"""
+        raw = ("我先看一下檔案。\n"
+               "<tool_call>\n<function=read_file>\n"
+               "<parameter=path>\na.txt\n</parameter>\n"
+               "</function>\n</tool_call>")
+        result = self.run_loop([turn(text=raw, finish_reason="stop"),
+                                turn(text="看完了。")])
+        self.assertEqual(result.tool_calls, 1)
+        self.assertNotIn("<tool_call>", result.text)   # 標記不該漏給使用者
+        self.assertIn("我先看一下檔案。", result.text)
+        tool_msg = next(m for m in self.request(1)["messages"]
+                        if m["role"] == "tool")
+        self.assertIn("第一行", tool_msg["content"])
+
+    def test_json_tool_call_in_plain_text_is_also_supported(self):
+        raw = ('<tool_call>{"name": "list_dir", "arguments": {"path": "."}}'
+               '</tool_call>')
+        result = self.run_loop([turn(text=raw, finish_reason="stop"),
+                                turn(text="列完了。")])
+        self.assertEqual(result.tool_calls, 1)
+        tool_msg = next(m for m in self.request(1)["messages"]
+                        if m["role"] == "tool")
+        self.assertIn("a.txt", tool_msg["content"])
+
+    def test_dropped_tool_call_is_retried_once(self):
+        """mlx 解析失敗會靜默丟掉 tool call；我們至少給模型一次重來的機會。"""
+        result = self.run_loop([
+            turn(text="", finish_reason="tool_calls"),   # 有 tool call 但被丟掉
+            turn(text="這次好了。"),
+        ], max_iterations=6)
+        self.assertEqual(len(_ScriptedHandler.requests), 2)
+        self.assertTrue(any("格式有誤" in a for a in self.activities()))
+        self.assertEqual(result.text, "這次好了。")
+
+
+class UsageAndEventsTest(LoopTestBase):
+    def test_usage_accumulates_across_iterations(self):
+        result = self.run_loop([
+            turn(tool_calls=[("read_file", {"path": "a.txt"})]),
+            turn(text="好"),
+        ])
+        self.assertEqual(result.usage["input"], 20)    # 兩輪 × 10
+        self.assertEqual(result.usage["output"], 10)   # 兩輪 × 5
+
+    def test_tool_activity_is_emitted_for_the_ui(self):
+        self.run_loop([
+            turn(tool_calls=[("read_file", {"path": "a.txt"})]),
+            turn(text="好"),
+        ])
+        self.assertTrue(any(a.startswith("⚙ read_file") for a in self.activities()))
+
+    def test_text_before_a_tool_call_still_reaches_the_user(self):
+        result = self.run_loop([
+            turn(text="讓我查一下。",
+                 tool_calls=[("read_file", {"path": "a.txt"})]),
+            turn(text="查好了。"),
+        ])
+        self.assertIn("讓我查一下。", result.text)
+        self.assertIn("查好了。", result.text)
+
+
+class BackendIntegrationTest(unittest.TestCase):
+    """從 QwenBackend.run() 這個公開介面走一遍，確認接線正確。"""
+
+    def setUp(self):
+        _ScriptedHandler.requests = []
+        _ScriptedHandler.script = [
+            turn(tool_calls=[("read_file", {"path": "note.md"})]),
+            turn(text="裡面寫著「工具層測試」。"),
+        ]
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _ScriptedHandler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+        self.tmp = TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        (self.root / "note.md").write_text("工具層測試", encoding="utf-8")
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def _options(self, **overrides):
+        cfg = {"qwen_base_url": self.base, "qwen_auto_start": False,
+               "qwen_max_tokens": 512, "qwen_enable_thinking": False,
+               "qwen_tools": True, "qwen_permission": "workspace-write",
+               "qwen_allow_network": False, "qwen_project_memory": False,
+               "qwen_max_iterations": 6}
+        cfg.update(overrides)
+        return {"qwen": cfg}
+
+    def test_backend_runs_tools_and_returns_final_text(self):
+        from ccb.chat.backends import QwenBackend
+        events = []
+        result = QwenBackend().run(
+            "note.md 寫了什麼？", "Qwen3.8-27B", None, self.root,
+            self._options(), lambda k, p: events.append((k, p)))
+
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertIn("工具層測試", result["text"])
+        self.assertIsNone(result["session_id"])
+        self.assertTrue(any("read_file" in a for a in result["activities"]))
+
+        first = _ScriptedHandler.requests[0]
+        self.assertEqual(first["model"], "default_model")
+        self.assertEqual(first["max_tokens"], 512)
+        self.assertFalse(first["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(first["messages"][0]["role"], "system")
+        self.assertIn("繁體中文", first["messages"][0]["content"])
+        self.assertEqual(first["messages"][-1]["content"], "note.md 寫了什麼？")
+
+    def test_history_is_replayed_as_role_messages(self):
+        from ccb.chat.backends import QwenBackend
+        _ScriptedHandler.script = [turn(text="收到")]
+        QwenBackend().run(
+            "接續", None, None, self.root,
+            self._options(history=[{"role": "user", "content": "先前問題"},
+                                   {"role": "assistant", "content": "先前回答"}],
+                          history_has_other_ai=True),
+            lambda *_: None)
+        messages = _ScriptedHandler.requests[0]["messages"]
+        self.assertEqual([m["role"] for m in messages],
+                         ["system", "user", "assistant", "user"])
+        self.assertEqual(messages[1]["content"], "先前問題")
+        self.assertIn("其他 AI", messages[0]["content"])
+
+    def test_tools_disabled_falls_back_to_plain_chat(self):
+        from ccb.chat.backends import QwenBackend
+        _ScriptedHandler.script = [turn(text="純聊天回覆")]
+        result = QwenBackend().run(
+            "你好", None, None, self.root,
+            self._options(qwen_tools=False), lambda *_: None)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(result["text"], "純聊天回覆")
+        self.assertNotIn("tools", _ScriptedHandler.requests[0])
+
+    def test_stop_during_stream_fails_cleanly(self):
+        from ccb.chat.backends import QwenBackend
+        _ScriptedHandler.script = [turn(text="慢慢講")]
+        backend = QwenBackend()
+        backend.stop()
+        result = backend.run("問", None, None, self.root, self._options(),
+                             lambda *_: None)
+        self.assertFalse(result["ok"])
+        self.assertIn("停止", result["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

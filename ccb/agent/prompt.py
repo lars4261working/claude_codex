@@ -1,0 +1,161 @@
+"""系統提示詞組裝 + 專案記憶載入 + 代理狀態列。
+
+三個東西都是「上下文工程」：決定模型每一輪看到什麼。
+
+排列順序刻意固定為「靜態規則 → 環境 → 專案記憶」，因為前面越穩定，
+mlx_lm 的 prompt cache 命中率越高（教材 ch2 KV Cache 三鐵律）。
+工具的 JSON schema **不寫在這裡**——它由 `tools` 請求欄位交給 Qwen3 的
+chat template 自行注入（模板裡有專門的 `# Tools` 區塊），
+在這邊重複一次只會浪費 token 又可能跟真實 schema 不一致。
+"""
+
+from __future__ import annotations
+
+import platform
+import time
+from pathlib import Path
+
+from . import limits
+
+# ccb init 注入 CLAUDE.md / AGENTS.md 的區塊標記；那段是講「去讀 HANDOFF.md」，
+# 對本機 Qwen 沒有意義（它拿到的上下文是 ccb 直接組好的），所以要濾掉。
+_MARK_BEGIN = "<!-- ccb:begin -->"
+_MARK_END = "<!-- ccb:end -->"
+
+_MEMORY_FILES = ("CLAUDE.md", "AGENTS.md", "QWEN.md")
+
+_IDENTITY = """你是 ccb 裡的本機助理，由 Apple Silicon 上的 Qwen3 模型驅動，\
+在使用者的專案目錄裡實際工作。你不只是聊天——你有工具，可以真的讀檔、改檔、\
+搜尋、執行指令。"""
+
+_TOOL_RULES = """## 工具使用規範
+
+- 需要知道檔案裡有什麼、專案怎麼組織、指令輸出是什麼時，**直接呼叫工具**，
+  不要猜、不要憑印象回答、也不要要求使用者貼給你。
+- 不知道檔案在哪：先 glob_files 或 list_dir；要找某段程式碼：用 search_text。
+- 修改任何檔案前，一定要先 read_file 看過實際內容。
+- 小幅修改用 edit_file（old_text 要逐字相符），整檔重寫才用 write_file。
+- 一次只呼叫你當下真正需要的工具。同一個工具用同樣參數呼叫第二次是浪費，
+  結果不會變。
+- 工具回傳「錯誤：…」時，那是給你的修正提示，請讀懂後換個做法再試，
+  不要原封不動重試同一次呼叫。
+- 資訊已經足夠時就**停止呼叫工具，直接回答使用者**。"""
+
+_STYLE_RULES = """## 回答規範
+
+- 一律使用繁體中文（程式碼、路徑、指令、專有名詞保持原文）。
+- 直接講結論與做了什麼，不要覆述工具輸出的全文、不要自我介紹、
+  不要為了湊字數而條列。
+- 引用程式碼位置時用 `檔案路徑:行號` 的格式。
+- 做不到或被權限擋下時，明講原因和使用者可以怎麼處理，不要假裝做完了。"""
+
+_SAFETY_RULES = """## 安全界線
+
+- 你只能在專案根目錄底下操作，路徑會被強制檢查。
+- 破壞性指令（rm -rf、sudo、格式化、關機）與 git push 一律被擋。
+  真的需要時，請把指令寫給使用者，由他自己在終端機執行。
+- 這個模式預設離線，網路指令會被擋下——這是為了保證對話不離開這台電腦。"""
+
+
+def load_project_memory(root: Path) -> str:
+    """讀取專案根目錄的 CLAUDE.md / AGENTS.md / QWEN.md，濾掉 ccb 注入的區塊。
+
+    只讀專案根這一層（不往上遞迴到家目錄）：使用者全域的 ~/.claude/CLAUDE.md
+    是給 Claude Code 的個人偏好，塞進本機小模型只會稀釋注意力。
+    """
+    chunks: list[str] = []
+    used = 0
+    for name in _MEMORY_FILES:
+        path = root / name
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        text = _strip_ccb_block(text).strip()
+        if not text:
+            continue
+        if len(text) > limits.MEMORY_MAX_FILE_CHARS:
+            text = (text[:limits.MEMORY_MAX_FILE_CHARS]
+                    + f"\n…（{name} 超過 {limits.MEMORY_MAX_FILE_CHARS} 字元，已截斷）")
+        if used + len(text) > limits.MEMORY_MAX_TOTAL_CHARS:
+            chunks.append(f"（其餘記憶檔因總量上限未載入）")
+            break
+        chunks.append(f"### {name}\n{text}")
+        used += len(text)
+    return "\n\n".join(chunks)
+
+
+def _strip_ccb_block(text: str) -> str:
+    while _MARK_BEGIN in text and _MARK_END in text:
+        head, rest = text.split(_MARK_BEGIN, 1)
+        _, tail = rest.split(_MARK_END, 1)
+        text = head + tail
+    return text
+
+
+def build_system_prompt(root: Path, *, permission: str, allow_network: bool,
+                        tool_names: list[str], extra: str = "",
+                        include_memory: bool = True,
+                        today: str | None = None) -> str:
+    """組出送給 Qwen 的 system 訊息。"""
+    sections = [_IDENTITY]
+    if tool_names:
+        sections.append(_TOOL_RULES)
+        sections.append(_SAFETY_RULES)
+    sections.append(_STYLE_RULES)
+
+    env = [
+        "## 環境",
+        f"- 專案根目錄：{root}",
+        f"- 作業系統：{platform.system()} {platform.release()}（{platform.machine()}）",
+        f"- 今天日期：{today or time.strftime('%Y-%m-%d')}",
+        f"- 權限模式：{permission}",
+        f"- 網路：{'允許' if allow_network else '禁止（離線模式）'}",
+    ]
+    if tool_names:
+        env.append(f"- 可用工具：{'、'.join(tool_names)}")
+    else:
+        env.append("- 可用工具：無（工具層已關閉，只能依既有上下文回答）")
+    sections.append("\n".join(env))
+
+    if include_memory:
+        memory = load_project_memory(root)
+        if memory:
+            sections.append(
+                "## 專案記憶（來自專案根目錄的指示檔，優先於你的一般習慣）\n\n"
+                + memory)
+
+    if extra.strip():
+        sections.append(extra.strip())
+    return "\n\n".join(sections)
+
+
+def build_status_bar(*, iteration: int, max_iterations: int, tool_calls: int,
+                     used_chars: int, budget_chars: int,
+                     consecutive_errors: int = 0) -> str:
+    """代理狀態列：把「還剩多少額度」這種隱式狀態變成模型看得見的文字。
+
+    教材 ch2 的實測結論是這招對小模型 CP 值最高——沒有狀態列時，模型常常
+    無視「別再呼叫了」的約束一直跑；加上之後會穩定收斂，思考量也大幅下降。
+    附加在**最後一則工具結果的尾巴**（而不是新開一則 user 訊息），
+    因為 Qwen3 的 chat template 會用「最後一則真正的 user 訊息」當界線來清除
+    先前的思考內容，插一則假 user 訊息會破壞多步推理的連貫性。
+    """
+    remaining = max(0, max_iterations - iteration)
+    pct = int(used_chars * 100 / budget_chars) if budget_chars else 0
+    line = (f"[代理狀態] 第 {iteration}/{max_iterations} 輪 ‧ "
+            f"本回合已呼叫工具 {tool_calls} 次 ‧ "
+            f"工具輸出用量 {pct}%")
+    if consecutive_errors:
+        line += f" ‧ 連續錯誤 {consecutive_errors} 次"
+    if remaining <= 0:
+        line += "\n提醒：已達最後一輪，**這次必須直接給出最終回答**，不要再呼叫工具。"
+    elif remaining <= 2:
+        line += f"\n提醒：只剩 {remaining} 輪，請盡快收斂並回答使用者。"
+    elif consecutive_errors >= 2:
+        line += "\n提醒：連續失敗多次了，換個做法（例如先讀檔確認實際內容），不要重複同樣的呼叫。"
+    else:
+        line += "\n提醒：資訊足夠就直接回答，不必把所有工具都用過一遍。"
+    return line

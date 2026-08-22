@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ccb chat</title>
+<style>
+  /* ---------- 主題 ---------- */
+  :root {
+    --bg: #101214; --panel: #17191c; --panel2: #1e2126; --border: #2a2e34;
+    --text: #e8eaed; --dim: #9aa0a8; --accent: #6ea8fe;
+    --claude: #d97757; --codex: #10a37f; --qwen: #8b5cf6; --err: #e5534b;
+    --user-bubble: #24292f;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #f6f7f8; --panel: #ffffff; --panel2: #eef0f2; --border: #d9dde2;
+      --text: #1f2328; --dim: #667085; --accent: #0b6bcb;
+      --user-bubble: #e7ebef;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; height: 100vh; display: flex;
+    background: var(--bg); color: var(--text);
+    font: 15px/1.6 system-ui, "Noto Sans TC", sans-serif;
+  }
+
+  /* ---------- 側欄 ---------- */
+  #sidebar {
+    width: 240px; min-width: 240px; background: var(--panel);
+    border-right: 1px solid var(--border); display: flex; flex-direction: column;
+  }
+  #sidebar h1 { font-size: 16px; margin: 14px 16px 10px; }
+  #sidebar h1 small { color: var(--dim); font-weight: normal; }
+  #newBtn {
+    margin: 0 12px 10px; padding: 8px; border: 1px dashed var(--border);
+    border-radius: 8px; background: none; color: var(--text); cursor: pointer;
+  }
+  #newBtn:hover { border-color: var(--accent); color: var(--accent); }
+  #convList { overflow-y: auto; flex: 1; padding: 0 8px 8px; }
+  .convItem {
+    padding: 8px 10px; border-radius: 8px; cursor: pointer; font-size: 13px;
+    display: flex; align-items: center; gap: 6px; color: var(--dim);
+  }
+  .convItem.active { background: var(--panel2); color: var(--text); }
+  .convItem:hover { background: var(--panel2); }
+  .convItem .t { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .convItem .del { visibility: hidden; border: 0; background: none; color: var(--dim); cursor: pointer; }
+  .convItem:hover .del { visibility: visible; }
+  .convItem .del:hover { color: var(--err); }
+
+  /* ---------- 主區 ---------- */
+  #main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  #messages { flex: 1; overflow-y: auto; padding: 20px clamp(12px, 6vw, 80px); }
+  .msg { margin-bottom: 18px; max-width: 100%; }
+  .msg .who { font-size: 12px; color: var(--dim); margin-bottom: 4px; display: flex; align-items: center; gap: 6px; }
+  .chip { display: inline-block; padding: 0 8px; border-radius: 10px; font-size: 11px; color: #fff; }
+  .chip.claude { background: var(--claude); }
+  .chip.codex { background: var(--codex); }
+  .chip.qwen { background: var(--qwen); }
+  .msg .body {
+    padding: 10px 14px; border-radius: 12px; background: var(--panel);
+    border: 1px solid var(--border); white-space: pre-wrap; word-break: break-word;
+  }
+  .msg.user .body { background: var(--user-bubble); border: none; }
+  .msg.user { margin-left: 15%; }
+  .msg.assistant { margin-right: 8%; }
+  .msg.error .body { border-color: var(--err); }
+  .msg .errline { color: var(--err); font-size: 13px; margin-top: 6px; }
+  .activity { font-size: 12px; color: var(--dim); margin: 2px 0 2px 4px; }
+  .body code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; font-size: 13px; }
+  .body pre {
+    background: var(--panel2); padding: 10px; border-radius: 8px;
+    overflow-x: auto; white-space: pre; margin: 8px 0;
+  }
+  .body pre code { background: none; padding: 0; }
+  .cursor { display: inline-block; width: 8px; height: 16px; background: var(--accent);
+            vertical-align: text-bottom; animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  /* ---------- 輸入區 ---------- */
+  #composer {
+    border-top: 1px solid var(--border); background: var(--panel);
+    padding: 10px clamp(12px, 6vw, 80px) 14px;
+  }
+  #controls { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
+  .seg { display: flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .seg button {
+    border: 0; background: none; color: var(--dim); padding: 6px 14px; cursor: pointer; font-size: 13px;
+  }
+  .seg button.on.claude { background: var(--claude); color: #fff; }
+  .seg button.on.codex { background: var(--codex); color: #fff; }
+  .seg button.on.qwen { background: var(--qwen); color: #fff; }
+  .seg button.on.auto { background: var(--accent); color: #fff; }
+  .chip.auto { background: var(--accent); }
+  .route-note { font-size: 12px; color: var(--dim); margin: 2px 0 6px 4px; font-style: italic; }
+  .msg .imgs { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .msg .imgs img {
+    max-width: min(360px, 100%); max-height: 420px; border-radius: 10px;
+    border: 1px solid var(--border); cursor: zoom-in; background: var(--panel2);
+  }
+  select, input[type=text] {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 8px; font-size: 13px;
+  }
+  #modelInput { width: 150px; }
+  #status { margin-left: auto; font-size: 13px; color: var(--dim); display: flex; gap: 8px; align-items: center; }
+  #stopBtn { background: var(--err); color: #fff; border: 0; border-radius: 8px; padding: 6px 12px; cursor: pointer; display: none; }
+  #inputRow { display: flex; gap: 8px; align-items: flex-end; }
+  #textInput {
+    flex: 1; resize: none; min-height: 44px; max-height: 200px;
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 12px; padding: 10px 14px; font: inherit;
+  }
+  #textInput:focus { outline: 1px solid var(--accent); }
+  #sendBtn {
+    border: 0; border-radius: 12px; padding: 10px 20px; cursor: pointer;
+    background: var(--accent); color: #fff; font-size: 15px;
+  }
+  #sendBtn:disabled { opacity: .4; cursor: default; }
+  .spinner { width: 14px; height: 14px; border: 2px solid var(--dim);
+             border-top-color: transparent; border-radius: 50%;
+             animation: spin .8s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+
+<aside id="sidebar">
+  <h1>ccb chat <small id="projectName"></small></h1>
+  <button id="newBtn">＋ 新對話</button>
+  <div id="convList"></div>
+</aside>
+
+<main id="main">
+  <div id="messages"></div>
+  <div id="composer">
+    <div id="controls">
+      <div class="seg" id="backendSeg">
+        <button data-b="auto" class="auto">自動</button>
+        <button data-b="claude" class="claude">Claude</button>
+        <button data-b="codex" class="codex">Codex</button>
+        <button data-b="qwen" class="qwen">Qwen 本機</button>
+      </div>
+      <input id="modelInput" type="text" list="modelList" placeholder="模型（空=預設）">
+      <datalist id="modelList"></datalist>
+      <select id="permSelect" title="Claude 權限模式">
+        <option value="default">唯讀（預設權限）</option>
+        <option value="acceptEdits">可編輯檔案</option>
+        <option value="bypassPermissions">全自動（略過確認）</option>
+      </select>
+      <select id="sandboxSelect" title="Codex 沙箱模式" style="display:none">
+        <option value="read-only">唯讀沙箱</option>
+        <option value="workspace-write">可寫入工作區</option>
+        <option value="danger-full-access">完全存取（危險）</option>
+      </select>
+      <div id="status"><span id="statusText"></span><button id="stopBtn">停止</button></div>
+    </div>
+    <div id="inputRow">
+      <textarea id="textInput" placeholder="輸入訊息…（Enter 送出，Shift+Enter 換行）"></textarea>
+      <button id="sendBtn">送出</button>
+    </div>
+  </div>
+</main>
+
+<script>
+"use strict";
+// ---------------- 狀態 ----------------
+const MODELS = {
+  claude: ["opus", "sonnet", "haiku"],
+  codex:  ["gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.6-codex", "gpt-5", "gpt-5-codex"],
+  qwen:   ["Qwen3.8-27B"],
+};
+let backend = "auto";   // 預設自動路由（找檔案→Sonnet、生圖→Codex…）
+let busy = false;
+let currentId = null;
+let defaultModels = { claude: "", codex: "", qwen: "Qwen3.8-27B" };
+let modelChoice = { claude: "", codex: "", qwen: "" }; // 使用者手動選過的模型（每後端記住）
+let pendingBubble = null;                       // 進行中的 assistant 泡泡
+let streamMeta = { backend: "claude", model: "" }; // 進行中串流的真實後端（勿用 UI 選取值）
+let autoScroll = true;                          // 使用者捲上去看歷史時暫停自動捲動
+
+const $ = id => document.getElementById(id);
+
+// ---------------- 安全渲染（先跳脫再輕量 markdown）----------------
+function esc(s) {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function renderMarkdown(s) {
+  const escaped = esc(s);
+  const parts = escaped.split(/```/);           // 偶數段一般文字、奇數段程式碼
+  let out = "";
+  parts.forEach((part, i) => {
+    if (i % 2 === 1) {
+      const nl = part.indexOf("\n");
+      const code = nl >= 0 ? part.slice(nl + 1) : part;   // 去掉語言標記行
+      out += "<pre><code>" + code + "</code></pre>";
+    } else {
+      out += part
+        .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+        .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+    }
+  });
+  return out;
+}
+
+// ---------------- 訊息渲染 ----------------
+function backendLabel(b) {
+  return ({ claude: "Claude", codex: "Codex", qwen: "Qwen" })[b] || b;
+}
+
+function imagesHtml(images) {
+  if (!images || !images.length) return "";
+  return `<div class="imgs">` + images.map(rel =>
+    `<img src="/api/image?p=${encodeURIComponent(rel)}" loading="lazy" ` +
+    `onclick="window.open(this.src)">`).join("") + `</div>`;
+}
+
+function addMessage(msg) {
+  const div = document.createElement("div");
+  div.className = "msg " + msg.role + (msg.ok === false ? " error" : "");
+  let whoHtml = "";
+  if (msg.role === "assistant") {
+    const b = msg.backend || "claude";
+    whoHtml = `<div class="who"><span class="chip ${b}">${backendLabel(b)}</span>` +
+              (msg.model ? `<span>${esc(msg.model)}</span>` : "") + `</div>`;
+  }
+  const actHtml = (msg.activities || [])
+    .map(a => `<div class="activity">⚙ ${esc(a)}</div>`).join("");
+  div.innerHTML = whoHtml + actHtml +
+    `<div class="body">${renderMarkdown(msg.text || "")}</div>` +
+    imagesHtml(msg.images) +
+    (msg.error ? `<div class="errline">⚠ ${esc(msg.error)}</div>` : "");
+  $("messages").appendChild(div);
+  scrollBottom();
+  return div;
+}
+
+function scrollBottom(force) {
+  if (!force && !autoScroll) return;   // 使用者正在回看歷史，不打擾
+  const m = $("messages");
+  m.scrollTop = m.scrollHeight;
+}
+
+// 進行中的泡泡：deltas 累積在 rawText，逐段重新渲染
+function startPending(b, model) {
+  const div = document.createElement("div");
+  div.className = "msg assistant";
+  div.innerHTML = `<div class="who"><span class="chip ${b}">${backendLabel(b)}</span>` +
+    (model ? `<span>${esc(model)}</span>` : "") +
+    `</div><div class="acts"></div><div class="body"><span class="cursor"></span></div>` +
+    `<div class="imgs"></div>`;
+  $("messages").appendChild(div);
+  scrollBottom();
+  pendingBubble = { div, rawText: "" };
+}
+function pendingImage(rel) {
+  if (!pendingBubble) startPending(streamMeta.backend, streamMeta.model);
+  const img = document.createElement("img");
+  img.src = "/api/image?p=" + encodeURIComponent(rel);
+  img.onclick = () => window.open(img.src);
+  pendingBubble.div.querySelector(".imgs").appendChild(img);
+  scrollBottom();
+}
+function pendingDelta(text) {
+  if (!pendingBubble) startPending(streamMeta.backend, streamMeta.model);
+  pendingBubble.rawText += text;
+  pendingBubble.div.querySelector(".body").innerHTML =
+    renderMarkdown(pendingBubble.rawText) + '<span class="cursor"></span>';
+  scrollBottom();
+}
+function pendingActivity(text) {
+  if (!pendingBubble) startPending(streamMeta.backend, streamMeta.model);
+  const div = document.createElement("div");
+  div.className = "activity";
+  div.textContent = "⚙ " + text;
+  pendingBubble.div.querySelector(".acts").appendChild(div);
+  scrollBottom();
+}
+function finishPending(ev) {
+  if (pendingBubble) pendingBubble.div.remove();
+  pendingBubble = null;
+  addMessage({ role: "assistant", backend: ev.backend, model: ev.model,
+               text: ev.text, ok: ev.ok, error: ev.error,
+               activities: ev.activities || [], images: ev.images || [] });
+}
+
+// ---------------- 後端 / 模型控制 ----------------
+function setBackend(b) {
+  backend = b;
+  document.querySelectorAll("#backendSeg button").forEach(btn =>
+    btn.classList.toggle("on", btn.dataset.b === b));
+  // 自動模式：後端與模型由伺服器分類決定，隱藏手動選項
+  const isAuto = b === "auto";
+  $("permSelect").style.display = b === "claude" ? "" : "none";
+  $("sandboxSelect").style.display = b === "codex" ? "" : "none";
+  $("modelInput").style.display = isAuto ? "none" : "";
+  if (isAuto) return;
+  const list = $("modelList");
+  list.innerHTML = MODELS[b].map(m => `<option value="${m}">`).join("");
+  $("modelInput").value = modelChoice[b] || defaultModels[b] || "";
+}
+
+function setBusy(on, label) {
+  busy = on;
+  $("sendBtn").disabled = on;
+  $("stopBtn").style.display = on ? "" : "none";
+  $("statusText").innerHTML = on
+    ? `<span class="spinner"></span> ${esc(label || "回覆中…")}` : "";
+}
+
+// ---------------- API ----------------
+async function api(path, body) {
+  const res = await fetch(path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return res.json();
+}
+
+function renderSidebar(st) {
+  const list = $("convList");
+  list.innerHTML = "";
+  st.conversations.forEach(c => {
+    const item = document.createElement("div");
+    item.className = "convItem" + (c.id === currentId ? " active" : "");
+    item.innerHTML = `<span class="t">${esc(c.title)}</span>` +
+                     `<button class="del" title="刪除">✕</button>`;
+    item.querySelector(".t").onclick = async () => {
+      const res = await api("/api/select", { id: c.id });
+      res.error ? alert(res.error) : renderState(res);
+    };
+    item.querySelector(".del").onclick = async (e) => {
+      e.stopPropagation();
+      if (!confirm(`刪除「${c.title}」？`)) return;
+      const res = await api("/api/delete", { id: c.id });
+      res.error ? alert(res.error) : renderState(res);
+    };
+    list.appendChild(item);
+  });
+}
+
+let appliedDefaults = false;
+function renderState(st) {
+  if (st.error) { alert(st.error); return; }
+  $("projectName").textContent = st.project;
+  defaultModels = st.default_models || defaultModels;
+  // 首次載入：把權限/沙箱選單設成 config 的預設值
+  if (!appliedDefaults) {
+    if (st.default_permission) $("permSelect").value = st.default_permission;
+    if (st.default_sandbox) $("sandboxSelect").value = st.default_sandbox;
+    appliedDefaults = true;
+  }
+  currentId = st.current.id;
+  renderSidebar(st);
+  // 訊息
+  $("messages").innerHTML = "";
+  pendingBubble = null;
+  autoScroll = true;
+  st.current.messages.forEach(addMessage);
+  scrollBottom(true);
+  setBusy(st.busy, "回覆中…");
+  setBackend(backend);
+}
+
+async function send() {
+  const text = $("textInput").value.trim();
+  if (!text || busy) return;
+  const res = await api("/api/send", {
+    text, backend, conv_id: currentId,
+    model: backend === "auto" ? "" : $("modelInput").value.trim(),
+    permission: $("permSelect").value,
+    sandbox: $("sandboxSelect").value,
+  });
+  if (res.error) {
+    alert(res.error);
+    api("/api/state").then(renderState);   // 409 多半代表狀態不同步，重新拉
+    return;
+  }
+  $("textInput").value = "";
+  $("textInput").style.height = "auto";
+  autoScroll = true;
+}
+
+// ---------------- SSE ----------------
+let sseEverOpened = false;
+function connectSSE() {
+  const es = new EventSource("/api/events");
+  es.onopen = () => {
+    // 重連（含伺服器重啟）後畫面可能已落後，整份重新同步
+    if (sseEverOpened) api("/api/state").then(renderState);
+    sseEverOpened = true;
+  };
+  es.onmessage = (e) => {
+    const ev = JSON.parse(e.data);
+    if (ev.type === "conv_changed") {          // 其他分頁切換了對話
+      if (!busy) api("/api/state").then(renderState);
+      return;
+    }
+    if (ev.conv && ev.conv !== currentId) return;  // 不是這個畫面的對話
+    if (ev.type === "user_message") {
+      // 自己這個分頁剛送出的訊息也由此事件統一渲染
+      addMessage({ role: "user", text: ev.text });
+      scrollBottom(true);
+      setBusy(true, "回覆中…");
+    } else if (ev.type === "routing") {
+      setBusy(true, "判斷該用哪個 AI…");
+    } else if (ev.type === "route") {
+      // 自動模式：顯示分類結果（用哪個後端/模型、為什麼）
+      const note = document.createElement("div");
+      note.className = "route-note";
+      const m = ev.model ? `·${ev.model}` : "";
+      note.textContent = `🧭 自動路由 → ${backendLabel(ev.backend)}${m}（${ev.reason || ""}）`;
+      $("messages").appendChild(note);
+      scrollBottom(true);
+    } else if (ev.type === "assistant_start") {
+      streamMeta = { backend: ev.backend, model: ev.model };
+      startPending(ev.backend, ev.model);
+      setBusy(true, `${backendLabel(ev.backend)} 回覆中…`);
+    } else if (ev.type === "delta") {
+      pendingDelta(ev.payload);
+    } else if (ev.type === "activity") {
+      pendingActivity(ev.payload);
+    } else if (ev.type === "image") {
+      pendingImage(ev.payload);
+    } else if (ev.type === "assistant_done") {
+      finishPending(ev);
+      setBusy(false);
+      api("/api/state").then(renderSidebar);   // 更新側欄標題/排序，不重畫訊息區
+    }
+  };
+  es.onerror = () => { /* EventSource 會自動重連，onopen 時會重新同步 */ };
+}
+
+// ---------------- 事件繫結 ----------------
+document.querySelectorAll("#backendSeg button").forEach(btn =>
+  btn.onclick = () => { setBackend(btn.dataset.b); });
+$("modelInput").addEventListener("change", () => {
+  modelChoice[backend] = $("modelInput").value.trim();
+});
+$("sendBtn").onclick = send;
+$("stopBtn").onclick = () => api("/api/stop", {});
+$("newBtn").onclick = async () => {
+  const res = await api("/api/new", {});
+  res.error ? alert(res.error) : renderState(res);
+};
+$("textInput").addEventListener("keydown", (e) => {
+  // keyCode 229：IME 組字中（Safari 不設 isComposing，需雙重防護）
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    send();
+  }
+});
+$("messages").addEventListener("scroll", () => {
+  const m = $("messages");
+  autoScroll = m.scrollHeight - m.scrollTop - m.clientHeight < 120;
+});
+$("textInput").addEventListener("input", function () {
+  this.style.height = "auto";
+  this.style.height = Math.min(this.scrollHeight, 200) + "px";
+});
+
+// ---------------- 啟動 ----------------
+setBackend("auto");
+api("/api/state").then(renderState);
+connectSSE();
+</script>
+</body>
+</html>

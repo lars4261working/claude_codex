@@ -1,0 +1,175 @@
+"""對話回合引擎：`ccb chat`（網頁）與 `ccb tui`（終端）共用的核心。
+
+把「跑一則訊息」的完整流程集中在這裡，兩個前端只負責 UI，行為永遠一致：
+    自動路由 → 組交接前言 → 呼叫後端 → 串流 → 處理 resume 失效 → 推進水位線
+    → 儲存生成圖 → 收尾。
+
+前端透過 emit(event) 收到過程事件（dict，型別見下），透過 TurnControl 停止。
+事件型別：
+    user_message{text} / routing{} / route{backend,model,reason}
+    assistant_start{backend,model} / delta{payload} / activity{payload}
+    image{payload=相對路徑} / assistant_done{backend,model,text,ok,error,activities,images}
+"""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+
+from ..config import Project
+from .backends import BACKEND_CLASSES
+from .conversation import Conversation
+from .router import classify
+
+
+class TurnControl:
+    """讓前端能停止進行中的回合（停止可能早於後端建立）。"""
+
+    def __init__(self):
+        self.stop_requested = False
+        self.active_backend = None
+
+    def stop(self) -> None:
+        self.stop_requested = True
+        backend = self.active_backend
+        if backend:
+            backend.stop()
+
+
+def store_image(images_dir: Path, cid: str, src_path: str) -> str | None:
+    """把後端生成的圖複製進 images_dir/<cid>/，回傳可服務的相對路徑。
+
+    codex 的圖檔名（exec-<uuid>.png）本身唯一，直接沿用不會撞名。
+    """
+    try:
+        src = Path(src_path)
+        if not src.is_file():
+            return None
+        dest_dir = images_dir / cid
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / src.name
+        if not dest.exists():
+            dest.write_bytes(src.read_bytes())
+        return f"{cid}/{src.name}"
+    except OSError:
+        return None
+
+
+def resolve_image(images_dir: Path, rel: str) -> Path | None:
+    """把相對路徑解析成實際檔案；擋路徑穿越。"""
+    base = images_dir.resolve()
+    try:
+        target = (images_dir / rel).resolve()
+    except (OSError, ValueError):   # ValueError：路徑含 null byte
+        return None
+    if base not in target.parents or not target.is_file():
+        return None
+    return target
+
+
+def run_turn(project: Project, conv: Conversation, images_dir: Path,
+             backend_name: str, model: str, text: str, options: dict,
+             emit, control: TurnControl) -> dict:
+    """處理一則使用者訊息。回傳後端結果 dict。過程事件透過 emit 送出。
+
+    呼叫端負責 busy 旗標與例外包裝；本函式只做「一回合」的事。
+    """
+    emit({"type": "user_message", "text": text})
+
+    # 「自動」模式：先用便宜模型分類意圖，決定實際後端與模型
+    if backend_name == "auto":
+        emit({"type": "routing"})
+        route = classify(project, text)
+        backend_name = route["backend"]
+        model = route["model"]
+        if backend_name not in BACKEND_CLASSES:
+            backend_name = "claude"
+        emit({"type": "route", "backend": backend_name, "model": model,
+              "reason": route["reason"]})
+
+    cfg = project.config
+    # Qwen 走本機 stateless HTTP API，沒有 Claude/Codex 那種原生 session；
+    # 因此每回合重帶近期完整對話。其他後端仍只補 seen 水位線之後的缺口。
+    qwen_history: list[dict] = []
+    qwen_mixed = False
+    if backend_name == "qwen":
+        # 真正載入的模型由 qwen_model_path 唯一決定；不接受前端
+        # 任意模型名稱，避免 UI 顯示與實際權重不一致。
+        model = str(cfg.get("qwen_model") or "Qwen3.8-27B")
+        # 歷史走 build_messages 而非 build_prompt：本機後端有工具迴圈，
+        # 需要真正的 role 結構（工具結果一定要是 role="tool"），
+        # 把整段對話壓成一個 user 字串會破壞 Qwen3 的多步推理。
+        qwen_history = conv.build_messages(
+            backend_name, cfg.get("qwen_history_chars", 240000))
+        qwen_mixed = conv.has_other_backends(backend_name)
+        prompt = text
+    else:
+        # 交接前言要在 add_user 之前組（gap 不含這則新訊息）
+        prompt = conv.build_prompt(backend_name, text)
+    conv.add_user(text)
+    conv.save()
+    emit({"type": "assistant_start", "backend": backend_name, "model": model})
+
+    cid = conv.id
+    stored_images: list[str] = []
+
+    def on_ev(kind, payload):
+        if kind == "image":
+            rel = store_image(images_dir, cid, payload)
+            if rel:
+                stored_images.append(rel)
+                emit({"type": "image", "payload": rel})
+            return
+        emit({"type": kind, "payload": payload})
+
+    backend = BACKEND_CLASSES[backend_name]()
+    control.active_backend = backend
+    if control.stop_requested:      # 停止指令比後端建立更早到
+        backend.stop()
+    backend_options = dict(options)
+    if backend_name == "qwen":
+        backend_options["qwen"] = {
+            key: cfg.get(key) for key in (
+                "qwen_model_path", "qwen_python", "qwen_base_url",
+                "qwen_auto_start", "qwen_start_timeout",
+                "qwen_enable_thinking", "qwen_max_tokens",
+                "qwen_temperature", "qwen_top_p", "qwen_top_k",
+                "qwen_system_prompt",
+                # 工具層 / harness（ccb/agent/）
+                "qwen_tools", "qwen_permission", "qwen_allow_network",
+                "qwen_tool_names", "qwen_bash_denylist",
+                "qwen_project_memory", "qwen_max_iterations",
+                "qwen_turn_timeout", "qwen_tool_output_chars",
+                "qwen_tool_budget_chars", "qwen_bash_timeout",
+            )
+        }
+        backend_options["qwen"]["history"] = qwen_history
+        backend_options["qwen"]["history_has_other_ai"] = qwen_mixed
+    result = backend.run(
+        prompt, model or None, conv.session_id(backend_name),
+        project.root, backend_options, on_ev,
+    )
+
+    error = result["error"]
+    if result.get("resume_failed"):
+        # 原生 session 已失效（例如被 CLI 清理）：重設此後端，
+        # 下一次送訊息會用完整交接前言重開新 session，自動復原。
+        conv.backends[backend_name] = {"session_id": None, "seen": 0}
+        error = (f"{backend_name} 的原生 session 已失效，已自動重設。"
+                 f"請直接重送這則訊息（會帶完整交接內容）。")
+    elif result["session_id"]:
+        conv.set_session_id(backend_name, result["session_id"])
+    conv.add_assistant(backend_name, model or None, result["text"],
+                       result["ok"], error, result["activities"],
+                       images=stored_images)
+    # 成功、或雖失敗但模型已產出文字（代表它看過上下文）都推進水位線
+    # （含自己剛給的回覆），避免下一輪把同段內容重送進同一個 session。
+    if not result.get("resume_failed") and (result["ok"] or result["text"]):
+        conv.mark_seen(backend_name)
+    conv.save()
+    control.active_backend = None
+
+    emit({"type": "assistant_done", "backend": backend_name, "model": model,
+          "text": result["text"], "ok": result["ok"], "error": error,
+          "activities": result["activities"], "images": stored_images})
+    return result

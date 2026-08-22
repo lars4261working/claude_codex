@@ -1,0 +1,717 @@
+"""後端 adapter：驅動 claude -p 與 codex exec，解析 JSONL 串流。
+
+兩個 adapter 介面一致：
+
+    run(prompt, model, session_id, cwd, options, on_event) -> dict
+        回傳 {"text", "session_id", "ok", "error", "activities"}
+
+    on_event(kind, payload)
+        kind = "delta"（一段回覆文字）| "activity"（工具/指令活動，字串）
+
+實測過的事件格式（2026-07，claude 2.1.x / codex 0.144.x）：
+
+claude -p --output-format stream-json --verbose：
+    {"type":"system","subtype":"init","session_id":"..."}
+    {"type":"assistant","message":{"content":[{"type":"text","text":"..."} |
+                                             {"type":"tool_use","name":"..."}]}}
+    {"type":"result","subtype":"success","result":"...","is_error":false}
+
+codex exec --json：
+    {"type":"thread.started","thread_id":"..."}
+    {"type":"item.completed","item":{"type":"agent_message","text":"..."}}
+    {"type":"item.completed","item":{"type":"command_execution","command":"..."}}
+    {"type":"turn.completed"} / {"type":"turn.failed",...} / {"type":"error",...}
+"""
+
+from __future__ import annotations
+
+import atexit
+import http.client
+import json
+import os
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from ..agent import limits as agent_limits
+from ..agent import prompt as prompt_mod
+from ..agent.client import ClientError, MlxClient
+from ..agent.loop import LoopConfig, run_agent_loop
+from ..agent.sandbox import Workspace
+from ..agent.tools import available_tools
+from ..config import CODEX_GENERATED_IMAGES_DIR
+from ..launcher import find_claude, find_codex
+
+# stop() 送出 SIGTERM 後，等這麼久還沒結束就升級 SIGKILL
+_KILL_GRACE_SEC = 3
+
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+
+
+def _scan_generated_images(since: float) -> list[str]:
+    """回傳 codex 在 since（epoch 秒）之後生成的圖片絕對路徑（舊到新）。
+
+    ccb chat 一次只跑一則訊息（busy 單工），所以「這段期間的新圖」就是這回合的。
+    """
+    root = CODEX_GENERATED_IMAGES_DIR
+    if not root.is_dir():
+        return []
+    found = []
+    for path in root.rglob("*"):
+        if path.suffix.lower() in _IMAGE_EXTS and path.is_file():
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                continue
+            if mtime >= since - 1:   # 減 1 秒緩衝，避免時鐘精度誤差漏抓
+                found.append((mtime, str(path)))
+    found.sort()
+    return [p for _, p in found]
+
+
+class BackendError(Exception):
+    """CLI 無法啟動（執行檔或工作目錄不存在等）；run() 會轉成失敗 dict。"""
+
+
+class _CLIBackend:
+    """共通：子行程管理與 JSONL 逐行解析。"""
+
+    def __init__(self):
+        self.proc: subprocess.Popen | None = None
+        self._stopped = False
+        self._lock = threading.Lock()   # proc 建立與 stop() 的競態保護
+        self._kill_timer: threading.Timer | None = None
+
+    def stop(self) -> None:
+        """使用者按「停止」：終止整個行程群組（含 CLI 可能派生的子孫行程）。
+
+        先 SIGTERM，逾時未退再 SIGKILL；run() 會以「已停止」收尾。
+        """
+        with self._lock:
+            self._stopped = True
+            proc = self.proc
+        if proc and proc.poll() is None:
+            self._terminate(proc)
+
+    def _terminate(self, proc: subprocess.Popen) -> None:
+        """SIGTERM，逾時未退再升級 SIGKILL（行程正常退出時於 _run_cli 收尾取消）。"""
+        self._signal_group(proc, signal.SIGTERM)
+        self._kill_timer = threading.Timer(
+            _KILL_GRACE_SEC, self._signal_group, args=(proc, signal.SIGKILL))
+        self._kill_timer.daemon = True
+        self._kill_timer.start()
+
+    @staticmethod
+    def _signal_group(proc: subprocess.Popen, sig: int) -> None:
+        """對行程群組送訊號；群組不存在則退回單一行程。"""
+        try:
+            os.killpg(os.getpgid(proc.pid), sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        except OSError:
+            try:
+                proc.send_signal(sig)
+            except OSError:
+                pass
+
+    def _run_cli(self, cmd: list[str], cwd, parse_line, on_event) -> tuple[int, str]:
+        """執行 CLI，逐行交給 parse_line；回傳 (returncode, stderr尾段)。
+
+        啟動失敗（執行檔/cwd 不存在等）丟 BackendError，由 run() 轉成失敗 dict。
+        """
+        try:
+            proc = subprocess.Popen(
+                cmd, cwd=cwd, text=True, encoding="utf-8", errors="replace",
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,   # 自成行程群組，stop() 才能連子孫一起收
+            )
+        except (FileNotFoundError, NotADirectoryError, PermissionError, OSError) as exc:
+            raise BackendError(f"無法啟動：{exc}") from exc
+
+        with self._lock:
+            self.proc = proc
+            stopped_early = self._stopped   # stop() 可能早於 Popen 就被呼叫
+        if stopped_early:
+            self._terminate(proc)   # 早停也要有 SIGKILL 升級，否則忽略 SIGTERM 的行程會卡死
+
+        stderr_buf: list[str] = []
+        reader = threading.Thread(  # stderr 另開執行緒讀，避免管線塞住死鎖
+            target=lambda: stderr_buf.extend(proc.stderr.read().splitlines()),
+            daemon=True)
+        reader.start()
+
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(record, dict):
+                    continue   # 合法 JSON 但非物件（如 123、"x"、[..]）：略過不當機
+                try:
+                    parse_line(record, on_event)
+                except Exception:
+                    # 解析/推送單行失敗不該讓整個串流崩潰、遺留子行程
+                    pass
+            code = proc.wait()
+        finally:
+            if self._kill_timer:
+                self._kill_timer.cancel()
+            for stream in (proc.stdout, proc.stderr):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        reader.join(timeout=5)
+        return code, "\n".join(stderr_buf[-8:])
+
+
+class ClaudeBackend(_CLIBackend):
+    name = "claude"
+
+    def run(self, prompt: str, model: str | None, session_id: str | None,
+            cwd, options: dict, on_event) -> dict:
+        binary = find_claude()
+        if not binary:
+            return _fail("找不到 claude 執行檔")
+
+        cmd = [binary, "-p", "--output-format", "stream-json", "--verbose"]
+        if model:
+            cmd += ["--model", model]
+        if session_id:
+            cmd += ["--resume", session_id]
+        permission = options.get("permission")
+        if permission and permission != "default":
+            cmd += ["--permission-mode", permission]
+        cmd += ["--", prompt]   # "--" 讓開頭是 "-" 的訊息不被當成旗標
+
+        state = {"sid": session_id, "chunks": [], "result": None,
+                 "is_error": False, "activities": [], "started": False,
+                 "usage": {}, "rate_limit": {}}
+
+        def parse(record, emit):
+            rtype = record.get("type")
+            if rtype == "system" and record.get("subtype") == "init":
+                state["sid"] = record.get("session_id") or state["sid"]
+                state["started"] = True
+            elif rtype == "rate_limit_event":
+                # claude -p 會回報 5 小時窗的狀態與重置時間（無百分比）
+                state["rate_limit"] = record.get("rate_limit_info") or {}
+            elif rtype == "assistant":
+                for block in (record.get("message") or {}).get("content") or []:
+                    if block.get("type") == "text" and block.get("text"):
+                        state["chunks"].append(block["text"])
+                        emit("delta", block["text"])
+                    elif block.get("type") == "tool_use":
+                        note = f"使用工具：{block.get('name', '?')}"
+                        state["activities"].append(note)
+                        emit("activity", note)
+            elif rtype == "result":
+                state["result"] = record.get("result")
+                state["is_error"] = bool(record.get("is_error"))
+                u = record.get("usage") or {}
+                state["usage"] = {
+                    "input": (u.get("input_tokens", 0)
+                              + u.get("cache_read_input_tokens", 0)
+                              + u.get("cache_creation_input_tokens", 0)),
+                    "output": u.get("output_tokens", 0),
+                    "cost": record.get("total_cost_usd") or 0.0,
+                }
+
+        try:
+            code, stderr_tail = self._run_cli(cmd, cwd, parse, on_event)
+        except BackendError as exc:
+            return _fail(f"claude {exc}", sid=state["sid"])
+
+        text = "\n\n".join(state["chunks"]) or (state["result"] or "")
+        resume_failed = bool(session_id) and not state["started"]
+        if self._stopped:
+            return _fail("已由使用者停止", text=text, sid=state["sid"],
+                         activities=state["activities"])
+        if code != 0 or state["is_error"]:
+            detail = state["result"] or stderr_tail or f"claude 結束碼 {code}"
+            return _fail(detail, text=text, sid=state["sid"],
+                         activities=state["activities"], resume_failed=resume_failed)
+        return {"text": text, "session_id": state["sid"], "ok": True,
+                "error": None, "activities": state["activities"],
+                "resume_failed": False, "images": [], "usage": state["usage"],
+                "rate_limit": state["rate_limit"]}
+
+
+class CodexBackend(_CLIBackend):
+    name = "codex"
+
+    def run(self, prompt: str, model: str | None, session_id: str | None,
+            cwd, options: dict, on_event) -> dict:
+        binary = find_codex()
+        if not binary:
+            return _fail("找不到 codex 執行檔")
+
+        # codex 把單獨的 "-" 位置參數解讀為「從 stdin 讀」，而我們的 stdin 是
+        # DEVNULL（等於空 prompt）；補一個空白讓它維持字面訊息。
+        prompt = "- " if prompt == "-" else prompt
+
+        # 全域選項要放在 resume 子指令之前（clap 的父層旗標規則）
+        cmd = [binary, "exec", "--json", "--skip-git-repo-check",
+               "-C", str(cwd), "-s", options.get("sandbox") or "read-only"]
+        if model:
+            cmd += ["-m", model]
+        if session_id:
+            cmd += ["resume", session_id, "--", prompt]
+        else:
+            cmd += ["--", prompt]   # "--" 讓開頭是 "-" 的訊息不被當成旗標
+
+        # completed / fatal 是「這回合成敗」的權威訊號（turn.completed / turn.failed）；
+        # 裸 error 事件多半是可重試的暫時性連線錯誤（codex 會自動重連後成功），
+        # 只在整回合沒完成時才拿它當失敗原因，避免把成功回合誤判成失敗。
+        state = {"sid": session_id, "chunks": [], "fatal": None,
+                 "transient": None, "activities": [], "started": False,
+                 "completed": False, "usage": {}}
+
+        def parse(record, emit):
+            rtype = record.get("type", "")
+            if rtype == "thread.started":
+                state["sid"] = record.get("thread_id") or state["sid"]
+                state["started"] = True
+            elif rtype == "turn.completed":
+                state["completed"] = True
+                u = record.get("usage") or {}
+                state["usage"] = {
+                    "input": u.get("input_tokens", 0) + u.get("cached_input_tokens", 0),
+                    "output": u.get("output_tokens", 0),
+                    "cost": 0.0,   # Codex Max plan 不提供費用
+                }
+            elif rtype == "item.completed":
+                item = record.get("item") or {}
+                itype = item.get("type")
+                if itype == "agent_message" and item.get("text"):
+                    state["chunks"].append(item["text"])
+                    emit("delta", item["text"])
+                elif itype == "command_execution":
+                    note = f"執行指令：{item.get('command', '?')}"
+                    state["activities"].append(note)
+                    emit("activity", note)
+                elif itype in ("file_change", "patch_apply"):
+                    note = "修改檔案"
+                    state["activities"].append(note)
+                    emit("activity", note)
+            elif rtype in ("turn.failed", "thread.error"):
+                err_obj = record.get("error") or {}
+                state["fatal"] = (err_obj.get("message") if isinstance(err_obj, dict)
+                                  else None) or record.get("message") or "codex 回合失敗"
+            elif rtype == "error":
+                # 暫時性錯誤：先記著，只有整回合沒完成才會浮上來當失敗原因
+                err_obj = record.get("error") or {}
+                msg = (err_obj.get("message") if isinstance(err_obj, dict) else None)
+                state["transient"] = msg or record.get("message") or "codex 連線錯誤（已重試）"
+
+        started_at = time.time()
+        try:
+            code, stderr_tail = self._run_cli(cmd, cwd, parse, on_event)
+        except BackendError as exc:
+            return _fail(f"codex {exc}", sid=state["sid"])
+
+        text = "\n\n".join(state["chunks"])
+        resume_failed = bool(session_id) and not state["started"]
+        if self._stopped:
+            return _fail("已由使用者停止", text=text, sid=state["sid"],
+                         activities=state["activities"])
+        # 失敗判定：明確的 turn.failed、或非零退出、或「回合沒完成且有暫時性錯誤」
+        failed = state["fatal"] or code != 0 or (
+            not state["completed"] and state["transient"])
+        if failed:
+            detail = (state["fatal"] or state["transient"] or stderr_tail
+                      or f"codex 結束碼 {code}")
+            return _fail(detail, text=text, sid=state["sid"],
+                         activities=state["activities"], resume_failed=resume_failed)
+
+        # 抓 codex 這回合用 imagegen 技能生成的圖，讓 UI 能顯示
+        images = _scan_generated_images(started_at)
+        for img in images:
+            on_event("image", img)
+        return {"text": text, "session_id": state["sid"], "ok": True,
+                "error": None, "activities": state["activities"],
+                "resume_failed": False, "images": images, "usage": state["usage"]}
+
+
+# ---------------------------------------------------------------- 本機 Qwen / MLX
+
+def _cfg_int(value, default: int, minimum: int = 1, maximum: int | None = None) -> int:
+    try:
+        out = int(value)
+    except (TypeError, ValueError):
+        out = default
+    out = max(minimum, out)
+    return min(out, maximum) if maximum is not None else out
+
+
+def _cfg_float(value, default: float, minimum: float = 0.0,
+               maximum: float | None = None) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        out = default
+    out = max(minimum, out)
+    return min(out, maximum) if maximum is not None else out
+
+
+def _cfg_bool(value, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off", "")
+    return default if value is None else bool(value)
+
+
+def _qwen_endpoint(base_url: str) -> tuple[str, int, str]:
+    """解析且限制為本機 HTTP endpoint，避免把對話意外送往外部主機。"""
+    parsed = urlsplit(base_url)
+    host = parsed.hostname or ""
+    if parsed.scheme != "http" or host not in ("127.0.0.1", "localhost", "::1"):
+        raise BackendError("Qwen qwen_base_url 必須是本機 http://127.0.0.1 位址")
+    try:
+        port = parsed.port or 80
+    except ValueError as exc:
+        raise BackendError(f"Qwen URL 埠號錯誤：{exc}") from exc
+    return host, port, parsed.path.rstrip("/")
+
+
+def _qwen_health(base_url: str, timeout: float = 1.0) -> bool:
+    try:
+        host, port, prefix = _qwen_endpoint(base_url)
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn.request("GET", f"{prefix}/health")
+        response = conn.getresponse()
+        body = response.read(256)
+        conn.close()
+        return response.status == 200 and b'"ok"' in body
+    except (BackendError, OSError, http.client.HTTPException, TimeoutError):
+        return False
+
+
+class _QwenServerManager:
+    """整個 ccb 行程共用一個 mlx_lm server；模型只載入一次。"""
+
+    def __init__(self):
+        self.proc: subprocess.Popen | None = None
+        self._key = None
+        self._owned = False
+        self._log_file = None
+        self._log_path: Path | None = None
+        self._lock = threading.Lock()
+
+    def ensure(self, cfg: dict) -> tuple[str, bool]:
+        """確保服務可用，回傳 (base_url, 是否由本次呼叫新啟動)。"""
+        base_url = str(cfg.get("qwen_base_url") or "http://127.0.0.1:8766").rstrip("/")
+        host, port, _ = _qwen_endpoint(base_url)
+        if _qwen_health(base_url):
+            return base_url, False
+        if not _cfg_bool(cfg.get("qwen_auto_start"), True):
+            raise BackendError(f"連不上 Qwen MLX 服務：{base_url}")
+
+        model_path = Path(str(cfg.get("qwen_model_path") or "")).expanduser()
+        python_path = Path(str(cfg.get("qwen_python") or "")).expanduser()
+        if not model_path.is_dir():
+            raise BackendError(f"找不到 Qwen 模型目錄：{model_path}")
+        if not python_path.is_file():
+            raise BackendError(f"找不到 MLX Python：{python_path}")
+
+        key = (base_url, str(model_path.resolve()), str(python_path.resolve()))
+        with self._lock:
+            if _qwen_health(base_url):
+                return base_url, False
+            # 有行程卻沒有健康回應：不論設定是否相同都先乾淨重啟，避免
+            # 同一個 port 上留下半啟動／卡死的 mlx_lm server。
+            if self.proc and self.proc.poll() is None:
+                self._shutdown_locked()
+
+            # 這個 --max-tokens 只是「請求沒帶 max_tokens 時的預設值」
+            # （mlx_lm server.py:1169-1172 每次請求都會覆寫它），但上下限要跟
+            # QwenBackend.run() 送出的那組一致，免得使用者把 qwen_max_tokens
+            # 調到 4096 以上時，服務端與請求端顯示的數字對不起來。
+            max_tokens = _cfg_int(cfg.get("qwen_max_tokens"), 2048, 1, 32768)
+            temperature = _cfg_float(cfg.get("qwen_temperature"), 0.7, 0.0, 5.0)
+            top_p = _cfg_float(cfg.get("qwen_top_p"), 0.95, 0.0, 1.0)
+            top_k = _cfg_int(cfg.get("qwen_top_k"), 20, 0, 1000)
+            thinking = _cfg_bool(cfg.get("qwen_enable_thinking"), False)
+            chat_args = json.dumps({"enable_thinking": thinking})
+            cmd = [
+                str(python_path), "-m", "mlx_lm", "server",
+                "--model", str(model_path),
+                "--host", "127.0.0.1" if host == "localhost" else host,
+                "--port", str(port),
+                "--max-tokens", str(max_tokens),
+                "--temp", str(temperature),
+                "--top-p", str(top_p),
+                "--top-k", str(top_k),
+                "--chat-template-args", chat_args,
+                "--log-level", "WARNING",
+            ]
+
+            self._log_path = Path(tempfile.gettempdir()) / f"ccb-qwen-{port}.log"
+            try:
+                self._log_file = self._log_path.open("a", encoding="utf-8")
+                self.proc = subprocess.Popen(
+                    cmd, cwd=str(model_path.parent), stdin=subprocess.DEVNULL,
+                    stdout=self._log_file, stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            except (OSError, PermissionError) as exc:
+                self._close_log()
+                raise BackendError(f"無法啟動 mlx_lm server：{exc}") from exc
+            self._key = key
+            self._owned = True
+
+            timeout = _cfg_int(cfg.get("qwen_start_timeout"), 180, 5, 900)
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                if _qwen_health(base_url):
+                    return base_url, True
+                if self.proc.poll() is not None:
+                    detail = self._log_tail()
+                    self._shutdown_locked()
+                    raise BackendError("mlx_lm server 啟動失敗" +
+                                       (f"：{detail}" if detail else ""))
+                time.sleep(0.25)
+
+            detail = self._log_tail()
+            self._shutdown_locked()
+            raise BackendError(f"mlx_lm server 在 {timeout} 秒內未就緒" +
+                               (f"：{detail}" if detail else ""))
+
+    def _log_tail(self) -> str:
+        try:
+            if self._log_file:
+                self._log_file.flush()
+            if self._log_path and self._log_path.is_file():
+                lines = self._log_path.read_text(
+                    encoding="utf-8", errors="replace").splitlines()
+                return " | ".join(lines[-4:])
+        except OSError:
+            pass
+        return ""
+
+    def _close_log(self) -> None:
+        if self._log_file:
+            try:
+                self._log_file.close()
+            except OSError:
+                pass
+        self._log_file = None
+
+    def _shutdown_locked(self) -> None:
+        proc = self.proc
+        if proc and self._owned and proc.poll() is None:
+            _CLIBackend._signal_group(proc, signal.SIGTERM)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                _CLIBackend._signal_group(proc, signal.SIGKILL)
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+        self.proc = None
+        self._key = None
+        self._owned = False
+        self._close_log()
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._shutdown_locked()
+
+
+_QWEN_MANAGER = _QwenServerManager()
+atexit.register(_QWEN_MANAGER.shutdown)
+
+
+class QwenBackend:
+    """本機 Qwen3.8 後端：mlx_lm 串流 + 工具層 + agentic 迴圈。
+
+    跟 Claude / Codex 後端的根本差別：那兩個是「把 prompt 丟給一個本身就有
+    完整 harness 的 CLI」，ccb 只負責交接上下文；Qwen 這邊 **harness 就是
+    我們自己**——工具、權限、截斷、收斂全都在 ccb/agent/ 裡。
+
+    一個回合的流程：
+        確保 mlx 服務在 → 組系統提示詞（含專案記憶）→ 把歷史轉成 role 訊息
+        → run_agent_loop（模型↔工具來回，直到它給出最終回答）
+
+    工具層可用 config 的 qwen_tools=false 關掉，關掉後行為等同舊版純對話。
+    """
+
+    name = "qwen"
+
+    def __init__(self):
+        self._stopped = False
+        self._client: MlxClient | None = None
+        self._lock = threading.Lock()
+
+    def stop(self) -> None:
+        """中斷目前串流；保留已載入的模型服務供下一回合使用。"""
+        with self._lock:
+            self._stopped = True
+            client = self._client
+        if client is not None:
+            client.close()
+
+    def run(self, prompt: str, model: str | None, session_id: str | None,
+            cwd, options: dict, on_event) -> dict:
+        cfg = options.get("qwen") or {}
+        activities: list[str] = []
+
+        def emit(kind: str, payload: str) -> None:
+            try:
+                on_event(kind, payload)
+            except Exception:                    # noqa: BLE001
+                pass
+
+        def activity(note: str) -> None:
+            activities.append(note)
+            emit("activity", note)
+
+        if self._stopped:
+            return _fail("已由使用者停止")
+        try:
+            base_url, started = _QWEN_MANAGER.ensure(cfg)
+        except BackendError as exc:
+            return _fail(f"Qwen {exc}")
+        if started:
+            activity("MLX 服務已啟動；首次回覆正在載入 Qwen3.8-27B（約 54 GB）")
+        if self._stopped:
+            return _fail("已由使用者停止", activities=activities)
+
+        # ---------------------------------------------------- 工作區與工具
+        root = Path(cwd) if cwd else Path.cwd()
+        try:
+            workspace = Workspace(
+                root,
+                permission=str(cfg.get("qwen_permission") or "workspace-write"),
+                allow_network=_cfg_bool(cfg.get("qwen_allow_network"), False),
+                extra_denylist=[str(x) for x in (cfg.get("qwen_bash_denylist") or [])
+                                if isinstance(x, str)])
+        except (OSError, ValueError) as exc:
+            return _fail(f"Qwen 無法建立工作區 {root}：{exc}", activities=activities)
+
+        tools_on = _cfg_bool(cfg.get("qwen_tools"), True)
+        names = cfg.get("qwen_tool_names")
+        specs = (available_tools(workspace,
+                                 [str(n) for n in names] if isinstance(names, list) and names
+                                 else None)
+                 if tools_on else [])
+        if specs:
+            activity(f"工具層啟用（{workspace.permission}）："
+                     + "、".join(spec.name for spec in specs))
+
+        # ---------------------------------------------------- 系統提示詞
+        extra = str(cfg.get("qwen_system_prompt") or "").strip()
+        if cfg.get("history_has_other_ai"):
+            extra = ("歷史訊息中以【】開頭的 assistant 內容是**其他 AI**"
+                     "（Claude / Codex）的回覆，不是你說過的話；"
+                     "你自己回答時不要加這種標記。\n" + extra).strip()
+        try:
+            system = prompt_mod.build_system_prompt(
+                workspace.root,
+                permission=workspace.permission,
+                allow_network=workspace.allow_network,
+                tool_names=[spec.name for spec in specs],
+                extra=extra,
+                include_memory=_cfg_bool(cfg.get("qwen_project_memory"), True))
+        except OSError as exc:
+            return _fail(f"Qwen 無法組系統提示詞：{exc}", activities=activities)
+
+        messages: list[dict] = [{"role": "system", "content": system}]
+        for item in (cfg.get("history") or []):
+            if (isinstance(item, dict) and item.get("role") in ("user", "assistant")
+                    and item.get("content")):
+                messages.append({"role": item["role"],
+                                 "content": str(item["content"])})
+        messages.append({"role": "user", "content": prompt})
+
+        # ---------------------------------------------------- 取樣與迴圈設定
+        max_tokens = _cfg_int(cfg.get("qwen_max_tokens"), 2048, 1, 32768)
+        sampling = {
+            "max_tokens": max_tokens,
+            "temperature": _cfg_float(cfg.get("qwen_temperature"), 0.7, 0.0, 5.0),
+            "top_p": _cfg_float(cfg.get("qwen_top_p"), 0.95, 0.0, 1.0),
+            "top_k": _cfg_int(cfg.get("qwen_top_k"), 20, 0, 1000),
+            "chat_template_kwargs": {
+                "enable_thinking": _cfg_bool(cfg.get("qwen_enable_thinking"), False),
+            },
+        }
+        loop_config = LoopConfig(
+            max_iterations=_cfg_int(cfg.get("qwen_max_iterations"),
+                                    agent_limits.DEFAULT_MAX_ITERATIONS, 1,
+                                    agent_limits.MAX_ITERATIONS_CEILING),
+            turn_timeout=_cfg_int(cfg.get("qwen_turn_timeout"),
+                                  agent_limits.DEFAULT_TURN_TIMEOUT, 10, 7200),
+            tool_budget_chars=_cfg_int(cfg.get("qwen_tool_budget_chars"),
+                                       agent_limits.TURN_TOOL_BUDGET_CHARS, 1000),
+            result_max_chars=_cfg_int(cfg.get("qwen_tool_output_chars"),
+                                      agent_limits.TOOL_RESULT_MAX_CHARS, 500),
+            bash_timeout=_cfg_int(cfg.get("qwen_bash_timeout"),
+                                  agent_limits.BASH_DEFAULT_TIMEOUT, 1,
+                                  agent_limits.BASH_MAX_TIMEOUT),
+            sampling=sampling,
+        )
+
+        # ---------------------------------------------------- 跑迴圈
+        try:
+            client = MlxClient(base_url)
+        except ClientError as exc:
+            return _fail(f"Qwen {exc}", activities=activities)
+        with self._lock:
+            if self._stopped:
+                return _fail("已由使用者停止", activities=activities)
+            self._client = client
+
+        try:
+            outcome = run_agent_loop(client, workspace, messages, specs,
+                                     loop_config, emit, lambda: self._stopped)
+        except ClientError as exc:
+            return _fail(f"Qwen {exc}", activities=activities)
+        finally:
+            with self._lock:
+                self._client = None
+
+        merged = activities + outcome.activities
+        if outcome.finish_reason == "length":
+            note = f"單次回覆已達安全上限 {max_tokens} tokens，自動停止"
+            merged.append(note)
+            emit("activity", note)
+
+        if self._stopped:
+            return _fail("已由使用者停止", text=outcome.text, activities=merged)
+        if not outcome.ok:
+            return _fail(f"Qwen {outcome.error}", text=outcome.text,
+                         activities=merged)
+        if not outcome.text.strip() and not outcome.tool_calls:
+            return _fail("Qwen 串流未正常完成", activities=merged)
+        return {"text": outcome.text, "session_id": None, "ok": True,
+                "error": None, "activities": merged,
+                "resume_failed": False, "images": [], "usage": outcome.usage,
+                "rate_limit": {}}
+
+
+def _fail(error: str, text: str = "", sid: str | None = None,
+          activities: list[str] | None = None,
+          resume_failed: bool = False) -> dict:
+    return {"text": text, "session_id": sid, "ok": False,
+            "error": error, "activities": activities or [],
+            "resume_failed": resume_failed, "images": [], "usage": {},
+            "rate_limit": {}}
+
+
+BACKEND_CLASSES = {
+    "claude": ClaudeBackend,
+    "codex": CodexBackend,
+    "qwen": QwenBackend,
+}

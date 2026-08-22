@@ -1,0 +1,514 @@
+# 使用手冊
+
+## 目錄
+
+- [安裝與初始化](#安裝與初始化)
+- [統一對話介面 ccb chat](#統一對話介面-ccb-chat)
+- [三種工作流](#三種工作流)
+- [模型切換](#模型切換)
+- [情境範例](#情境範例)
+- [指令參考](#指令參考)
+- [FAQ 與疑難排解](#faq-與疑難排解)
+- [已知限制](#已知限制)
+
+---
+
+## 安裝與初始化
+
+```bash
+cd claude_codex          # 本倉庫
+bash install.sh
+```
+
+`install.sh` 做的事：
+
+- symlink `bin/ccb` → `~/.local/bin/ccb`
+- 若 `codex` 不在 PATH：自動找 VSCode Codex 擴充套件內附的執行檔並 symlink
+  （所以就算你只裝了 VSCode 擴充套件、沒裝過 CLI，終端機也能直接打 `codex`）
+
+之後在**每個要用的專案**做一次：
+
+```bash
+cd 你的專案
+ccb init
+```
+
+`ccb init` 做的事（冪等，重複執行只會更新）：
+
+| 動作 | 說明 |
+|---|---|
+| 建立 `.ai-shared/HANDOFF.md` | 共享交接檔 |
+| 建立 `.ai-shared/config.json` | 專案設定（預設模型、大小上限） |
+| 建立 `.ai-shared/.gitignore` | `state.json` 與 `archive/` 不進版控 |
+| 注入 `CLAUDE.md` | 加一段 `<!-- ccb:begin/end -->` 區塊，指示 Claude 開場讀交接檔 |
+| 注入 `AGENTS.md` | 同上，給 Codex |
+| 基準線化既有紀錄 | 舊歷史不匯入，之後只收新對話 |
+
+> `HANDOFF.md` 要不要進版控由你決定：個人專案建議 ignore，
+> 團隊共用交接則可以 commit。
+
+---
+
+## 統一對話介面 ccb chat
+
+**大多數情況下用這個就好**——它把「切換工具」變成「切換一個按鈕」：
+
+```bash
+cd 你的專案
+ccb chat            # 啟動並自動開瀏覽器（http://127.0.0.1:8765）
+ccb chat -p 9000    # 換埠
+ccb chat --no-browser
+```
+
+### 介面說明
+
+- **後端切換**：輸入框上方的 `Claude / Codex / Qwen 本機` 按鈕，
+  每則訊息都可以換。
+- **模型**：旁邊的輸入框（有建議清單，也可自己打）；留空 = 該 CLI 的預設模型。
+  每個後端會記住你上次選的模型。
+- **權限**（選 Claude 時）：唯讀 / 可編輯檔案 / 全自動——對應 `--permission-mode`。
+- **沙箱**（選 Codex 時）：唯讀沙箱 / 可寫入工作區 / 完全存取——對應 `-s`。
+- **停止**：回覆進行中可隨時中止。
+- **側欄**：多個對話並存、切換、刪除；對話存在 `.ai-shared/chat/`，重啟不遺失。
+
+### 自動模式（免自己選後端）
+
+輸入框上方選「**自動**」(預設),就不必每則手動選後端+模型。系統會先用
+便宜模型(預設 Claude Haiku,花極少額度)判斷你這句話的意圖,再自動路由:
+
+| 意圖 | 路由到 | 例子 |
+|---|---|---|
+| 找檔案/搜尋 | **Claude Sonnet** | 「server.py 在哪」「列出所有測試檔」 |
+| 生圖/海報 | **Codex** | 「畫一張貓咪海報」「生成一個 logo」 |
+| 寫程式/重構 | **Codex** | 「重構這個函式」「修這個 bug」 |
+| 其他問答 | Claude 預設 | 「解釋一下這個專案」 |
+
+每則訊息上方會顯示 `🧭 自動路由 → Codex（模型分類 → image）`,讓你知道它判斷成什麼。
+分類器若逾時/不可用,會退回關鍵字判斷,絕不卡住。規則可在
+`.ai-shared/config.json` 的 `routes` 自訂(見下)。
+
+### AI 生圖(走 Codex)
+
+Codex 有內建的 imagegen 技能,**用你的 Max plan、不需要 API 金鑰**就能真·文字生圖
+(不是畫 SVG,是真的點陣圖)。在自動模式下說「畫一張…」「生成一張…海報」,
+會自動路由到 Codex,生成的圖直接顯示在對話裡(點圖可開大圖)。
+
+- 圖檔會複製一份到 `.ai-shared/chat/images/`,重開瀏覽器仍看得到。
+- Codex 有時一次生成多張候選,會全部顯示。
+- 需要透明背景/CLI 進階控制時 Codex 會另外詢問(那條路才需要 OPENAI_API_KEY)。
+
+### 本機 Qwen3.8-27B（MLX）
+
+這台 Mac 的預設路徑已設好：
+
+```text
+模型  /Users/lars/Desktop/LLM類/LLM/Qwen3.8-27B
+Python /Users/lars/Desktop/LLM類/mlx-lm/bin/python
+```
+
+網頁點「Qwen 本機」後直接送出，終端版則用 `/qwen` 或 Ctrl+P。
+首次訊息會自動啟動只綁定 `127.0.0.1:8766` 的 `mlx_lm server`，
+權重載入後會在這個 ccb 行程內常駐；因此第一句會慢，之後不必每次重載。
+關閉 ccb 後，它自動停止所啟動的 MLX 服務。
+
+Qwen 現在不只是離線聊天，而是**有工具的本機代理**——預設會自己讀檔、
+改檔、搜尋、跑指令，細節見下一節「Qwen 工具層怎麼用」。
+
+為避免長時間停不下來，預設為：
+
+- `qwen_enable_thinking: false`：不輸出長篇思考。
+- `qwen_max_tokens: 2048`：**單次模型呼叫**最多生成的 tokens 數。工具層
+  開啟後一個回合會呼叫模型多次（模型→工具→模型…），所以這不是整回合的
+  輸出上限。
+- `qwen_max_iterations: 12`：一個回合最多來回 12 輪「模型→工具→模型」，
+  最後一輪會強制關閉工具、逼模型直接給出最終回答。
+- `qwen_history_chars: 240000`：每回合重帶近期完整對話，但設保守字元上限。
+- 回覆中仍可點「停止」或用 `/stop`；只中斷這一回合，已載入模型保留。
+
+### Qwen 工具層怎麼用
+
+工具層預設開啟（`qwen_tools: true`），不需要額外設定就能用。實際情境：
+
+| 你說 | Qwen 會做的事 |
+|---|---|
+| 「幫我看看 ccb/cli.py 有哪些指令」 | 自己呼叫 `read_file` 讀該檔，直接回答，不用你貼程式碼 |
+| 「ccb 專案裡哪裡有處理 session_id 的程式碼」 | 呼叫 `search_text` / `glob_files` 找，回報檔案與行號 |
+| 「跑一下測試」 | 呼叫 `run_bash` 執行 `python3 tests/run_all.py`，回報結果 |
+| 「幫我把這個函式的錯誤訊息改成中文」 | 先 `read_file` 確認實際內容，再用 `edit_file` 做精準取代 |
+
+回合進行中，畫面上會即時顯示一行行的活動列，例如：
+
+```
+⚙ read_file ccb/cli.py
+⚙ search_text build_system_prompt
+⚙ run_bash python3 tests/run_all.py
+```
+
+`⚙` 後面是工具名稱與參數摘要（路徑、搜尋樣式、指令內容的前幾十字），
+讓你不必等回合結束就知道它正在做什麼。
+
+可用的 7 個工具：`read_file`、`write_file`、`edit_file`、`list_dir`、
+`glob_files`、`search_text`、`run_bash`。預設權限是 `workspace-write`
+（只能在專案目錄內讀寫、執行指令；破壞性指令如 `rm -rf` / `sudo` /
+關機，以及網路指令如 `curl` / `git push` / `pip install` 一律被安全規則
+擋下）。同一輪最多執行 4 個工具呼叫、整個回合最多來回
+`qwen_max_iterations`（預設 12）輪；單次工具輸出與整回合工具輸出都有
+字元上限，超過會自動截斷並提示「已省略」，避免把本機模型的注意力灌爆。
+
+不想開對話、也不想等模型載入，直接在終端機執行 `ccb tools` 就能看到目前
+專案的工具層設定：啟用狀態、權限模式、網路是否放行、每回合上限，以及
+每個工具目前是 ✓ 可用還是 ✗ 被擋（附原因，例如「權限不足」）。
+
+完整的設定項與設計理由見 [README.md](../README.md#qwen-工具層設定) 與
+[docs/ARCHITECTURE.md](ARCHITECTURE.md#本機-qwen-的代理層)。
+
+### 終端版：ccb tui
+
+不想開瀏覽器（例如 SSH 進遠端機、或純鍵盤工作流），用 `ccb tui` 得到**同一套**
+統一對話，但在終端機全螢幕跑：
+
+```bash
+ccb tui
+```
+
+它跟 `ccb chat` 共用同一個回合引擎，所以自動路由、跨後端交接、生圖行為完全一致。
+
+**彈出選單（快捷鍵）**
+
+| 快捷鍵 | 功能 |
+|---|---|
+| `Ctrl+P` | **模型選單**：↑↓ 選「自動 / Claude / Codex / Qwen3.8-27B」，Enter 確定 |
+| `Ctrl+K` | **skill 選單**：列出目前後端的內建 skill（Claude 模式列 Claude 的、Codex 模式列 Codex 的），選了就把「請使用 X skill」帶進輸入框 |
+| `Ctrl+L` | **對話清單**：↑↓ 切換舊對話、`d` 刪除、選「＋ 新對話」 |
+| `Ctrl+O` | 用系統看圖程式開最新生成圖 |
+
+**輸入與編輯**
+
+| 操作 | 按鍵 |
+|---|---|
+| 送出 | `Enter` |
+| 換行（多行訊息） | `Ctrl+J` |
+| 游標移動 | ←→ 、`Ctrl+A`/`Ctrl+E`（行首/行尾）、↑↓（多行間） |
+| 刪除 | `Backspace` / `Delete`；`Ctrl+U` 清空 |
+| 捲動歷史 | **滑鼠滾輪** 或 `PgUp` / `PgDn`（暫停自動貼底，回到底自動恢復） |
+
+**指令**（也可打字輸入）
+
+`/auto` `/claude` `/codex` `/qwen` 切後端 · `/model <名稱>` 設模型 · `/perm` 切 Claude 權限
+· `/sandbox` 切 Codex 沙箱 · `/new` `/stop` `/help` `/quit`。
+
+**底部版面**
+
+```
+────────────────────────────────────
+❯ 你的輸入…
+────────────────────────────────────
+  [Claude·haiku] · ⏱ 12m · 🔑 default · 🪙 in 45.2k · out 3.1k · 🧮 ctx 45.2k · 💰 ~$0.12 · 回合 5 · 📊 5h 剩 1h14m
+  Enter送出 · Ctrl+J換行 · Ctrl+P模型 · Ctrl+K skill · Ctrl+L對話 · Ctrl+O圖 · /help
+```
+
+- 最底那行**快捷提示常駐**，不會被通知蓋掉（通知改顯示在最上方標題列）。
+- 狀態列顯示：目前後端·模型、已用時間、權限/沙箱、本次工作階段的
+  token 用量（in/out）、約略 context 大小、費用估計、回合數。
+- **額度**：`📊 5h 剩 …` 是 Claude 真實回報的 5 小時窗重置倒數（跑過 Claude 才會出現）；
+  被擋或進入 overage 時會顯示 `⚠`。注意：Claude 的 `-p` 模式**只給重置時間與狀態、
+  沒有百分比**，也沒有 7 天窗；Codex 完全不提供額度資訊——所以做不出 Claude Code
+  那種 `5h 8% · 7d 27%` 百分比條（沒有可靠來源，不放假資料）。
+- 費用是 Claude CLI 回報的 API 等值估計（Max plan 為訂閱制，僅供參考）；Codex 不提供。
+
+生圖在終端無法內嵌，會以 `🖼 圖片：<路徑>` 呈現，按 `Ctrl+O` 開圖。
+skill 選單只在 `/claude` 或 `/codex` 模式有內容（auto 模式請先切到後端）。
+啟用滑鼠滾輪後，若要用滑鼠**選取/複製**文字，多數終端需按住 `Shift` 再拖曳。
+（需要真實終端機；無 TTY 的管線環境無法執行。）
+
+### 免複製的原理（訊息級交接）
+
+每個雲端 CLI 後端底下是自己的**原生 session**（`claude -p --resume` /
+`codex exec resume`），
+介面替每個後端記住「它看過對話的前幾則」。切換後端時，介面自動把它沒看過的
+訊息組成一段交接前言、連同你的新訊息一起送進去——所以：
+
+```
+訊息1 → Claude（開新 claude session）
+訊息2 → Codex （開新 codex session，前言帶入訊息1與Claude的回覆）
+訊息3 → Claude（resume 原 session，前言帶入訊息2與Codex的回覆）
+```
+
+上下文永遠連續，且各後端的原生 session 也在累積自己的完整記憶。
+Qwen 的 MLX HTTP 後端是 stateless，所以它每回合都重帶受上限保護的近期完整對話。
+
+### 注意事項
+
+- 走的是 `claude -p` / `codex exec`，**計費就是你的 Max Plan 訂閱**，與在終端機用一樣；
+  Qwen 走本機 MLX，不耗 Max Plan 額度。
+- Claude、Codex、Qwen 都在你的專案目錄工作：可以讀 repo、（開權限後）改檔案；
+  工具活動會以 ⚙ 小字顯示。Qwen 的工具權限與範圍受 `qwen_permission` 限制，
+  詳見上方「Qwen 工具層怎麼用」。
+- 一次處理一則訊息；上一則還在跑時要先按「停止」或等它完成。
+
+---
+
+## 三種工作流
+
+### 1. 終端機切換流（最簡單）
+
+一律透過 `ccb` 啟動，切換自動無縫：
+
+```bash
+ccb codex                # 跟 Codex 工作，結束（exit）後對話自動回收
+ccb claude               # Claude 開場自動讀交接檔，直接接續
+ccb codex -m gpt-5       # 再切回去，指定模型
+```
+
+原理：`ccb <tool>` 在啟動**前**同步一次（收割另一邊剛講的話）、
+CLI 結束**後**再同步一次（收割這一場的話）。
+
+### 2. VSCode 面板流
+
+Claude Code 面板與 Codex 面板同時開著、隨意切換：
+
+```bash
+ccb hook                 # 一次性：Claude 每輪對話結束自動同步
+ccb watch                # 開著一個終端機：每 20 秒輪詢兩邊（涵蓋 Codex 端）
+```
+
+- **新開的對話**：自動讀 CLAUDE.md / AGENTS.md → 自動讀交接檔，什麼都不用做。
+- **已經開著的對話**：輸入「**讀取交接**」（或「看一下 handoff」），
+  AI 會重新讀 `.ai-shared/HANDOFF.md` 補上另一邊的最新脈絡。
+
+### 3. 混合流
+
+VSCode 裡用 Claude Code 擴充套件、終端機用 `ccb codex`（或反過來）。
+規則同上：有裝 hook 的那邊自動同步，另一邊靠 `ccb <tool>` 啟動前後同步或 `watch`。
+
+---
+
+## 模型切換
+
+| 層級 | 方式 | 範例 |
+|---|---|---|
+| 單次啟動 | `-m/--model` | `ccb claude -m opus`、`ccb codex -m gpt-5-codex` |
+| 專案預設 | `.ai-shared/config.json` | `"claude_model": "sonnet"` |
+| 對話進行中 | CLI 內建指令 | Claude：`/model`；Codex：`/model` |
+
+三者都不影響上下文共享——不管用哪個模型，對話都會被收進同一份交接檔。
+也就是說你可以：Opus 規劃 → GPT-5 實作 → Sonnet 寫測試，脈絡一路延續。
+
+其他參數會原樣傳給底層 CLI，例如：
+
+```bash
+ccb claude --continue            # 接續上次 Claude session
+ccb codex resume                 # Codex 的 resume 子指令
+```
+
+---
+
+## 情境範例
+
+### 情境 A：Codex 討論到一半，想換 Claude 實作
+
+```bash
+# 正在 ccb codex 裡跟 GPT 討論架構…討論完 exit
+ccb claude
+# Claude 開場已讀過交接檔。直接說：
+#   「照剛才跟 Codex 討論的架構開始實作」
+# 不需要貼任何東西。
+```
+
+### 情境 B：還沒裝 ccb 前就講了一堆，init 後想帶進來
+
+```bash
+ccb init
+ccb sync --recent        # 匯入最近 1 個 session（兩邊各自）
+ccb sync --recent 3      # 或最近 3 個
+```
+
+### 情境 C：兩個 AI 平行分工
+
+```bash
+ccb note "分工：Codex 重構 parser/，Claude 補 tests/；介面見 docs/api.md"
+# 兩個面板各開一個 AI，note 會出現在交接檔裡，雙方都看得到
+```
+
+### 情境 D：交接檔被雜訊塞滿，想重來
+
+```bash
+ccb clear                # 舊內容進 archive/，交接檔歸零
+```
+
+---
+
+## 指令參考
+
+```
+ccb init                     初始化專案（冪等）
+ccb claude [-m 模型] [其餘參數原樣傳給 claude]
+ccb codex  [-m 模型] [其餘參數原樣傳給 codex]
+ccb sync [--recent [N]] [--quiet]
+                             手動同步；--recent 重匯最近 N 個 session（預設 1）
+ccb note "文字"              寫一則手動交接筆記
+ccb status                   環境檢查 + 同步狀態
+ccb tools                    顯示本機 Qwen 目前開放的工具、權限與網路設定
+ccb watch [-i 秒]            輪詢自動同步（預設 20 秒）
+ccb hook                     安裝 Claude Code Stop hook
+ccb clear                    歸檔並清空交接檔
+ccb --version / --help
+```
+
+`.ai-shared/config.json` 可調參數：
+
+```jsonc
+{
+  "claude_model": null,      // 預設模型，null = 交給 CLI
+  "codex_model": null,
+  "qwen_model": "Qwen3.8-27B",
+  "qwen_model_path": "/Users/lars/Desktop/LLM類/LLM/Qwen3.8-27B",
+  "qwen_python": "/Users/lars/Desktop/LLM類/mlx-lm/bin/python",
+  "qwen_base_url": "http://127.0.0.1:8766",
+  "qwen_auto_start": true,
+  "qwen_enable_thinking": false,
+  "qwen_max_tokens": 2048,   // 單次模型呼叫上限（工具層開啟後一回合會呼叫多次）
+  "qwen_history_chars": 240000,
+
+  // 本機 Qwen 的工具層 / harness（ccb/agent/）
+  "qwen_tools": true,                    // false = 退回純聊天模式
+  "qwen_permission": "workspace-write",  // read-only / workspace-write / full-access
+  "qwen_allow_network": false,           // true 才放行 curl / git clone / pip install 等
+  "qwen_tool_names": [],                 // 只開放清單內工具，空 = 權限允許的全部 7 個
+  "qwen_bash_denylist": [],              // 專案自訂指令黑名單（正規表示式）
+  "qwen_project_memory": true,           // 是否載入 CLAUDE.md / AGENTS.md / QWEN.md
+  "qwen_max_iterations": 12,             // 一回合最多幾輪「模型→工具→模型」
+  "qwen_turn_timeout": 900,              // 一回合的牆鐘上限（秒）
+  "qwen_tool_output_chars": 20000,       // 單次工具結果回給模型的字元上限
+  "qwen_tool_budget_chars": 120000,      // 一回合所有工具結果加總的字元預算
+  "qwen_bash_timeout": 120,              // run_bash 預設逾時秒數（上限 600）
+
+  "max_msg_chars": 2000,     // 單則訊息寫入交接檔的長度上限
+  "max_handoff_kb": 64,      // 交接檔輪替門檻
+  "keep_recent_kb": 32,      // 輪替後保留量
+
+  "router_model": "haiku",   // 自動模式分類用的模型（快又便宜）
+  "routes": {                // 意圖類別 → 後端與模型（可自訂）
+    "find_files": { "backend": "claude", "model": "sonnet" },
+    "image":      { "backend": "codex",  "model": "" },
+    "code":       { "backend": "codex",  "model": "" },
+    "general":    { "backend": "claude", "model": "" }
+  },
+
+  // chat/tui 的預設權限（貼近原生「能在這個資料夾裡做事」）
+  "claude_permission": "acceptEdits",   // default / acceptEdits / bypassPermissions
+  "codex_sandbox": "workspace-write"    // read-only / workspace-write / danger-full-access
+}
+```
+
+> **關於預設權限**：互動版 `claude`/`codex` 每個動作都會問你才執行，所以能安全地
+> 預設就改檔。ccb 的 chat/tui 是自動化模式、沒有逐一批准的關卡，但為了貼近原生
+> 「叫它做事它就能做」的體驗，預設給 Codex `workspace-write`（能在**專案資料夾內**
+> 建檔/改檔，限這個資料夾）、Claude `acceptEdits`（能改檔）。想最保守就把上面兩個
+> 值改成 `read-only` / `default`，或在 TUI 用 `/sandbox`、`/perm` 當場切換
+> （狀態列的 📦 / 🔑 會顯示目前設定）。
+
+---
+
+## FAQ 與疑難排解
+
+**Q：一定要先 `ccb init` 嗎？**
+不用。`ccb chat` / `ccb claude` / `ccb codex` / `ccb sync` 等指令在未初始化的
+資料夾會**自動建立** `.ai-shared/`（只作用於當前資料夾，跟 `git` 找 `.git` 一樣
+往上找專案根），跟標準 claude/codex 一樣即開即用。`ccb init` 只在你想讓原生
+`ccb claude` / `ccb codex` TUI **開場自動讀交接檔**時才需要——它會在你的專案注入
+CLAUDE.md / AGENTS.md（這是唯一會動到你專案檔案的操作，所以保留為顯式指令）。
+
+**Q：ccb chat 回覆進行中，為什麼不能切換/刪除對話？**
+刻意設計：回覆寫入中切換對話會造成資料覆寫。按「停止」或等回覆完成即可。
+
+**Q：ccb chat 的模型名稱要填什麼？**
+Claude 填 `opus` / `sonnet` / `haiku`（或完整模型 id）；Codex 填你在 Codex 裡
+`/model` 看到的名稱（如 `gpt-5.6-sol`）。留空 = 該 CLI 目前的預設模型。
+填錯會直接在介面上看到 CLI 的錯誤訊息，改掉重送即可。
+Qwen 權重則固定由 `qwen_model_path` 決定，介面會顯示 `Qwen3.8-27B`。
+
+**Q：Qwen 讓電腦變得很熱，怎麼停？**
+生成時按「停止」（TUI 用 `/stop`）會立即中斷當前回合。模型仍留在記憶體中，
+下一句不用重載；要完全釋放約 54 GB 記憶體，請關閉 `ccb chat` / `ccb tui`。
+預設 `qwen_max_tokens: 2048`（單次模型呼叫上限）與
+`qwen_max_iterations: 12`（一回合最多來回輪數）都會防止它無限產生；
+若還想更快停，可把兩者都調小。
+
+**Q：Qwen 一直重複呼叫同一個工具，是卡住了嗎？**
+不會真的卡住：`ccb/agent/loop.py` 內建重複呼叫偵測，同一個工具用完全
+相同的參數呼叫超過 3 次就會被拒絕執行，並提示模型換個做法或直接用已有
+資訊回答；連續 3 輪工具全部失敗也會自動熔斷、強制模型直接回答。如果覺得
+它繞太多圈才收斂，把 `.ai-shared/config.json` 的 `qwen_max_iterations`
+（預設 12）調小，逼它更早進入最後一輪、關閉工具、直接給答案。
+
+**Q：想讓 Qwen 能連網（下載套件、`git clone` 之類）？**
+把 `qwen_allow_network` 設成 `true`。**這會破壞「Qwen 的對話不會離開這台
+Mac」的離線保證**——`curl` / `git clone` / `pip install` 等網路指令會被
+放行，請只在你信任的專案裡開。
+
+**Q：想讓 Qwen 完全回到純聊天，不要讀檔改檔跑指令？**
+把 `qwen_tools` 設成 `false`。行為會退回舊版：Qwen 只根據你貼進輸入框的
+文字回覆，不會呼叫任何工具。
+
+**Q：Qwen 說「權限不足」是什麼意思？**
+目前的 `qwen_permission` 等級不夠做這件事。三個等級：`read-only`（只能
+讀）、`workspace-write`（預設，可在專案內寫檔與執行指令）、`full-access`
+（解除路徑邊界與危險指令攔截，等同把 shell 交給模型）。跑 `ccb tools`
+可以直接看到目前是哪個等級、哪些工具被擋下。把 `qwen_permission` 調高
+一級即可，但 `full-access` 只該在你信任的專案裡開。
+
+**Q：Qwen 的回覆常常被截斷？**
+調大 `.ai-shared/config.json` 的 `qwen_max_tokens`（預設已從舊版的 512
+提高到 2048）。這是**單次模型呼叫**的上限，工具層開啟後一回合會呼叫模型
+多次，拉高它只會讓單次回答更完整，不會讓整回合停不下來（回合本身仍受
+`qwen_max_iterations` 與 `qwen_turn_timeout` 約束）。
+
+**Q：很久沒用的 chat 對話送訊息失敗，說 session 已失效？**
+CLI 會定期清理舊 session（Claude 預設約 30 天）。ccb 會自動重設該後端並提示
+你重送——重送時會帶上完整對話交接，無縫接續，不會遺失任何內容。
+
+**Q：這會多耗我的 Max Plan 額度嗎？**
+`sync` 本身只搬文字。`chat` / `tui` 選 Claude 或 Codex 時會正常使用對應的
+Max Plan 額度；選 Qwen 時不用雲端額度，但會使用這台 Mac 的 CPU/GPU 與約 54 GB 記憶體。
+
+**Q：已經開著的 Claude / Codex 對話，怎麼拿到另一邊的最新內容？**
+輸入「讀取交接」。AI 會重新讀 `.ai-shared/HANDOFF.md`（前提是同步已發生：
+裝了 hook / 開著 watch / 或你在另一個終端機打過 `ccb sync`）。
+
+**Q：我在 Codex（或 Claude）的對話框裡打 `ccb claude`，結果沒切過去？**
+`ccb claude` / `ccb codex` 是 **shell 指令**，要打在終端機的提示字元（`$`）後面，
+不是打在 AI 的對話輸入框裡。打在對話框裡，AI 會把它丟到自己的背景終端機執行，
+新工具開在背景你看不到（Codex 可用 `/ps` 查看、`/stop` 關掉）。
+正確流程：先離開目前的 AI（Codex：Ctrl+C 或 `/quit`；Claude：Ctrl+C 兩次），
+回到 shell 再執行；或**另開一個終端機分頁**跑另一個工具。
+ccb 會偵測這種情況並直接擋下提示，不會安靜地開在背景。
+
+**Q：`ccb status` 說找不到 codex？**
+重跑 `bash install.sh`。它會去 `~/.vscode/extensions/openai.chatgpt-*/bin/`
+找擴充套件內附的執行檔。都沒有的話：`npm install -g @openai/codex`。
+
+**Q：交接檔裡出現我不想要的內容？**
+編輯 `.ai-shared/config.json` 調小 `max_msg_chars`，或 `ccb clear` 重來。
+（過濾規則見 `ccb/claude_source.py`、`ccb/codex_source.py` 開頭的說明。）
+
+**Q：換了一台機器 / 專案搬了位置？**
+紀錄目錄是跟著「專案絕對路徑」的。搬位置後 `ccb init` 一次即可，
+舊路徑的歷史不會跟過來（屬於舊專案）。
+
+**Q：為什麼 Codex 端沒有像 Claude 那樣的自動 hook？**
+Codex 沒有專案層級的 turn-end hook。替代方案：`ccb watch`（輪詢），
+或養成用 `ccb codex` 啟動的習慣（前後各同步一次）。
+
+## 已知限制
+
+- **正在進行中的對話不會「即時推播」**到另一邊——同步以檔案為媒介，
+  另一邊要嘛新開對話自動讀、要嘛你說「讀取交接」。
+- 交接檔只收**你和 AI 的對話文字**，不含工具執行過程與思考過程
+  （這是刻意的：那些雜訊很大，且對方 AI 可以自己重看程式碼）。
+- 子代理（subagent）對話一律略過，避免重複與噪音。
+- Qwen 現在有 7 個檔案／指令工具（讀檔、寫檔、改檔、列目錄、找檔、找字、
+  跑指令），但沒有 Claude/Codex 的內建 skill 選單整合（`Ctrl+K` skill
+  選單只在 `/claude` 或 `/codex` 模式有內容）；工具的存取範圍僅限專案
+  目錄，且受 `qwen_permission` 限制。
+- Windows 未測試（路徑代稱規則與擴充套件路徑不同）。

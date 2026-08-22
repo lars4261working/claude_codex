@@ -1,0 +1,304 @@
+"""統一對話狀態。
+
+一個 Conversation 是「唯一事實來源」：所有訊息（不分後端）依序存放。
+每個後端各自維護：
+
+    session_id  該後端原生 session 的 id（claude session / codex thread）
+    seen        已看過本對話前幾則訊息（水位線）
+
+送訊息給某後端時，用 build_prompt() 把它沒看過的訊息組成交接前言。
+對話以 JSON 存在 .ai-shared/chat/ 下，重開伺服器不會遺失。
+"""
+
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from pathlib import Path
+
+from ..markers import CHAT_END_MARKER, CHAT_PREAMBLE_PREFIX
+
+BACKENDS = ("claude", "codex", "qwen")
+
+# 交接前言中單則訊息的長度上限；總量上限（避免 prompt 爆炸）
+_HANDOFF_MSG_CHARS = 6000
+_HANDOFF_TOTAL_CHARS = 60000
+
+_ROLE_LABEL = {"claude": "Claude", "codex": "Codex", "qwen": "Qwen"}
+
+
+class Conversation:
+    """一場統一對話。所有變更後呼叫 save() 持久化。"""
+
+    def __init__(self, chat_dir: Path, data: dict):
+        self.chat_dir = chat_dir
+        self.id: str = data["id"]
+        self.title: str = data.get("title", "")
+        self.created: float = data.get("created", time.time())
+        self.updated: float = data.get("updated", self.created)
+        self.messages: list[dict] = data.get("messages", [])
+        # 每個後端都補齊預設，避免舊檔或未來新增後端時 build_prompt KeyError
+        self.backends: dict = {
+            name: {"session_id": None, "seen": 0} for name in BACKENDS
+        }
+        for name, st in (data.get("backends") or {}).items():
+            self.backends[name] = st
+
+    # ------------------------------------------------------------ 建立 / 載入
+
+    @classmethod
+    def new(cls, chat_dir: Path) -> "Conversation":
+        # 極低機率但成本近零：避開已存在的 id，杜絕 save() 無聲覆寫既有對話
+        while True:
+            cid = uuid.uuid4().hex[:12]
+            if not (chat_dir / f"{cid}.json").exists():
+                break
+        return cls(chat_dir, {"id": cid, "created": time.time()})
+
+    @classmethod
+    def load(cls, chat_dir: Path, cid: str) -> "Conversation | None":
+        path = chat_dir / f"{cid}.json"
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return None
+        if not isinstance(data, dict):
+            return None   # 合法 JSON 但非物件（如 [..]、"x"）：視為損壞
+        data["id"] = cid  # 以檔名為準，避免檔名與內容 id 不符造成對話分裂
+        try:
+            return cls(chat_dir, data)
+        except (KeyError, TypeError):
+            return None
+
+    @staticmethod
+    def list_all(chat_dir: Path) -> list[dict]:
+        """側欄用的對話清單（新到舊）。損壞檔一律略過，絕不讓 ccb chat 起不來。"""
+        items = []
+        for path in chat_dir.glob("*.json"):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                items.append({
+                    "id": data.get("id") or path.stem,
+                    "title": data.get("title") or "（空白對話）",
+                    "updated": data.get("updated", 0),
+                    "count": len(data.get("messages", []) or []),
+                })
+            except (json.JSONDecodeError, OSError, TypeError, AttributeError):
+                continue
+        return sorted(items, key=lambda x: x["updated"], reverse=True)
+
+    # ------------------------------------------------------------ 持久化
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id, "title": self.title,
+            "created": self.created, "updated": self.updated,
+            "messages": self.messages, "backends": self.backends,
+        }
+
+    def save(self) -> None:
+        self.chat_dir.mkdir(parents=True, exist_ok=True)
+        self.updated = time.time()
+        path = self.chat_dir / f"{self.id}.json"
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=1),
+                       encoding="utf-8")
+        tmp.replace(path)  # 原子寫入，中途斷電不會壞檔
+
+    def delete(self) -> None:
+        (self.chat_dir / f"{self.id}.json").unlink(missing_ok=True)
+
+    # ------------------------------------------------------------ 訊息
+
+    def add_user(self, text: str) -> dict:
+        msg = {"role": "user", "text": text, "ts": time.time()}
+        self.messages.append(msg)
+        if not self.title:
+            self.title = _make_title(text)
+        return msg
+
+    def add_assistant(self, backend: str, model: str | None, text: str,
+                      ok: bool, error: str | None = None,
+                      activities: list[str] | None = None,
+                      images: list[str] | None = None) -> dict:
+        msg = {
+            "role": "assistant", "backend": backend, "model": model,
+            "text": text, "ts": time.time(), "ok": ok,
+        }
+        if error:
+            msg["error"] = error
+        if activities:
+            msg["activities"] = activities
+        if images:
+            msg["images"] = images   # 相對於 chat/images/ 的檔名（供 /api/image 服務）
+        self.messages.append(msg)
+        return msg
+
+    # ------------------------------------------------------------ 交接組裝
+
+    def build_prompt(self, backend: str, user_text: str,
+                     full_history: bool = False,
+                     total_char_limit: int | None = None) -> str:
+        """組出送給 backend 的 prompt：交接前言（它沒看過的部分）＋ 新訊息。
+
+        必須在 add_user() **之前**呼叫（gap 不含這則新訊息本身，
+        新訊息以原文附在最後）。
+
+        full_history 給沒有原生 session 的後端（目前為本機 Qwen）：每回合都
+        重帶完整近期對話。total_char_limit 同時限制歷史與本次輸入，避免超過
+        本機模型 context；Claude/Codex 不傳這兩個參數時維持原本行為。
+        """
+        gap = (self.messages if full_history else
+               self.messages[self._backend_state(backend)["seen"]:])
+
+        current_text = user_text
+        history_limit = _HANDOFF_TOTAL_CHARS
+        message_limit = _HANDOFF_MSG_CHARS
+        if total_char_limit is not None:
+            try:
+                total_char_limit = max(1000, int(total_char_limit))
+            except (TypeError, ValueError):
+                total_char_limit = _HANDOFF_TOTAL_CHARS
+            if len(current_text) > total_char_limit:
+                current_text = (current_text[:total_char_limit]
+                                + "\n\n…（輸入超過本機 Qwen 上下文安全上限，已截斷）")
+            # 前言本身保留約 800 字元空間；本次輸入優先，剩餘額度才放歷史。
+            history_limit = max(0, total_char_limit - len(current_text) - 800)
+            message_limit = max(1000, total_char_limit)
+
+        if not gap:
+            return current_text
+
+        lines, dropped = self._format_gap(
+            gap, message_limit=message_limit, total_limit=history_limit)
+        if not lines:
+            return current_text
+        preamble = (
+            f"{CHAT_PREAMBLE_PREFIX}這個對話同時由多個 AI 助手協作，你是其中之一。"
+            "以下是你尚未看到的先前對話，請直接接續脈絡，"
+            "不要自我介紹、不要重述這段內容。）\n\n"
+        )
+        if dropped:
+            preamble += f"（更早的 {dropped} 則訊息因篇幅略過）\n\n"
+        return (preamble + "\n\n".join(lines) +
+                f"\n\n{CHAT_END_MARKER}\n\n" + current_text)
+
+    def build_messages(self, backend: str,
+                       char_limit: int | None = None) -> list[dict]:
+        """把對話歷史轉成 OpenAI role 訊息（給沒有原生 session 的後端）。
+
+        與 build_prompt() 的差別，也是加工具層之後非做不可的一件事：
+        build_prompt 把所有東西壓成**一個 user 字串**，一問一答夠用，但
+        agentic 迴圈需要真正的 role 結構——尤其工具結果一定要是 role="tool"。
+        Qwen3 的 chat template 會用「最後一則真正的 user 訊息」當界線來清除
+        更早的思考內容，工具結果若被誤標成 user，多步推理就會被切斷
+        （AI-Agent 精讀課 ch2 明確點出這個 Qwen3 專屬的坑）。
+
+        回傳的清單**不含本次新訊息**，由呼叫端自己接在後面。
+        超過 char_limit 時從最舊的開始丟，並在第一則保留訊息前面註明丟了幾則。
+        """
+        limit = _HANDOFF_TOTAL_CHARS if char_limit is None else max(1000, int(char_limit))
+        kept: list[dict] = []
+        total = 0
+        dropped = 0
+        for index in range(len(self.messages) - 1, -1, -1):
+            msg = self.messages[index]
+            content = self._as_message_content(backend, msg)
+            if not content:
+                continue
+            if total + len(content) > limit and kept:
+                dropped = index + 1
+                break
+            kept.insert(0, {"role": ("user" if msg["role"] == "user" else "assistant"),
+                            "content": content})
+            total += len(content)
+        if dropped and kept:
+            kept[0]["content"] = (f"（更早的 {dropped} 則訊息因篇幅略過）\n\n"
+                                  + kept[0]["content"])
+        return kept
+
+    def has_other_backends(self, backend: str) -> bool:
+        """歷史裡是否有別的 AI 回覆過（決定要不要跟模型解釋【】標記）。"""
+        return any(m["role"] == "assistant" and m.get("backend") not in (backend, None)
+                   for m in self.messages)
+
+    @staticmethod
+    def _as_message_content(backend: str, msg: dict) -> str:
+        """單則訊息轉成內容字串；空訊息回空字串代表略過。"""
+        text = (msg.get("text") or "").strip()
+        if not text:
+            return ""
+        if len(text) > _HANDOFF_MSG_CHARS:
+            text = text[:_HANDOFF_MSG_CHARS] + "…（截斷）"
+        if msg["role"] == "user":
+            return text
+        # 別的 AI 的回覆放在 assistant 位置，但標明來源，免得模型把它當成
+        # 自己說過的話而前後矛盾。標記的意義由系統提示詞解釋。
+        origin = msg.get("backend")
+        if origin and origin != backend:
+            label = _ROLE_LABEL.get(origin, "AI")
+            model = msg.get("model") or ""
+            return f"【{label}{'·' + model if model else ''}】{text}"
+        return text
+
+    def mark_seen(self, backend: str) -> None:
+        """該後端已看完目前所有訊息（在它成功回覆後呼叫）。"""
+        self._backend_state(backend)["seen"] = len(self.messages)
+
+    def session_id(self, backend: str) -> str | None:
+        return self._backend_state(backend).get("session_id")
+
+    def set_session_id(self, backend: str, sid: str) -> None:
+        self._backend_state(backend)["session_id"] = sid
+
+    def _backend_state(self, backend: str) -> dict:
+        """取得（必要時建立）某後端的水位線狀態，容忍未知後端名。"""
+        return self.backends.setdefault(backend, {"session_id": None, "seen": 0})
+
+    @staticmethod
+    def _format_gap(gap: list[dict],
+                    message_limit: int = _HANDOFF_MSG_CHARS,
+                    total_limit: int = _HANDOFF_TOTAL_CHARS) -> tuple[list[str], int]:
+        """把訊息清單格式化成交接段落；超過總量時從最舊的開始丟。"""
+        lines: list[str] = []
+        total = 0
+        dropped = 0
+        for msg in reversed(gap):  # 從最新往回收，超量就丟更舊的
+            if msg["role"] == "user":
+                label = "【使用者】"
+            else:
+                who = _ROLE_LABEL.get(msg.get("backend", ""), "AI")
+                model = msg.get("model") or ""
+                label = f"【{who}{'·' + model if model else ''}】"
+            text = msg["text"]
+            if len(text) > message_limit:
+                text = text[:message_limit] + "…（截斷）"
+            entry = f"{label}{text}"
+            if total + len(entry) > total_limit and lines:
+                dropped = len(gap) - len(lines)
+                break
+            if total_limit <= 0:
+                dropped = len(gap)
+                break
+            if len(entry) > total_limit:
+                entry = entry[:total_limit] + "…（截斷）"
+            lines.insert(0, entry)
+            total += len(entry)
+        return lines, dropped
+
+
+def _make_title(text: str) -> str:
+    """從使用者訊息取側欄標題：首個非空行、去掉 markdown 記號、截 40 字。"""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        line = line.lstrip("#>-*・ ").strip()   # 去掉標題/引用/清單記號
+        if line:
+            return line[:40]
+    return "（空白對話）"
