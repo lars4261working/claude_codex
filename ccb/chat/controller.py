@@ -473,6 +473,25 @@ class TuiController:
             note += "（⚠ 路徑邊界與危險指令攔截全部解除）"
         self.notify(note)
 
+    def unload_qwen(self) -> None:
+        """卸載本機模型，把記憶體還給別的 MLX 工作（例如生圖）。"""
+        from .backends import unload_qwen
+        before = unload_qwen()
+        if not before["running"]:
+            self.notify("本機模型目前沒有載入（下次用 Qwen 時才會啟動）")
+            return
+        freed = before["rss"] / 1024 ** 3
+        self.notify(f"已卸載本機模型，釋放約 {freed:.1f} GB"
+                    f"——下次用 Qwen 會自動重新載入（要再等一次載入時間）")
+
+    def qwen_memory_line(self) -> str:
+        from .backends import qwen_status
+        state = qwen_status()
+        if not state["running"]:
+            return "本機模型：未載入"
+        return (f"本機模型：載入中，約 {state['rss'] / 1024 ** 3:.1f} GB"
+                f"（PID {state['pid']}）——要騰出記憶體可用 /unload")
+
     def toggle_thinking(self) -> None:
         self.expand_thinking = not self.expand_thinking
         self.notify("思考內容已展開（再按一次收合）" if self.expand_thinking
@@ -524,6 +543,7 @@ class TuiController:
             f"claude 執行檔：{find_claude() or '（找不到）'}",
             f"codex 執行檔：{find_codex() or '（找不到）'}",
             f"Qwen 模型：{cfg.get('qwen_model_path')}",
+            self.qwen_memory_line(),
             f"交接檔：{self.project.handoff_file}",
         ]
 

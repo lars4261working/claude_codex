@@ -274,6 +274,11 @@ def _cmd_tools(ctl, arg):
     ctl.notify_many(ctl.tool_layer_lines())
 
 
+def _cmd_unload(ctl, arg):
+    """卸載本機模型釋放記憶體。要跑別的 MLX 工作（生圖等）時用。"""
+    ctl.unload_qwen()
+
+
 def _cmd_think(ctl, arg):
     """展開／收合思考內容。收合是預設——不然幾十行思考會把對話推出畫面。"""
     ctl.toggle_thinking()
@@ -362,6 +367,8 @@ COMMANDS: tuple[Command, ...] = (
     Command("/scope", "設定", "把專案外的目錄加進 Qwen 唯讀範圍", _cmd_scope,
             "[目錄|clear]"),
     Command("/tools", "設定", "本機 Qwen 的工具層狀態", _cmd_tools),
+    Command("/unload", "設定", "卸載本機模型釋放記憶體（下次用會自動重載）",
+            _cmd_unload, "", ("/free",)),
     Command("/settings", "設定", "開設定面板（可就地調整所有選項）", _cmd_settings,
             "", ("/set", "/config")),
     Command("/route", "設定", "自動模式的路由表（為什麼沒選到 Qwen）", _cmd_route),

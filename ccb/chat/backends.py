@@ -555,7 +555,38 @@ class _QwenServerManager:
                     pass
 
 
+    def status(self) -> dict:
+        """目前這個行程有沒有自己啟動 mlx 服務、它吃多少記憶體。"""
+        proc = self.proc
+        alive = bool(proc and self._owned and proc.poll() is None)
+        rss = 0
+        if alive:
+            try:
+                out = subprocess.run(["ps", "-o", "rss=", "-p", str(proc.pid)],
+                                     capture_output=True, text=True, timeout=3)
+                rss = int((out.stdout or "0").strip() or 0) * 1024
+            except (OSError, ValueError, subprocess.SubprocessError):
+                rss = 0
+        return {"running": alive, "pid": proc.pid if alive else None, "rss": rss}
+
+
 _QWEN_MANAGER = _QwenServerManager()
+
+
+def qwen_status() -> dict:
+    return _QWEN_MANAGER.status()
+
+
+def unload_qwen() -> dict:
+    """關掉本機模型服務，釋放記憶體。下次用到 Qwen 會自動重新載入。
+
+    存在的理由：Qwen3.8-27B 一旦載入就常駐 50 GB，就算閒著也佔著。
+    要跑別的 MLX 工作（例如 Qwen-Image 生圖要 39 GB）時，
+    以前只能整個關掉 ccb——現在可以只卸模型、保留對話。
+    """
+    before = _QWEN_MANAGER.status()
+    _QWEN_MANAGER.shutdown()
+    return before
 atexit.register(_QWEN_MANAGER.shutdown)
 
 

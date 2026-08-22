@@ -128,5 +128,63 @@ class QwenBackendTest(unittest.TestCase):
         self.assertIn("停止", box["result"]["error"])
 
 
+class UnloadTest(unittest.TestCase):
+    """卸載本機模型釋放記憶體。
+
+    Qwen3.8-27B 一旦載入就常駐 50 GB，閒著也佔。要跑別的 MLX 工作
+    （例如 Qwen-Image 生圖要 39 GB，兩個加起來會貼著 128 GB 上限）時，
+    以前只能整個關掉 ccb——現在可以只卸模型、保留對話。
+    """
+
+    def test_status_reports_not_running_when_nothing_started(self):
+        from ccb.chat.backends import _QwenServerManager
+        state = _QwenServerManager().status()
+        self.assertFalse(state["running"])
+        self.assertIsNone(state["pid"])
+        self.assertEqual(state["rss"], 0)
+
+    def test_status_reports_rss_when_running(self):
+        import os
+        from unittest import mock
+        from ccb.chat.backends import _QwenServerManager
+        manager = _QwenServerManager()
+        proc = mock.MagicMock()
+        proc.poll.return_value = None
+        proc.pid = os.getpid()          # 用自己當替身，ps 一定查得到
+        manager.proc, manager._owned = proc, True
+        state = manager.status()
+        self.assertTrue(state["running"])
+        self.assertEqual(state["pid"], os.getpid())
+        self.assertGreater(state["rss"], 0, "應該回報實際的 RSS")
+
+    def test_unload_returns_previous_state_and_shuts_down(self):
+        from unittest import mock
+        import ccb.chat.backends as backends_mod
+        manager = backends_mod._QWEN_MANAGER
+        proc = mock.MagicMock()
+        proc.poll.return_value = None
+        proc.pid = 999999
+        saved = (manager.proc, manager._owned)
+        manager.proc, manager._owned = proc, True
+        try:
+            with mock.patch.object(manager, "_shutdown_locked") as stop:
+                before = backends_mod.unload_qwen()
+            self.assertTrue(before["running"])
+            stop.assert_called_once()
+        finally:
+            manager.proc, manager._owned = saved
+
+    def test_controller_reports_when_nothing_to_unload(self):
+        import tempfile
+        from pathlib import Path as _P
+        from ccb.chat.controller import TuiController
+        from ccb.config import Project
+        root = _P(tempfile.mkdtemp(prefix="ccb-unload-"))
+        (root / ".ai-shared").mkdir()
+        ctl = TuiController(Project(root))
+        ctl.handle_input("/unload")
+        self.assertIn("沒有載入", " ".join(ctl.take_notices()))
+
+
 if __name__ == "__main__":
     unittest.main()
