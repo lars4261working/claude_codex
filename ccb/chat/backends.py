@@ -701,6 +701,8 @@ class QwenBackend:
 
         # ---------------------------------------------------- 取樣與迴圈設定
         max_tokens = _cfg_int(cfg.get("qwen_max_tokens"), 2048, 1, 32768)
+        final_max_tokens = _cfg_int(cfg.get("qwen_final_max_tokens"),
+                                    agent_limits.FINAL_MAX_TOKENS, 1, 32768)
         sampling = {
             "max_tokens": max_tokens,
             "temperature": _cfg_float(cfg.get("qwen_temperature"), 0.7, 0.0, 5.0),
@@ -725,6 +727,7 @@ class QwenBackend:
             show_thinking=_cfg_bool(cfg.get("qwen_show_thinking"), True),
             context_budget_chars=_cfg_int(cfg.get("qwen_context_chars"),
                                           agent_limits.CONTEXT_BUDGET_CHARS, 8000),
+            final_max_tokens=final_max_tokens,
         )
 
         # ---------------------------------------------------- 跑迴圈
@@ -748,7 +751,13 @@ class QwenBackend:
 
         merged = activities + outcome.activities
         if outcome.finish_reason == "length":
-            note = f"單次回覆已達安全上限 {max_tokens} tokens，自動停止"
+            # 走到這裡代表連續寫都沒把話講完——續寫次數是有限的（R-H19），
+            # 所以要照實說，並告訴使用者哪一顆旋鈕才是對的那一顆。
+            note = (f"接續 {outcome.continuations} 次後仍未寫完（收尾上限 "
+                    f"{final_max_tokens} tokens），回答可能不完整；"
+                    f"可用 /settings 調高 qwen_final_max_tokens"
+                    if outcome.continuations else
+                    f"單次回覆已達安全上限 {max_tokens} tokens，自動停止")
             merged.append(note)
             emit("activity", note)
 

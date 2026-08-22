@@ -143,7 +143,10 @@ TUI 切換流的交接單位是「整個 session」；統一對話介面把交�
   預設關閉 thinking，`qwen_max_tokens`（預設 2048）限制單次模型呼叫輸出；
   開了工具層後真正防止無界生成的是 `qwen_max_iterations` 與
   `qwen_turn_timeout`（見「本機 Qwen 的代理層」一節），`qwen_max_tokens`
-  只約束單次呼叫的長度。
+  只約束單次呼叫的長度。**寫最終答案的那幾次呼叫（關工具逼結論、熔斷、
+  補救、續寫）走獨立的 `qwen_final_max_tokens`（預設 8192）並強制關閉思考**
+  ——思考跟答案共用同一個 `max_tokens`，收尾時開著會把答案腰斬；
+  萬一還是被砍斷，迴圈會自動接續最多 2 次（規格 R-H18 / R-H19）。
 - **自動路由**（`router.py`）：後端選「自動」時，依 `router_backend` 用
   claude/qwen/keyword 其中一種方式判斷訊息意圖，再依 `route_bias` 套一層
   整體偏好，才決定實際的後端＋模型。類別、分類提示詞、關鍵字表全部由

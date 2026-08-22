@@ -19,6 +19,7 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from ccb.agent import limits
 from ccb.agent.client import MlxClient
 from ccb.agent.loop import LoopConfig, run_agent_loop
 from ccb.agent.sandbox import Workspace
@@ -460,6 +461,92 @@ class EmptyAnswerTest(LoopTestBase):
         self.assertFalse(result["ok"], "空回覆不可以標成成功")
         self.assertIn("沒有給出文字回答", result["error"])
         self.assertIn("每回合上限", result["error"], "要告訴使用者可以怎麼辦")
+
+
+class ContinuationTest(LoopTestBase):
+    """`finish_reason == "length"` 是「被砍斷」，不是「講完了」。
+
+    實際發生過：思考開著、`qwen_max_tokens` 2048，跑了 18 次工具、9 輪之後
+    模型終於要作答，130 段思考先把預算吃光，使用者拿到的是半句話加一行
+    「已達安全上限」。工具結果又不會留到下一回合（history 只帶 user/assistant），
+    「再問一次」等於整批檔案重讀一遍。
+    """
+
+    # 收尾呼叫（關工具逼答案／熔斷／補救／續寫）用的取樣參數
+    SAMPLING = {"max_tokens": 512,
+                "chat_template_kwargs": {"enable_thinking": True,
+                                         "reasoning_effort": "low"}}
+
+    def test_truncated_answer_is_continued_automatically(self):
+        result = self.run_loop([turn(text="上半段", finish_reason="length"),
+                                turn(text="，然後是下半段。")])
+        self.assertEqual(result.text, "上半段，然後是下半段。")
+        self.assertEqual(result.continuations, 1)
+        self.assertEqual(result.finish_reason, "stop")
+        self.assertTrue(any("自動接續" in a for a in self.activities()))
+
+    def test_continuation_replays_the_cut_text_and_asks_to_carry_on(self):
+        self.run_loop([turn(text="上半段", finish_reason="length"),
+                       turn(text="下半段")])
+        messages = self.request(1)["messages"]
+        # 被砍斷的那一段還沒回填過，續寫前要先補進去
+        self.assertEqual(messages[-2], {"role": "assistant", "content": "上半段"})
+        # 接續指示走 role="tool"：假的 user 訊息會切斷 Qwen3 的多步推理
+        self.assertEqual(messages[-1]["role"], "tool")
+        self.assertIn("接著寫下去", messages[-1]["content"])
+        self.assertNotIn("tools", self.request(1), "續寫不可以再給工具")
+
+    def test_continuation_is_capped(self):
+        """一直寫不完也不能無限接下去——每次都要重送整串上下文。"""
+        result = self.run_loop([turn(text="半句", finish_reason="length")])
+        self.assertEqual(result.continuations, limits.MAX_CONTINUATIONS)
+        self.assertEqual(len(_ScriptedHandler.requests),
+                         1 + limits.MAX_CONTINUATIONS)
+        self.assertEqual(result.finish_reason, "length")
+
+    def test_final_calls_get_their_own_budget_without_thinking(self):
+        """收尾要寫的是整篇結論，不能跟工具輪共用小預算；思考也要關掉。"""
+        self.run_loop([turn(text="上半段", finish_reason="length"),
+                       turn(text="下半段")],
+                      sampling=dict(self.SAMPLING), final_max_tokens=4096)
+        first, cont = self.request(0), self.request(1)
+        self.assertEqual(first["max_tokens"], 512)
+        self.assertTrue(first["chat_template_kwargs"]["enable_thinking"])
+        self.assertEqual(cont["max_tokens"], 4096)
+        self.assertFalse(cont["chat_template_kwargs"]["enable_thinking"])
+        # reasoning_effort 只在思考開啟時可以送，模板不認得就 raise_exception
+        self.assertNotIn("reasoning_effort", cont["chat_template_kwargs"])
+
+    def test_last_round_also_uses_the_final_budget(self):
+        self.run_loop([turn(tool_calls=[("list_dir", {"path": "."})])] * 2
+                      + [turn(text="結論")],
+                      max_iterations=3, sampling=dict(self.SAMPLING),
+                      final_max_tokens=4096)
+        self.assertEqual(self.request(0)["max_tokens"], 512)
+        self.assertEqual(self.request(2)["max_tokens"], 4096)
+        self.assertFalse(self.request(2)["chat_template_kwargs"]["enable_thinking"])
+
+    def test_final_budget_never_shrinks_below_a_normal_call(self):
+        """使用者把 qwen_max_tokens 調得比收尾預算還大時，收尾不可以反而變小。"""
+        self.run_loop([turn(text="半句", finish_reason="length")],
+                      sampling={"max_tokens": 16384}, final_max_tokens=4096)
+        self.assertEqual(self.request(1)["max_tokens"], 16384)
+
+    def test_backend_tells_the_user_which_knob_to_turn(self):
+        from ccb.chat.backends import QwenBackend
+        import tempfile as _tf
+        _ScriptedHandler.script = [turn(text="半句", finish_reason="length")]
+        root = Path(_tf.mkdtemp(prefix="ccb-cont-"))
+        result = QwenBackend().run(
+            "問題", None, None, root,
+            {"qwen": {"qwen_base_url": self.base, "qwen_auto_start": False,
+                      "qwen_tools": True, "qwen_project_memory": False,
+                      "qwen_final_max_tokens": 4096}},
+            lambda *_: None)
+        self.assertTrue(result["ok"], result.get("error"))
+        note = "\n".join(result["activities"])
+        self.assertIn("qwen_final_max_tokens", note)
+        self.assertIn(f"接續 {limits.MAX_CONTINUATIONS} 次", note)
 
 
 class PartsRecordingTest(unittest.TestCase):

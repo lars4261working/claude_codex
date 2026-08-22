@@ -151,6 +151,7 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
                 "qwen_model_path", "qwen_python", "qwen_base_url",
                 "qwen_auto_start", "qwen_start_timeout",
                 "qwen_enable_thinking", "qwen_max_tokens",
+                "qwen_final_max_tokens",
                 "qwen_temperature", "qwen_top_p", "qwen_top_k",
                 "qwen_system_prompt",
                 # 工具層 / harness（ccb/agent/）

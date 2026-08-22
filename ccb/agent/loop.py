@@ -79,6 +79,7 @@ class LoopConfig:
     sampling: dict = field(default_factory=dict)
     show_thinking: bool = True
     context_budget_chars: int = limits.CONTEXT_BUDGET_CHARS
+    final_max_tokens: int = limits.FINAL_MAX_TOKENS
 
 
 @dataclass
@@ -90,6 +91,7 @@ class LoopResult:
     usage: dict = field(default_factory=dict)
     iterations: int = 0
     tool_calls: int = 0
+    continuations: int = 0
     finish_reason: str | None = None
     messages: list[dict] = field(default_factory=list)
 
@@ -144,6 +146,10 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
     repeat_counter: dict[str, int] = {}
     total_in = total_out = 0
     retried_dropped = False
+    # tail：最後一次模型呼叫吐出來的文字（還沒回填進 messages 的那一段）；
+    # truncated：那一次是不是被 max_tokens 砍斷的。續寫要靠這兩個。
+    tail = ""
+    truncated = False
 
     def note(text: str) -> None:
         result.activities.append(text)
@@ -172,14 +178,38 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         think_buffer.append(piece)
         flush_thinking()
 
-    def call_model(with_tools: bool) -> StreamResult:
+    def final_sampling() -> dict:
+        """收尾呼叫的取樣參數：獨立的較大預算 + 強制關閉思考（R-H18）。
+
+        工具輪只要吐一個 tool call，2048 綽綽有餘；收尾這一次要寫整篇結論，
+        用同一個預算就會被腰斬。思考也一定要關——它跟答案共用同一個
+        `max_tokens`，到了收尾階段該知道的都知道了，再想下去就是拿答案的
+        額度去想事情。
+        """
+        sampling = dict(config.sampling)
+        sampling["max_tokens"] = max(int(config.final_max_tokens),
+                                     int(sampling.get("max_tokens") or 0))
+        kwargs = dict(sampling.get("chat_template_kwargs") or {})
+        # reasoning_effort 只在思考開啟時才可以送，模板不認得就 raise_exception
+        kwargs.pop("reasoning_effort", None)
+        kwargs["enable_thinking"] = False
+        sampling["chat_template_kwargs"] = kwargs
+        return sampling
+
+    def call_model(with_tools: bool, sampling: dict | None = None) -> StreamResult:
         return client.stream(
             result.messages,
             tools=schema if (with_tools and schema) else None,
-            sampling=config.sampling,
+            sampling=config.sampling if sampling is None else sampling,
             on_delta=lambda piece: emit("delta", piece),
             on_reasoning=on_reasoning if config.show_thinking else None,
         )
+
+    def compact_if_needed() -> None:
+        dropped = microcompact(result.messages, config.context_budget_chars)
+        if dropped:
+            note(f"上下文超過 {config.context_budget_chars // 1000}K 字元，"
+                 f"已清除 {dropped} 則較早的工具結果內容")
 
     iteration = 0
     while True:
@@ -193,10 +223,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
 
         # 送出前先看上下文有沒有超標。每輪都重送整串訊息，不清理的話
         # token 與記憶體都是 O(n²)——使用者實測跑到 171.5k input tokens。
-        dropped = microcompact(result.messages, config.context_budget_chars)
-        if dropped:
-            note(f"上下文超過 {config.context_budget_chars // 1000}K 字元，"
-                 f"已清除 {dropped} 則較早的工具結果內容")
+        compact_if_needed()
 
         iteration += 1
         result.iterations = iteration
@@ -206,7 +233,8 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
 
         try:
             # 最後一輪關掉工具：模型沒有工具可選，只能給出最終答案
-            stream = call_model(with_tools=not last_round)
+            stream = call_model(with_tools=not last_round,
+                                sampling=final_sampling() if last_round else None)
         except ClientError as exc:
             result.ok = False
             result.error = str(exc)
@@ -225,6 +253,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                 iteration -= 1
                 continue
             result.text += stream.text
+            tail, truncated = stream.text, stream.finish_reason == "length"
             if last_round and stream.text:
                 pass                            # 正常收尾
             break
@@ -233,6 +262,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             # 已經沒給工具了它還在吐工具語法（前面十幾輪都在做這件事，慣性很強）。
             # 保底解析會把標記剝掉，剩下的往往是空字串——不能當成答案收下。
             result.text += stream.text
+            tail, truncated = stream.text, stream.finish_reason == "length"
             note("最後一輪仍輸出工具語法，改為明確要求純文字回答")
             break
 
@@ -283,8 +313,10 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                             "請用目前已知的資訊回答使用者，並說明哪一步卡住了。"),
             })
             try:
-                final = call_model(with_tools=False)
+                final = call_model(with_tools=False, sampling=final_sampling())
                 result.text += final.text
+                tail, truncated = final.text, final.finish_reason == "length"
+                result.finish_reason = final.finish_reason
                 total_in += int(final.usage.get("input", 0) or 0)
                 total_out += int(final.usage.get("output", 0) or 0)
             except ClientError as exc:
@@ -312,12 +344,43 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                         "直接用繁體中文回答最初的問題。"),
         })
         try:
-            rescue = call_model(with_tools=False)
+            rescue = call_model(with_tools=False, sampling=final_sampling())
             total_in += int(rescue.usage.get("input", 0) or 0)
             total_out += int(rescue.usage.get("output", 0) or 0)
             result.text = rescue.text
+            tail, truncated = rescue.text, rescue.finish_reason == "length"
+            result.finish_reason = rescue.finish_reason
         except ClientError as exc:
             result.ok, result.error = False, str(exc)
+
+    # 續寫：finish_reason == "length" 是「被砍斷」不是「寫完了」。只印一行
+    # 「已達上限」等於把半句話丟給使用者；而且工具結果不會留到下一回合
+    # （history 只帶 user/assistant），叫使用者「再問一次」等於整批檔案重讀。
+    while (truncated and result.ok and not is_stopped()
+           and result.continuations < limits.MAX_CONTINUATIONS
+           and time.time() < deadline):
+        result.continuations += 1
+        note(f"回答被長度上限截斷，自動接續第 {result.continuations} 段")
+        # 被砍斷的那一段還沒回填過，先補進去；接續指示走 role="tool"，
+        # 理由同 R-H5 理由 B（假的 user 訊息會切斷 Qwen3 的多步推理）。
+        result.messages.append({"role": "assistant", "content": tail})
+        result.messages.append({
+            "role": "tool", "name": "system",
+            "content": ("錯誤：你上一段回答還沒寫完就達到長度上限被截斷了。"
+                        "請**直接接著寫下去**——不要重新開頭、不要重複已經"
+                        "寫過的內容、不要為此道歉，也不要再呼叫任何工具。"),
+        })
+        compact_if_needed()
+        try:
+            more = call_model(with_tools=False, sampling=final_sampling())
+        except ClientError as exc:
+            result.ok, result.error = False, str(exc)
+            break
+        total_in += int(more.usage.get("input", 0) or 0)
+        total_out += int(more.usage.get("output", 0) or 0)
+        result.text += more.text
+        tail, truncated = more.text, more.finish_reason == "length"
+        result.finish_reason = more.finish_reason
 
     if total_in or total_out:
         result.usage = {"input": total_in, "output": total_out, "cost": 0.0}

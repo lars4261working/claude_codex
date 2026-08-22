@@ -32,6 +32,8 @@
   `/Users/lars/Desktop/LLM類/LLM/Qwen3.8-27B`。模型在 ccb 開啟期間常駐，
   不會每句重新載入；預設關閉 thinking，單次模型呼叫上限 2048 tokens
   （工具層開啟後一回合會呼叫模型多次，這不是整回合輸出上限）。
+  **寫最終答案的那幾次呼叫另有預算**（`qwen_final_max_tokens`，預設 8192，
+  且一律不思考）；真的還是寫不完會自動接續，不會把半句話丟給你。
 - **Qwen 工具層**：Qwen 不只是本機聊天，而是**有工具的本機代理**——內建
   `read_file` / `write_file` / `edit_file` / `list_dir` / `glob_files` /
   `search_text` / `run_bash` 共 7 個工具，能實際讀寫專案檔案、搜尋內容、

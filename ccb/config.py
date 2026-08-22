@@ -51,6 +51,12 @@ DEFAULTS = {
     # 把模型的思考內容顯示在畫面上（前提是它真的有產生）。
     "qwen_show_thinking": True,
     "qwen_max_tokens": 2048,
+    # 「收尾」那幾次模型呼叫的獨立預算：關掉工具逼出答案、熔斷、補救，以及
+    # 被長度上限砍斷後的續寫。它們要寫的是整篇結論，不是一個 tool call，所以
+    # 不能跟工具輪共用 qwen_max_tokens。這幾次也一律關閉思考——思考與答案
+    # 共用同一個 max_tokens，開著等於拿答案的額度去想事情（實際發生過：
+    # 130 段思考把 2048 吃光，回答被腰斬）。
+    "qwen_final_max_tokens": 8192,
     "qwen_temperature": 0.7,
     "qwen_top_p": 0.95,
     "qwen_top_k": 20,

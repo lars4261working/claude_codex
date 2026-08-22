@@ -55,6 +55,15 @@ DEFAULT_TURN_TIMEOUT = 900       # 一個回合的牆鐘上限（秒）
 MAX_CONSECUTIVE_TOOL_ERRORS = 3  # 連續工具錯誤達此數即熔斷（來自 Claude Code 實務值）
 MAX_REPEATED_CALLS = 3           # 同一個 (工具, 參數) 重複到第幾次就拒絕執行
 
+# ---- 收尾（最終回答）---------------------------------------------------
+# 「收尾」那幾次模型呼叫的獨立 token 預算：關掉工具逼出答案、熔斷、補救、續寫。
+# 工具輪只要吐一個 tool call，短得很；收尾這一次要寫的是整篇結論——兩者共用
+# 同一個小預算，結果就是答案寫到一半被 max_tokens 砍斷。
+FINAL_MAX_TOKENS = 8192
+# 回答仍被長度上限砍斷時，自動接續幾次。每次都要重送整串上下文，很貴，
+# 所以是個位數；接完還沒寫完就照實告訴使用者。
+MAX_CONTINUATIONS = 2
+
 # ---- 專案記憶（CLAUDE.md / AGENTS.md）-----------------------------------
 MEMORY_MAX_FILE_CHARS = 4_000
 MEMORY_MAX_TOTAL_CHARS = 12_000
