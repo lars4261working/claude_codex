@@ -129,6 +129,8 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         iteration += 1
         result.iterations = iteration
         last_round = iteration >= config.max_iterations
+        if last_round:
+            note(f"已達第 {config.max_iterations} 輪上限，關閉工具要求給出結論")
 
         try:
             # 最後一輪關掉工具：模型沒有工具可選，只能給出最終答案
@@ -154,8 +156,11 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                 pass                            # 正常收尾
             break
 
-        if last_round:                          # 理論上不會發生（已關工具），防呆
+        if last_round:
+            # 已經沒給工具了它還在吐工具語法（前面十幾輪都在做這件事，慣性很強）。
+            # 保底解析會把標記剝掉，剩下的往往是空字串——不能當成答案收下。
             result.text += stream.text
+            note("最後一輪仍輸出工具語法，改為明確要求純文字回答")
             break
 
         calls = stream.tool_calls[:MAX_CALLS_PER_ITERATION]
@@ -220,6 +225,26 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             budget_chars=config.tool_budget_chars,
             consecutive_errors=consecutive_errors)
         result.messages[-1]["content"] += "\n\n" + status
+
+    # 跑了一堆工具卻一個字都沒回——對使用者來說等同「什麼都沒發生」。
+    # 給最後一次明確的機會：不給工具、直接叫它用手上的資訊作答。
+    if (result.ok and not is_stopped() and not result.text.strip()
+            and result.tool_calls):
+        note("尚未產生回答，最後再要求一次純文字結論")
+        result.messages.append({
+            "role": "tool", "name": "system",
+            "content": ("錯誤：工具階段已結束，但你還沒有回答使用者。"
+                        "**現在只能輸出純文字**——不要再寫任何 <tool_call> 或 "
+                        "<function=...> 語法。請用你目前已經讀到的資訊，"
+                        "直接用繁體中文回答最初的問題。"),
+        })
+        try:
+            rescue = call_model(with_tools=False)
+            total_in += int(rescue.usage.get("input", 0) or 0)
+            total_out += int(rescue.usage.get("output", 0) or 0)
+            result.text = rescue.text
+        except ClientError as exc:
+            result.ok, result.error = False, str(exc)
 
     if total_in or total_out:
         result.usage = {"input": total_in, "output": total_out, "cost": 0.0}

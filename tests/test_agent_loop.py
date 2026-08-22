@@ -298,6 +298,48 @@ class ConvergenceTest(LoopTestBase):
         self.assertEqual(_ScriptedHandler.requests, [])
 
 
+class EmptyAnswerTest(LoopTestBase):
+    """跑了一堆工具卻一個字都沒回，對使用者等於「什麼都沒發生」。
+
+    實際發生過：12 輪、17 次工具、15 分鐘，最後拿到空白訊息而且標記成成功，
+    畫面上什麼提示都沒有，使用者只能問「還在跑嗎」。
+    """
+
+    def test_rescue_call_forces_a_final_answer(self):
+        keep_calling = turn(tool_calls=[("list_dir", {"path": "."})])
+        result = self.run_loop([keep_calling] * 3 + [turn(text="結論是這樣。")],
+                               max_iterations=3)
+        self.assertEqual(result.text, "結論是這樣。")
+        self.assertTrue(any("最後再要求一次" in a for a in self.activities()))
+        # 補救那一次不可以再給工具，否則它會繼續呼叫下去
+        self.assertNotIn("tools", self.request(3))
+        rescue_msgs = self.request(3)["messages"]
+        self.assertIn("不要再寫任何", rescue_msgs[-1]["content"])
+
+    def test_last_round_notes_are_visible(self):
+        self.run_loop([turn(tool_calls=[("list_dir", {"path": "."})])] * 3
+                      + [turn(text="好")], max_iterations=3)
+        acts = self.activities()
+        self.assertTrue(any("關閉工具要求給出結論" in a for a in acts))
+        self.assertTrue(any("仍輸出工具語法" in a for a in acts))
+
+    def test_backend_reports_an_error_when_still_empty(self):
+        """補救也沒用時要明確報錯，不能回空白還說成功。"""
+        from ccb.chat.backends import QwenBackend
+        import tempfile as _tf
+        _ScriptedHandler.script = [turn(tool_calls=[("list_dir", {"path": "."})])]
+        root = Path(_tf.mkdtemp(prefix="ccb-empty-"))
+        result = QwenBackend().run(
+            "問題", None, None, root,
+            {"qwen": {"qwen_base_url": self.base, "qwen_auto_start": False,
+                      "qwen_tools": True, "qwen_project_memory": False,
+                      "qwen_max_iterations": 3}},
+            lambda *_: None)
+        self.assertFalse(result["ok"], "空回覆不可以標成成功")
+        self.assertIn("沒有給出文字回答", result["error"])
+        self.assertIn("每回合上限", result["error"], "要告訴使用者可以怎麼辦")
+
+
 class FallbackParsingTest(LoopTestBase):
     def test_xml_tool_call_in_plain_text_is_still_executed(self):
         """推論層沒切出 tool call 時，ccb 自己從文字裡解析（保底路徑）。"""

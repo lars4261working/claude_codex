@@ -124,6 +124,7 @@ class TuiController:
         self.should_quit = False
         # 本次工作階段統計（底部狀態列用）
         self.started_at = time.time()
+        self.turn_started = 0.0
         self.session = {"turns": 0, "input": 0, "output": 0,
                         "cost": 0.0, "last_input": 0}
         self.rate_limit = {}        # claude 回報的 5h 窗（type/status/resetsAt）
@@ -772,6 +773,9 @@ class TuiController:
             self.busy = True
             self.control = TurnControl()
         self.pending_user = text
+        # 本回合開始的時刻。本機模型一輪可能要好幾分鐘，畫面上不顯示已經跑多久，
+        # 使用者無從判斷是還在跑還是卡死了（實際問過「這是還有在跑嗎」）。
+        self.turn_started = time.time()
         self.status = "送出中…"
         self._touch()
         threading.Thread(target=self._process, args=(text,), daemon=True).start()
@@ -990,6 +994,8 @@ class TuiController:
             "notices": list(self.notices),
             "session": dict(self.session),
             "elapsed": int(time.time() - self.started_at),
+            "turn_elapsed": (int(time.time() - self.turn_started)
+                             if (self.busy and self.turn_started) else 0),
             "rate_limit": dict(self.rate_limit),
             "qwen_permission": self.qwen_permission,
             "mouse": self.mouse_enabled,

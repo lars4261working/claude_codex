@@ -234,7 +234,9 @@ class _View:
         toast = self._toast()
         trailer = ""
         if snap["busy"]:
-            trailer = f"{'·✢✳✴✻✽✻✴✳'[self.frame % 9]} {snap['status'] or '處理中…'}"
+            spent = snap.get("turn_elapsed") or 0
+            trailer = (f"{'·✢✳✴✻✽✻✴✳'[self.frame % 9]} {snap['status'] or '處理中…'}"
+                       + (f" {_fmt_dur(spent)}" if spent >= 5 else ""))
         elif toast:
             trailer = str(toast)
         head = f" ccb tui · {tag} 📁 "

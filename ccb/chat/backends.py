@@ -696,7 +696,16 @@ class QwenBackend:
         if not outcome.ok:
             return _fail(f"Qwen {outcome.error}", text=outcome.text,
                          activities=merged)
-        if not outcome.text.strip() and not outcome.tool_calls:
+        if not outcome.text.strip():
+            if outcome.tool_calls:
+                # 用了工具卻沒有回答，等於使用者白等。要講清楚發生什麼事、
+                # 以及可以怎麼辦，不能回一個空白訊息還標成成功。
+                return _fail(
+                    f"Qwen 跑了 {outcome.iterations} 輪、呼叫工具 "
+                    f"{outcome.tool_calls} 次，但始終沒有給出文字回答"
+                    f"（它一直在輸出工具呼叫）。建議：把問題問得更具體、"
+                    f"或用 /settings 把「每回合上限」調低讓它早點收斂。",
+                    activities=merged)
             return _fail("Qwen 串流未正常完成", activities=merged)
         return {"text": outcome.text, "session_id": None, "ok": True,
                 "error": None, "activities": merged,
