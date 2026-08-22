@@ -63,6 +63,19 @@ FINAL_MAX_TOKENS = 8192
 # 回答仍被長度上限砍斷時，自動接續幾次。每次都要重送整串上下文，很貴，
 # 所以是個位數；接完還沒寫完就照實告訴使用者。
 MAX_CONTINUATIONS = 2
+# 續寫時給一點點重複懲罰。會走到續寫，本來就代表模型沒能好好收尾；那一次
+# 是純文字（沒有工具、沒有 XML），輕輕推開「逐字重複」很安全。工具輪絕對
+# 不能加——`<parameter=` 這種標記本來就會重複出現，懲罰它等於破壞工具呼叫。
+CONTINUATION_REPETITION_PENALTY = 1.05
+CONTINUATION_REPETITION_CONTEXT = 256
+
+# ---- 退化的重複 ---------------------------------------------------------
+# 本機模型接不下去的時候會開始複製貼上同一句話（實測：同一個片語連續七十幾次）。
+LOOP_MIN_UNIT = 4          # 重複單位至少幾個字才算（太短會誤傷 --- / 。。。）
+LOOP_MIN_REPEATS = 3       # 連續重複幾次才判定為退化
+LOOP_MIN_CHARS = 40        # 重複區段總長至少這麼多字才動手
+OVERLAP_MIN = 12           # 續寫重打前一段結尾時，重疊多少字才算數
+OVERLAP_MAX = 400
 
 # ---- 專案記憶（CLAUDE.md / AGENTS.md）-----------------------------------
 MEMORY_MAX_FILE_CHARS = 4_000
@@ -84,6 +97,40 @@ def clip(text: str, limit: int, unit: str = "字元") -> str:
             + f"\n\n…（中間省略 {omitted} {unit}；輸出超過 {limit} {unit}上限，"
               f"請縮小查詢範圍或分段讀取）…\n\n"
             + (text[-tail:] if tail else ""))
+
+
+def squash_repetition(text: str) -> tuple[str, int]:
+    """剪掉結尾那段鬼打牆的重複；回傳 (剪過的文字, 原本重複了幾次)。
+
+    找**結尾**最短的那個重複單位：`…A、A、A、A` 會被剪成 `…A、`。只看結尾是
+    因為退化一旦開始就不會停，中間出現的重複多半是真的內容（例如表格）。
+
+    沒有重複時回 `(原文, 1)`——呼叫端用「次數 > 1」判斷要不要講一聲。
+    """
+    if not text:
+        return text, 1
+    limit = min(len(text) // LOOP_MIN_REPEATS, 400)
+    for unit in range(LOOP_MIN_UNIT, limit + 1):
+        seg = text[-unit:]
+        count = 1
+        while text.endswith(seg * (count + 1)):
+            count += 1
+        if count >= LOOP_MIN_REPEATS and unit * count >= LOOP_MIN_CHARS:
+            return text[:-unit * (count - 1)], count
+    return text, 1
+
+
+def strip_overlap(previous: str, addition: str) -> str:
+    """續寫回來的文字如果重打了前一段的結尾，把重疊的部分切掉。
+
+    模型看到的是「一則已經結束的 assistant 訊息」，所以它很容易從那句話的開頭
+    再寫一次。取**最長**的重疊，短於 OVERLAP_MIN 就不算——那種長度的巧合太常見。
+    """
+    limit = min(len(previous), len(addition), OVERLAP_MAX)
+    for size in range(limit, OVERLAP_MIN - 1, -1):
+        if previous.endswith(addition[:size]):
+            return addition[size:]
+    return addition
 
 
 def clip_lines(lines: list[str], limit: int) -> tuple[list[str], int]:

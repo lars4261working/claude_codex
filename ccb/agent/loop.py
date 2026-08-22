@@ -178,7 +178,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         think_buffer.append(piece)
         flush_thinking()
 
-    def final_sampling() -> dict:
+    def final_sampling(continuation: bool = False) -> dict:
         """收尾呼叫的取樣參數：獨立的較大預算 + 強制關閉思考（R-H18）。
 
         工具輪只要吐一個 tool call，2048 綽綽有餘；收尾這一次要寫整篇結論，
@@ -194,6 +194,12 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         kwargs.pop("reasoning_effort", None)
         kwargs["enable_thinking"] = False
         sampling["chat_template_kwargs"] = kwargs
+        if continuation:
+            # 會走到續寫本來就代表模型沒能好好收尾，輕輕推開「逐字重複」很合理。
+            # 只在續寫加：工具輪的 `<parameter=` 這種標記本來就重複出現，
+            # 懲罰它等於破壞工具呼叫。
+            sampling["repetition_penalty"] = limits.CONTINUATION_REPETITION_PENALTY
+            sampling["repetition_context_size"] = limits.CONTINUATION_REPETITION_CONTEXT
         return sampling
 
     def call_model(with_tools: bool, sampling: dict | None = None) -> StreamResult:
@@ -204,6 +210,20 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             on_delta=lambda piece: emit("delta", piece),
             on_reasoning=on_reasoning if config.show_thinking else None,
         )
+
+    def settle() -> None:
+        """尾巴在鬼打牆就剪掉，並且不要再續寫。
+
+        本機模型接不下去的時候會開始複製貼上同一句話（實際發生過：同一個片語
+        連續重複七十幾次，整個畫面被灌滿）。**這種狀態下再叫它「接著寫」只會
+        接出更多同一句**——所以偵測到就當作已經寫完了，這比多接兩次有用。
+        """
+        nonlocal truncated
+        cleaned, repeats = limits.squash_repetition(result.text)
+        if repeats > 1:
+            note(f"回答結尾一直重複同一段話（{repeats} 次），已截掉重複的部分並停止接續")
+            result.text = cleaned
+            truncated = False
 
     def compact_if_needed() -> None:
         dropped = microcompact(result.messages, config.context_budget_chars)
@@ -361,6 +381,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
     # 上限擋續寫，等於專挑最需要它的時候不做（實際發生過：23 次工具、11 輪之後
     # 被砍斷，續寫因為超過 900 秒而整個跳過，使用者只拿到半句話）。
     # 續寫的成本上限由 MAX_CONTINUATIONS 管，最多兩次呼叫，夠有界了。
+    settle()
     while (truncated and result.ok and not is_stopped()
            and result.continuations < limits.MAX_CONTINUATIONS):
         result.continuations += 1
@@ -376,15 +397,20 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         })
         compact_if_needed()
         try:
-            more = call_model(with_tools=False, sampling=final_sampling())
+            more = call_model(with_tools=False,
+                              sampling=final_sampling(continuation=True))
         except ClientError as exc:
             result.ok, result.error = False, str(exc)
             break
         total_in += int(more.usage.get("input", 0) or 0)
         total_out += int(more.usage.get("output", 0) or 0)
-        result.text += more.text
-        tail, truncated = more.text, more.finish_reason == "length"
+        # 模型看到的是一則「已經結束」的 assistant 訊息，很容易從那句話的開頭
+        # 再打一次；重疊的部分要切掉，不然接出來的東西會有一段是重複的。
+        added = limits.strip_overlap(result.text, more.text)
+        result.text += added
+        tail, truncated = added, more.finish_reason == "length"
         result.finish_reason = more.finish_reason
+        settle()
 
     if total_in or total_out:
         result.usage = {"input": total_in, "output": total_out, "cost": 0.0}

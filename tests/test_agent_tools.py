@@ -579,5 +579,38 @@ class OpenAISchemaTest(_TmpDirMixin, unittest.TestCase):
             f"{offending}")
 
 
+class RepetitionHelpersTest(unittest.TestCase):
+    """`limits.squash_repetition` / `strip_overlap`：純函式，邊界要鎖住。"""
+
+    def test_squash_trims_a_looping_tail_to_one_copy(self):
+        text = "說明：" + "、同一個片語重複" * 30
+        out, n = limits.squash_repetition(text)
+        self.assertEqual(n, 30)
+        self.assertEqual(out, "說明：、同一個片語重複")
+
+    def test_squash_leaves_normal_text_alone(self):
+        for text in ("", "一段正常的話。", "---", "。。。", "a" * 3):
+            self.assertEqual(limits.squash_repetition(text), (text, 1), text)
+
+    def test_squash_needs_enough_repeated_characters(self):
+        """短短重複三次（例如 `...`）是標點，不是鬼打牆。"""
+        self.assertEqual(limits.squash_repetition("結尾abcabcabc")[1], 1)
+
+    def test_squash_only_looks_at_the_tail(self):
+        """中間出現的重複多半是真的內容（表格、清單），不要動它。"""
+        text = "表格：" + "|欄位|數值|說明|寬度|" * 5 + "，以上就是全部的欄位定義。"
+        self.assertEqual(limits.squash_repetition(text), (text, 1))
+
+    def test_strip_overlap_removes_a_retyped_tail(self):
+        prev = "前面寫到 codex 的 session id 是從檔名解析出來的"
+        add = "codex 的 session id 是從檔名解析出來的，然後 resume 用它。"
+        self.assertEqual(limits.strip_overlap(prev, add), "，然後 resume 用它。")
+
+    def test_strip_overlap_ignores_short_coincidences(self):
+        self.assertEqual(limits.strip_overlap("結尾是的", "的確如此"), "的確如此")
+
+    def test_strip_overlap_keeps_genuinely_new_text(self):
+        self.assertEqual(limits.strip_overlap("完全不同", "另起一段"), "另起一段")
+
 if __name__ == "__main__":
     unittest.main()

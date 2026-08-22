@@ -568,6 +568,55 @@ class ContinuationTest(LoopTestBase):
         self.assertIn(f"接續 {limits.MAX_CONTINUATIONS} 次", note)
 
 
+class RepetitionTest(LoopTestBase):
+    """本機模型接不下去的時候會開始複製貼上同一句話。
+
+    實際發生過：續寫接出「`codex_source` 的 session 掃描、」連續七十幾次，
+    整個畫面被灌滿。這種狀態下再叫它「接著寫」只會接出更多同一句——
+    偵測到要當作寫完了，不是當作「還沒寫完」。
+    """
+
+    LOOP = "、`codex_source` 的 session 掃描"
+
+    def test_degenerate_tail_is_trimmed_to_one_copy(self):
+        result = self.run_loop([turn(text="我讀完了" + self.LOOP * 40)])
+        self.assertEqual(result.text, "我讀完了" + self.LOOP)
+        self.assertTrue(any("重複同一段話" in a for a in self.activities()))
+
+    def test_repetition_stops_further_continuation(self):
+        """鬼打牆時再接兩次只會更長，不會更好。"""
+        result = self.run_loop([turn(text="開頭" + self.LOOP * 40,
+                                     finish_reason="length")])
+        self.assertEqual(result.continuations, 0)
+        self.assertEqual(result.text, "開頭" + self.LOOP)
+
+    def test_continuation_that_starts_looping_is_cut_there(self):
+        result = self.run_loop([turn(text="前半段。", finish_reason="length"),
+                                turn(text="後半段。" + self.LOOP * 40)])
+        self.assertEqual(result.continuations, 1)
+        self.assertEqual(result.text, "前半段。後半段。" + self.LOOP)
+
+    def test_continuation_repeating_the_tail_is_de_duplicated(self):
+        """模型看到的是一則「已經結束」的訊息，很容易從那句話的開頭再打一次。"""
+        tail = "codex 的 session id 是從 rollout 檔名解析出來的"
+        result = self.run_loop([turn(text="結論：" + tail, finish_reason="length"),
+                                turn(text=tail + "，resume 就靠它。")])
+        self.assertEqual(result.text, "結論：" + tail + "，resume 就靠它。")
+
+    def test_normal_answers_are_untouched(self):
+        text = "先看結構，再看細節。結論是三件事：一、二、三。"
+        self.assertEqual(self.run_loop([turn(text=text)]).text, text)
+        self.assertFalse([a for a in self.activities() if "重複" in a])
+
+    def test_continuation_asks_for_a_repetition_penalty(self):
+        """續寫是純文字，加一點重複懲罰很安全；工具輪絕對不能加。"""
+        self.run_loop([turn(text="半句", finish_reason="length"),
+                       turn(text="下半句")])
+        self.assertNotIn("repetition_penalty", self.request(0),
+                         "工具輪加懲罰會打壞 <parameter= 這種重複出現的標記")
+        self.assertGreater(self.request(1)["repetition_penalty"], 1.0)
+
+
 class PartsRecordingTest(unittest.TestCase):
     """engine 要把事件按發生順序記進訊息，渲染層才畫得出交錯的時間軸。"""
 
