@@ -646,9 +646,7 @@ class QwenBackend:
             "temperature": _cfg_float(cfg.get("qwen_temperature"), 0.7, 0.0, 5.0),
             "top_p": _cfg_float(cfg.get("qwen_top_p"), 0.95, 0.0, 1.0),
             "top_k": _cfg_int(cfg.get("qwen_top_k"), 20, 0, 1000),
-            "chat_template_kwargs": {
-                "enable_thinking": _cfg_bool(cfg.get("qwen_enable_thinking"), False),
-            },
+            "chat_template_kwargs": _chat_template_kwargs(cfg),
         }
         loop_config = LoopConfig(
             max_iterations=_cfg_int(cfg.get("qwen_max_iterations"),
@@ -664,6 +662,7 @@ class QwenBackend:
                                   agent_limits.BASH_DEFAULT_TIMEOUT, 1,
                                   agent_limits.BASH_MAX_TIMEOUT),
             sampling=sampling,
+            show_thinking=_cfg_bool(cfg.get("qwen_show_thinking"), True),
         )
 
         # ---------------------------------------------------- 跑迴圈
@@ -711,6 +710,22 @@ class QwenBackend:
                 "error": None, "activities": merged,
                 "resume_failed": False, "images": [], "usage": outcome.usage,
                 "rate_limit": {}}
+
+
+def _chat_template_kwargs(cfg: dict) -> dict:
+    """組 Qwen3 chat template 的參數。
+
+    reasoning_effort 只在思考開啟時才送——模板對不認得的值會 raise_exception，
+    而且關閉思考時送它沒有意義。
+    """
+    thinking = _cfg_bool(cfg.get("qwen_enable_thinking"), False)
+    kwargs: dict = {"enable_thinking": thinking}
+    if thinking:
+        effort = str(cfg.get("qwen_reasoning_effort") or "low").strip().lower()
+        if effort not in ("low", "medium", "xhigh"):
+            effort = "low"
+        kwargs["reasoning_effort"] = effort
+    return kwargs
 
 
 def _fail(error: str, text: str = "", sid: str | None = None,

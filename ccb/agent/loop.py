@@ -35,6 +35,7 @@ class LoopConfig:
     result_max_chars: int = limits.TOOL_RESULT_MAX_CHARS
     bash_timeout: int = limits.BASH_DEFAULT_TIMEOUT
     sampling: dict = field(default_factory=dict)
+    show_thinking: bool = True
 
 
 @dataclass
@@ -108,12 +109,33 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         except Exception:                       # noqa: BLE001 —— UI 出事不該拖垮回合
             pass
 
+    # 思考內容逐字送出去會洗版，所以緩衝到換行或約 100 字才吐一段。
+    # 使用者要的是「看得到它在想什麼」，不是逐 token 的煙火。
+    think_buffer: list[str] = []
+
+    def flush_thinking(force: bool = False) -> None:
+        text = "".join(think_buffer).strip()
+        if not text:
+            think_buffer.clear()
+            return
+        if force or "\n" in "".join(think_buffer) or len(text) >= 100:
+            think_buffer.clear()
+            for line in text.splitlines():
+                line = line.strip()
+                if line:
+                    emit("activity", f"💭 {line}")
+
+    def on_reasoning(piece: str) -> None:
+        think_buffer.append(piece)
+        flush_thinking()
+
     def call_model(with_tools: bool) -> StreamResult:
         return client.stream(
             result.messages,
             tools=schema if (with_tools and schema) else None,
             sampling=config.sampling,
             on_delta=lambda piece: emit("delta", piece),
+            on_reasoning=on_reasoning if config.show_thinking else None,
         )
 
     iteration = 0
@@ -140,6 +162,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             result.error = str(exc)
             break
 
+        flush_thinking(force=True)
         total_in += int(stream.usage.get("input", 0) or 0)
         total_out += int(stream.usage.get("output", 0) or 0)
         result.finish_reason = stream.finish_reason

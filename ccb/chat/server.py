@@ -88,8 +88,10 @@ class ChatServer:
         "qwen_permission": ("read-only", "workspace-write", "full-access"),
         "claude_permission": ("default", "acceptEdits", "bypassPermissions"),
         "codex_sandbox": ("read-only", "workspace-write", "danger-full-access"),
+        "qwen_reasoning_effort": ("low", "medium", "xhigh"),
     }
-    _BOOLS = ("qwen_tools", "qwen_allow_network", "qwen_project_memory")
+    _BOOLS = ("qwen_tools", "qwen_allow_network", "qwen_project_memory",
+              "qwen_enable_thinking", "qwen_show_thinking")
 
     def settings(self) -> dict:
         """給設定面板的完整狀態。"""

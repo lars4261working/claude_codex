@@ -113,3 +113,36 @@ HTTP 請求  ──字串──▶  mlx_lm server.py:146-150 自己 json.loads()
 工具呼叫、被擋下的重複呼叫、額度用盡、熔斷、格式重試，全部透過 `emit("activity", …)`
 送給前端（網頁與終端都已支援 `activity` 事件，顯示成 `⚙ …`）。
 使用者必須看得到模型在動什麼檔案。
+
+
+## R-H11 · 讓使用者看得到模型在想什麼
+
+連跑十幾個工具卻一個字都不說，對使用者來說跟當機沒兩樣（實際回報：
+「這是還有在跑嗎」）。兩條互補的路徑：
+
+**A. 呼叫工具前的一句話（永遠有效，成本近零）**
+系統提示詞明確要求：呼叫工具前先用一句話說明要找什麼、為什麼。
+這段文字走一般的 `delta` 事件，本來就會即時串到畫面上。
+
+**B. 思考模式（要打開才有）**
+Qwen3.8 的 tokenizer `has_thinking=True`，模板用 `<think>…</think>` 包住，
+mlx_lm 的產生器有獨立的 `reasoning` 狀態，會把它放進 `choices[0].delta.reasoning`。
+`client.py` 一直有接（`on_reasoning`），只是 `loop.py` 以前沒把它傳出去。
+
+現在 `loop` 會把 reasoning 以 `activity` 事件送出，前綴 `💭`。
+**逐 token 送會洗版**，所以緩衝到換行或約 100 字才吐一段，
+每次模型呼叫結束再強制清空緩衝（最後一段沒有換行也要吐出來）。
+
+設定：
+| key | 預設 | 說明 |
+|---|---|---|
+| `qwen_enable_thinking` | `false` | 開了才會有思考內容 |
+| `qwen_reasoning_effort` | `"low"` | 模板支援 low/medium/xhigh，預設 xhigh 對本機太重 |
+| `qwen_show_thinking` | `true` | 有思考內容時要不要顯示 |
+
+`reasoning_effort` **只在思考開啟時才送**——模板對不認得的值會 `raise_exception`，
+關閉思考時送它也沒有意義。
+
+實測（真權重、模型已載入）：`reasoning_effort: low` 的簡單問題約 8.9 秒、
+45 段 reasoning，實用性沒問題。注意**思考內容可能是簡體中文**（模型的內部語言），
+最終回答仍受系統提示詞約束用繁體。

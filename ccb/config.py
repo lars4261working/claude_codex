@@ -40,7 +40,16 @@ DEFAULTS = {
     # 防止長時間不停生成：預設關閉 thinking。max_tokens 是「單次模型呼叫」
     # 的上限——開了工具層之後一個回合會呼叫模型很多次，所以這裡放到 2048
     # 才夠寫完一段有內容的回答或一個完整的 write_file 內容。
+    # Qwen3.8 有完整的思考模式（tokenizer 的 has_thinking=True，模板用
+    # <think>…</think> 包住）。預設關閉是因為 27B 在本機跑思考很慢——
+    # 一個 agentic 回合本來就要跑十幾輪，開了會等到天荒地老。
+    # 需要看模型怎麼推導時再打開（/settings 或 ⚙ 設定面板）。
     "qwen_enable_thinking": False,
+    # 思考強度（只在 enable_thinking 為真時有效）。模板支援 low / medium / xhigh，
+    # 預設 xhigh 對本機模型太重，這裡壓到 low。
+    "qwen_reasoning_effort": "low",
+    # 把模型的思考內容顯示在畫面上（前提是它真的有產生）。
+    "qwen_show_thinking": True,
     "qwen_max_tokens": 2048,
     "qwen_temperature": 0.7,
     "qwen_top_p": 0.95,

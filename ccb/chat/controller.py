@@ -249,6 +249,9 @@ class TuiController:
          ("workspace-write", "read-only", "full-access")),
         ("qwen_allow_network", "Qwen 網路", (False, True)),
         ("qwen_project_memory", "Qwen 專案記憶", (True, False)),
+        ("qwen_enable_thinking", "Qwen 思考模式", (False, True)),
+        ("qwen_reasoning_effort", "思考強度", ("low", "medium", "xhigh")),
+        ("qwen_show_thinking", "顯示思考過程", (True, False)),
         ("claude_permission", "Claude 權限", tuple(_PERMISSIONS)),
         ("codex_sandbox", "Codex 沙箱", tuple(_SANDBOXES)),
         ("tui_mouse", "滑鼠滾輪", (False, True)),
@@ -271,6 +274,13 @@ class TuiController:
         ("qwen_permission", "full-access"): "full-access（⚠ 解除所有邊界）",
         ("qwen_project_memory", True): "載入（讀 CLAUDE.md / AGENTS.md）",
         ("qwen_project_memory", False): "不載入",
+        ("qwen_enable_thinking", True): "開（看得到推導，但本機 27B 會慢很多）",
+        ("qwen_enable_thinking", False): "關（快，但看不到推導）",
+        ("qwen_show_thinking", True): "顯示（💭 出現在活動列）",
+        ("qwen_show_thinking", False): "不顯示",
+        ("qwen_reasoning_effort", "low"): "low（簡短，建議本機用這個）",
+        ("qwen_reasoning_effort", "medium"): "medium",
+        ("qwen_reasoning_effort", "xhigh"): "xhigh（很慢，本機不建議）",
     }
 
     def _profile_choices(self) -> list[str]:

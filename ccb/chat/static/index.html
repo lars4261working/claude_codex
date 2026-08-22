@@ -283,6 +283,30 @@
         </select>
       </div>
       <div class="row">
+        <label for="setThink">思考模式</label>
+        <select id="setThink">
+          <option value="off">關（快，但看不到推導）</option>
+          <option value="on">開（看得到推導，本機 27B 會慢很多）</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="setEffort">思考強度</label>
+        <select id="setEffort">
+          <option value="low">low（簡短，建議本機用這個）</option>
+          <option value="medium">medium</option>
+          <option value="xhigh">xhigh（很慢，本機不建議）</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="setShowThink">顯示思考</label>
+        <select id="setShowThink">
+          <option value="on">顯示（💭 出現在活動列）</option>
+          <option value="off">不顯示</option>
+        </select>
+      </div>
+      <div class="row"><div class="note">思考只有在「思考模式」開啟時才會產生；
+        關著的話模型仍會在呼叫工具前用一句話說明它要找什麼。</div></div>
+      <div class="row">
         <label for="setIters">每回合上限</label>
         <input id="setIters" type="number" min="1" max="40"> 輪
       </div>
@@ -679,6 +703,10 @@ function renderSettings(s) {
   $("setQperm").value = s.qwen_permission || "workspace-write";
   $("setNet").value = s.qwen_allow_network ? "on" : "off";
   $("setMemory").value = s.qwen_project_memory ? "on" : "off";
+  $("setThink").value = s.qwen_enable_thinking ? "on" : "off";
+  $("setEffort").value = s.qwen_reasoning_effort || "low";
+  $("setShowThink").value = s.qwen_show_thinking ? "on" : "off";
+  $("setEffort").disabled = !s.qwen_enable_thinking;
   $("setIters").value = s.qwen_max_iterations || 12;
   const qwarn = [];
   if (s.qwen_permission === "full-access")
@@ -725,6 +753,9 @@ $("setTools").onchange = (e) => applySetting({ qwen_tools: e.target.value === "o
 $("setQperm").onchange = (e) => applySetting({ qwen_permission: e.target.value });
 $("setNet").onchange = (e) => applySetting({ qwen_allow_network: e.target.value === "on" });
 $("setMemory").onchange = (e) => applySetting({ qwen_project_memory: e.target.value === "on" });
+$("setThink").onchange = (e) => applySetting({ qwen_enable_thinking: e.target.value === "on" });
+$("setEffort").onchange = (e) => applySetting({ qwen_reasoning_effort: e.target.value });
+$("setShowThink").onchange = (e) => applySetting({ qwen_show_thinking: e.target.value === "on" });
 $("setIters").onchange = (e) => applySetting({ qwen_max_iterations: e.target.value });
 $("setClaudePerm").onchange = (e) => applySetting({ claude_permission: e.target.value });
 $("setSandbox").onchange = (e) => applySetting({ codex_sandbox: e.target.value });

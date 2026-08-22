@@ -25,10 +25,10 @@ from ccb.agent.sandbox import Workspace
 from ccb.agent.tools import available_tools
 
 
-def turn(text="", tool_calls=None, finish_reason=None):
+def turn(text="", tool_calls=None, finish_reason=None, reasoning=None):
     """描述假模型的一輪輸出。tool_calls = [(工具名, 參數 dict), …]"""
     return {"text": text, "tool_calls": tool_calls or [],
-            "finish_reason": finish_reason}
+            "finish_reason": finish_reason, "reasoning": reasoning or []}
 
 
 class _ScriptedHandler(BaseHTTPRequestHandler):
@@ -74,6 +74,10 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         try:
+            for piece in spec.get("reasoning") or []:
+                self._send({"choices": [{"delta": {"role": "assistant",
+                                                   "reasoning": piece},
+                                         "finish_reason": None}]})
             if spec["text"]:
                 self._send({"choices": [{"delta": {"role": "assistant",
                                                    "content": spec["text"]},
@@ -296,6 +300,40 @@ class ConvergenceTest(LoopTestBase):
         self.assertFalse(result.ok)
         self.assertIn("停止", result.error)
         self.assertEqual(_ScriptedHandler.requests, [])
+
+
+class ThinkingTest(LoopTestBase):
+    """把模型的思考顯示出來——使用者要看得到機器的推導，不然跟當機沒兩樣。
+
+    Qwen3.8 的 tokenizer has_thinking=True，mlx_lm 會把 <think>…</think> 的內容
+    放進 delta.reasoning。client.py 早就接了，只是以前 loop 沒把它傳出去。
+    """
+
+    def test_reasoning_becomes_activity_lines(self):
+        self.run_loop([turn(text="好", reasoning=["我先看看目錄，\n",
+                                                 "再決定讀哪個檔。\n"])])
+        thoughts = [a for a in self.activities() if a.startswith("💭")]
+        self.assertTrue(thoughts, "思考內容要出現在活動列")
+        joined = " ".join(thoughts)
+        self.assertIn("我先看看目錄", joined)
+        self.assertIn("再決定讀哪個檔", joined)
+
+    def test_reasoning_is_split_per_line_not_per_token(self):
+        """逐 token 送會洗版；要緩衝到換行才吐一段。"""
+        pieces = list("這是一段沒有換行的思考內容") + ["\n"]
+        self.run_loop([turn(text="好", reasoning=pieces)])
+        thoughts = [a for a in self.activities() if a.startswith("💭")]
+        self.assertEqual(len(thoughts), 1, f"應該只吐一行，實際 {thoughts}")
+
+    def test_show_thinking_false_suppresses_it(self):
+        self.run_loop([turn(text="好", reasoning=["不該出現\n"])],
+                      show_thinking=False)
+        self.assertFalse([a for a in self.activities() if a.startswith("💭")])
+
+    def test_trailing_reasoning_is_flushed_at_end_of_stream(self):
+        """最後一段沒有換行也要吐出來，不能卡在緩衝區裡。"""
+        self.run_loop([turn(text="好", reasoning=["結尾沒有換行的想法"])])
+        self.assertTrue([a for a in self.activities() if "結尾沒有換行" in a])
 
 
 class EmptyAnswerTest(LoopTestBase):
