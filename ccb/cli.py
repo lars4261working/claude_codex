@@ -9,6 +9,8 @@
     ccb note "文字"          寫一則手動交接筆記
     ccb status               顯示環境與同步狀態
     ccb tools                顯示本機 Qwen 目前開放的工具與權限
+    ccb prompt …             管理提示詞設定檔（改變 AI 的取向）
+    ccb route …              檢視或調整「自動」模式的路由取向
     ccb watch [-i 秒]        背景輪詢，持續自動同步（VSCode 工作流用）
     ccb hook                 安裝 Claude Code Stop hook（自動同步）
     ccb clear                歸檔並清空交接檔
@@ -49,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
 
     project = Project()
     # status 唯讀，不自動建立；其餘使用指令會自動建立 .ai-shared/（像 claude/codex 一樣即開即用）
-    if args.command not in ("init", "status", "tools"):
+    if args.command not in ("init", "status", "tools", "route"):
         _auto_init(project)
 
     handlers = {
@@ -60,6 +62,8 @@ def main(argv: list[str] | None = None) -> int:
         "note": lambda: _cmd_note(project, args),
         "status": lambda: _cmd_status(project),
         "tools": lambda: _cmd_tools(project),
+        "prompt": lambda: _cmd_prompt(project, args),
+        "route": lambda: _cmd_route(project, args),
         "watch": lambda: _cmd_watch(project, args),
         "hook": lambda: install_claude_stop_hook(project),
         "clear": lambda: _cmd_clear(project),
@@ -245,6 +249,152 @@ def _cmd_tools(project: Project) -> None:
              "等同把 shell 交給模型，只在你信任的專案裡開。")
 
 
+def _cmd_prompt(project: Project, args) -> int:
+    """管理提示詞設定檔。這是「改變 AI 取向」的入口。"""
+    from . import prompts
+    from .initproj import apply_prompt_profile
+
+    action = args.action or "list"
+    target = (args.target or "").strip()
+
+    try:
+        if action == "list":
+            active = prompts.active_name(project)
+            mine = prompts.list_profiles(project)
+            print(f"目前啟用：{active or '（無，使用各後端預設取向）'}")
+            print(f"存放位置：{prompts.prompts_dir(project)}")
+            if mine:
+                print("\n專案內的設定檔：")
+                for item in mine:
+                    mark = "●" if item["name"] == active else " "
+                    print(f"  {mark} {item['name']:<14} {item['chars']:>5} 字元  "
+                          f"{item['title']}")
+            else:
+                print("\n專案內還沒有設定檔。")
+            builtins = prompts.list_builtins()
+            if builtins:
+                print("\n內建範例（ccb prompt import --builtin 名稱）：")
+                for item in builtins:
+                    print(f"    {item['name']:<14} {item['chars']:>5} 字元  "
+                          f"{item['title']}")
+            print("\n用法：ccb prompt import <檔案> [--name 名稱] [--force]")
+            print("      ccb prompt use <名稱>   /  ccb prompt use off  停用")
+            return 0
+
+        if action == "import":
+            if args.builtin:
+                source = prompts.BUILTIN_DIR / f"{prompts.normalise_name(args.builtin)}.md"
+                path = prompts.import_profile(project, source, args.name or args.builtin,
+                                              overwrite=args.force)
+            else:
+                if not target:
+                    warn("請指定要匯入的檔案：ccb prompt import <檔案>")
+                    return 1
+                path = prompts.import_profile(project, target, args.name,
+                                              overwrite=args.force)
+            ok(f"已匯入 {path.name} → {path}")
+            info(f"啟用它：ccb prompt use {path.stem}")
+            return 0
+
+        if action == "show":
+            name = target or prompts.active_name(project)
+            if not name:
+                warn("目前沒有啟用任何設定檔；用 ccb prompt show <名稱> 指定一份")
+                return 1
+            print(prompts.read_profile(project, name).rstrip())
+            return 0
+
+        if action in ("use", "off"):
+            name = "" if action == "off" or target.lower() in ("off", "none", "無") else target
+            if action == "use" and not target:
+                warn("請指定名稱：ccb prompt use <名稱>（停用用 ccb prompt use off）")
+                return 1
+            applied = prompts.set_active(project, name or None)
+            count = apply_prompt_profile(project)
+            if applied:
+                ok(f"已啟用取向「{applied}」")
+            else:
+                ok("已停用取向設定，回到各後端的預設行為")
+            info("Qwen 立刻生效；Claude / Codex 要等下一個新 session 才會讀到"
+                 f"（已更新 {count} 個記憶檔）")
+            return 0
+
+        if action == "delete":
+            if not target:
+                warn("請指定名稱：ccb prompt delete <名稱>")
+                return 1
+            if prompts.active_name(project) == prompts.normalise_name(target):
+                prompts.set_active(project, None)
+                apply_prompt_profile(project, quiet=True)
+            prompts.delete_profile(project, target)
+            ok(f"已刪除「{target}」")
+            return 0
+    except prompts.PromptError as exc:
+        warn(str(exc))
+        return 1
+    warn(f"未知的子指令：{action}")
+    return 1
+
+
+_BIAS_HELP = {
+    "balanced": "照 routes 表（預設）",
+    "local": "盡量用本機 Qwen（生圖除外，本機做不到）",
+    "quality": "維持路由的後端，但一律用該後端最強的模型",
+    "fast": "維持路由的後端，但一律用最快最省的模型",
+}
+
+
+def _cmd_route(project: Project, args) -> int:
+    """檢視或調整自動路由的取向。"""
+    cfg = project.config
+    action = args.action or "show"
+
+    # show 是唯讀的（所以 route 不在自動初始化名單裡），但 bias/classifier 會寫檔，
+    # 這時才需要 .ai-shared/ 存在。
+    if action in ("bias", "classifier"):
+        _auto_init(project)
+
+    if action == "bias":
+        value = (args.value or "").strip().lower()
+        if value not in _BIAS_HELP:
+            warn(f"取向只能是：{'、'.join(_BIAS_HELP)}")
+            return 1
+        project.update_config({"route_bias": value})
+        ok(f"路由取向已設為 {value}（{_BIAS_HELP[value]}）")
+        return 0
+
+    if action == "classifier":
+        value = (args.value or "").strip().lower()
+        if value not in ("claude", "qwen", "keyword"):
+            warn("分類器只能是：claude（準）、qwen（離線）、keyword（不呼叫模型）")
+            return 1
+        project.update_config({"router_backend": value})
+        ok(f"意圖分類器已設為 {value}")
+        return 0
+
+    routes = cfg.get("routes") or {}
+    bias = cfg.get("route_bias", "balanced")
+    who = cfg.get("router_backend", "claude")
+    print(f"分類器      {who}"
+          + (f"（模型 {cfg.get('router_model')}）" if who == "claude" else ""))
+    print(f"整體取向    {bias}　{_BIAS_HELP.get(bias, '')}")
+    print("\n類別 → 後端：")
+    reaches_qwen = False
+    for name, route in routes.items():
+        if not isinstance(route, dict):
+            continue
+        reaches_qwen = reaches_qwen or route.get("backend") == "qwen"
+        model = route.get("model") or "預設"
+        print(f"  {name:<12} → {route.get('backend', 'claude'):<7} · {model:<16}"
+              f"{route.get('description', '')}")
+    if not reaches_qwen:
+        warn("沒有任何類別會路由到 Qwen——自動模式下永遠不會用到本機模型")
+    print("\n用法：ccb route bias <balanced|local|quality|fast>")
+    print("      ccb route classifier <claude|qwen|keyword>")
+    print("      類別與關鍵字直接編輯 .ai-shared/config.json 的 routes")
+    return 0
+
+
 # ---------------------------------------------------------------- 參數定義
 
 
@@ -282,6 +432,20 @@ def _build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", help="顯示環境與同步狀態")
     sub.add_parser("tools", help="顯示本機 Qwen 目前開放的工具與權限")
+
+    p = sub.add_parser("prompt", help="管理提示詞設定檔（改變 AI 的取向）")
+    p.add_argument("action", nargs="?", default="list",
+                   choices=["list", "import", "show", "use", "off", "delete"],
+                   help="預設 list")
+    p.add_argument("target", nargs="?", default="", help="檔案路徑或設定檔名稱")
+    p.add_argument("--name", help="匯入時指定名稱（預設用檔名）")
+    p.add_argument("--builtin", help="改為匯入內建範例")
+    p.add_argument("--force", action="store_true", help="覆寫同名設定檔")
+
+    p = sub.add_parser("route", help="檢視或調整「自動」模式的路由取向")
+    p.add_argument("action", nargs="?", default="show",
+                   choices=["show", "bias", "classifier"], help="預設 show")
+    p.add_argument("value", nargs="?", default="", help="要設定的值")
 
     p = sub.add_parser("watch", help="背景輪詢自動同步（VSCode 工作流）")
     p.add_argument("-i", "--interval", type=int, default=20, metavar="秒",

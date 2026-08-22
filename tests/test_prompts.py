@@ -1,0 +1,317 @@
+"""提示詞設定檔（取向）與設定驅動的自動路由。
+
+這兩件事的共同重點是：**行為由設定決定，程式碼裡不寫死**。
+所以測試也集中在「設定寫什麼，就會發生什麼」，以及「設定寫壞時不會炸」。
+"""
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import ccb.chat.engine as engine_mod
+from ccb import prompts
+from ccb.chat.conversation import Conversation
+from ccb.chat.controller import TuiController
+from ccb.chat.engine import TurnControl, run_turn
+from ccb.chat.router import (apply_bias, build_prompt, classify,
+                             classify_by_keyword)
+from ccb.config import DEFAULTS, Project
+from ccb.initproj import apply_prompt_profile
+from tests.fake_backend import make_fake
+
+
+def _project() -> Project:
+    root = Path(tempfile.mkdtemp(prefix="ccb-prompt-"))
+    (root / ".ai-shared").mkdir()
+    return Project(root)
+
+
+# ------------------------------------------------------------ 儲存層
+
+class ProfileStoreTest(unittest.TestCase):
+    def setUp(self):
+        self.project = _project()
+
+    def test_write_read_roundtrip(self):
+        prompts.write_profile(self.project, "我的取向", "- 講重點")
+        self.assertEqual(prompts.read_profile(self.project, "我的取向"), "- 講重點")
+
+    def test_name_rejects_path_traversal(self):
+        """名稱會變成檔名，讓 ../ 進去等於可以寫到專案外。"""
+        for bad in ("../evil", "a/b", "..", "a\\b"):
+            with self.assertRaises(prompts.PromptError, msg=bad):
+                prompts.normalise_name(bad)
+
+    def test_name_rejects_empty_and_illegal(self):
+        for bad in ("", "   ", "!!!", "a" * 80):
+            with self.assertRaises(prompts.PromptError, msg=repr(bad)):
+                prompts.normalise_name(bad)
+
+    def test_name_strips_md_suffix(self):
+        self.assertEqual(prompts.normalise_name("簡潔.md"), "簡潔")
+
+    def test_size_cap_is_enforced(self):
+        """提示詞太長會稀釋重點，對本機小模型尤其明顯。"""
+        with self.assertRaises(prompts.PromptError) as ctx:
+            prompts.write_profile(self.project, "太長", "x" * (prompts.MAX_PROFILE_CHARS + 1))
+        self.assertIn("超過上限", str(ctx.exception))
+
+    def test_overwrite_needs_force(self):
+        prompts.write_profile(self.project, "a", "1")
+        with self.assertRaises(prompts.PromptError):
+            prompts.write_profile(self.project, "a", "2")
+        prompts.write_profile(self.project, "a", "2", overwrite=True)
+        self.assertEqual(prompts.read_profile(self.project, "a"), "2")
+
+    def test_import_from_file(self):
+        src = Path(tempfile.mkdtemp()) / "來源.md"
+        src.write_text("# 來源\n- 規矩", encoding="utf-8")
+        path = prompts.import_profile(self.project, src)
+        self.assertEqual(path.stem, "來源")
+        self.assertIn("規矩", prompts.read_profile(self.project, "來源"))
+
+    def test_import_rejects_missing_and_empty(self):
+        with self.assertRaises(prompts.PromptError):
+            prompts.import_profile(self.project, "/definitely/not/here.md")
+        empty = Path(tempfile.mkdtemp()) / "空.md"
+        empty.write_text("   \n", encoding="utf-8")
+        with self.assertRaises(prompts.PromptError):
+            prompts.import_profile(self.project, empty)
+
+    def test_builtins_are_usable_without_importing(self):
+        """內建範例可以直接用，不必先匯入——降低第一次嘗試的門檻。"""
+        names = [b["name"] for b in prompts.list_builtins()]
+        self.assertIn("簡潔", names)
+        self.assertTrue(prompts.read_profile(self.project, "簡潔").strip())
+
+    def test_set_active_preserves_other_config_keys(self):
+        self.project.update_config({"qwen_max_tokens": 999, "手改的": "要保留"})
+        prompts.write_profile(self.project, "x", "內容")
+        prompts.set_active(self.project, "x")
+        data = json.loads(self.project.config_file.read_text(encoding="utf-8"))
+        self.assertEqual(data["prompt_profile"], "x")
+        self.assertEqual(data["qwen_max_tokens"], 999)
+        self.assertEqual(data["手改的"], "要保留")
+
+    def test_set_active_rejects_unknown_profile(self):
+        with self.assertRaises(prompts.PromptError):
+            prompts.set_active(self.project, "不存在的取向")
+
+    def test_active_text_is_empty_when_profile_vanishes(self):
+        """設定檔被手動刪掉時只能沒有取向，絕不能讓送訊息掛掉。"""
+        prompts.write_profile(self.project, "會消失", "內容")
+        prompts.set_active(self.project, "會消失")
+        prompts.delete_profile(self.project, "會消失")
+        self.assertEqual(prompts.active_text(self.project), "")
+
+
+# ------------------------------------------------------------ 套用到記憶檔
+
+class MemoryFileInjectionTest(unittest.TestCase):
+    def setUp(self):
+        self.project = _project()
+
+    def test_block_written_and_updated_idempotently(self):
+        prompts.write_profile(self.project, "甲", "第一版")
+        prompts.set_active(self.project, "甲")
+        self.assertEqual(apply_prompt_profile(self.project, quiet=True), 2)
+        claude = (self.project.root / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertIn("<!-- ccb:prompt:begin -->", claude)
+        self.assertIn("第一版", claude)
+
+        prompts.write_profile(self.project, "甲", "第二版", overwrite=True)
+        apply_prompt_profile(self.project, quiet=True)
+        claude = (self.project.root / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertIn("第二版", claude)
+        self.assertNotIn("第一版", claude)
+        self.assertEqual(claude.count("<!-- ccb:prompt:begin -->"), 1,
+                         "重複套用不該長出第二個區塊")
+
+    def test_turning_off_clears_the_block(self):
+        prompts.write_profile(self.project, "乙", "取向內容")
+        prompts.set_active(self.project, "乙")
+        apply_prompt_profile(self.project, quiet=True)
+        prompts.set_active(self.project, None)
+        apply_prompt_profile(self.project, quiet=True)
+        claude = (self.project.root / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertNotIn("取向內容", claude)
+        self.assertNotIn("ccb:prompt", claude)
+
+    def test_clearing_does_not_create_files(self):
+        """沒有取向、也沒有記憶檔時，不該為了清空而生出空檔案。"""
+        apply_prompt_profile(self.project, quiet=True)
+        self.assertFalse((self.project.root / "CLAUDE.md").exists())
+
+    def test_handoff_block_is_untouched(self):
+        """兩個受管區塊必須各自獨立——換取向不該動到交接指示。"""
+        target = self.project.root / "CLAUDE.md"
+        target.write_text("<!-- ccb:begin -->\n交接指示\n<!-- ccb:end -->\n",
+                          encoding="utf-8")
+        prompts.write_profile(self.project, "丙", "取向")
+        prompts.set_active(self.project, "丙")
+        apply_prompt_profile(self.project, quiet=True)
+        content = target.read_text(encoding="utf-8")
+        self.assertIn("交接指示", content)
+        self.assertIn("取向", content)
+
+
+# ------------------------------------------------------------ 套用到 Qwen
+
+class QwenProfileWiringTest(unittest.TestCase):
+    def test_profile_reaches_qwen_system_prompt(self):
+        project = _project()
+        prompts.write_profile(project, "取向", "- 一律用條列")
+        prompts.set_active(project, "取向")
+        project.update_config({"qwen_system_prompt": "專案自訂補充"})
+
+        conv = Conversation.new(project.shared_dir / "chat")
+        fake = make_fake(reply="ok", session_id=None)
+        original = engine_mod.BACKEND_CLASSES
+        engine_mod.BACKEND_CLASSES = {"qwen": fake}
+        try:
+            run_turn(project, conv, project.shared_dir / "chat" / "images",
+                     "qwen", "", "問題", {}, lambda ev: None, TurnControl())
+        finally:
+            engine_mod.BACKEND_CLASSES = original
+        sent = fake.last_call["options"]["qwen"]["qwen_system_prompt"]
+        self.assertIn("一律用條列", sent)
+        self.assertIn("專案自訂補充", sent, "設定檔與 config 的自訂字串應該併存")
+        self.assertLess(sent.index("一律用條列"), sent.index("專案自訂補充"),
+                        "設定檔在前、config 補充在後")
+
+
+# ------------------------------------------------------------ 路由：設定驅動
+
+class RouterConfigTest(unittest.TestCase):
+    def setUp(self):
+        self.project = _project()
+        self.project.update_config({"router_backend": "keyword"})
+
+    def test_classifier_prompt_is_built_from_descriptions(self):
+        """改 description 就能改分類取向——這是它存在的理由。"""
+        routes = {"甲": {"backend": "claude", "model": "", "keywords": [],
+                        "description": "只處理甲類的事"},
+                  "乙": {"backend": "codex", "model": "", "keywords": [],
+                        "description": "只處理乙類的事"}}
+        text = build_prompt(routes, "測試訊息")
+        self.assertIn("- 甲：只處理甲類的事", text)
+        self.assertIn("- 乙：只處理乙類的事", text)
+        self.assertIn("甲 / 乙", text)
+        self.assertIn("測試訊息", text)
+
+    def test_new_category_needs_no_code_change(self):
+        self.project.update_config({"routes": {
+            "翻譯": {"backend": "qwen", "model": "", "description": "翻譯",
+                    "keywords": ["翻譯", "translate"]},
+            "general": {"backend": "claude", "model": "", "description": "其他",
+                        "keywords": []},
+        }})
+        result = classify(self.project, "幫我翻譯這段")
+        self.assertEqual(result["category"], "翻譯")
+        self.assertEqual(result["backend"], "qwen")
+
+    def test_keyword_order_follows_config_order(self):
+        routes = DEFAULTS["routes"]
+        self.assertEqual(classify_by_keyword(routes, "畫一張貓咪海報"), "image")
+        self.assertEqual(classify_by_keyword(routes, "用本機模型看一下"), "local")
+        self.assertEqual(classify_by_keyword(routes, "今天禮拜幾"), "general")
+
+    def test_keyword_backend_never_calls_a_model(self):
+        """router_backend=keyword 要完全離線；呼叫到 claude 就是 bug。"""
+        import ccb.chat.router as router_mod
+        called = []
+        original = router_mod._classify_by_claude
+        router_mod._classify_by_claude = lambda *a: called.append(1)
+        try:
+            classify(self.project, "隨便問")
+        finally:
+            router_mod._classify_by_claude = original
+        self.assertEqual(called, [])
+
+    def test_malformed_routes_do_not_crash(self):
+        for bad in ({"general": "不是物件"}, {}, {"x": {"backend": "不存在的後端"}}):
+            self.project.update_config({"routes": bad})
+            result = classify(self.project, "問題")
+            self.assertIn(result["backend"], ("claude", "codex", "qwen"))
+
+
+class RouteBiasTest(unittest.TestCase):
+    def setUp(self):
+        self.project = _project()
+        self.project.update_config({"router_backend": "keyword"})
+
+    def test_local_bias_sends_everything_to_qwen_except_images(self):
+        self.project.update_config({"route_bias": "local"})
+        self.assertEqual(classify(self.project, "重構這個函式")["backend"], "qwen")
+        # 生圖本機做不到，這一類不能被搶走
+        self.assertEqual(classify(self.project, "畫一張海報")["backend"], "codex")
+
+    def test_quality_and_fast_swap_models_not_backends(self):
+        self.project.update_config({"route_bias": "quality"})
+        r = classify(self.project, "今天禮拜幾")
+        self.assertEqual((r["backend"], r["model"]), ("claude", "opus"))
+        self.project.update_config({"route_bias": "fast"})
+        r = classify(self.project, "今天禮拜幾")
+        self.assertEqual((r["backend"], r["model"]), ("claude", "haiku"))
+
+    def test_bias_reason_is_visible_to_the_user(self):
+        self.project.update_config({"route_bias": "local"})
+        self.assertIn("取向 local", classify(self.project, "重構函式")["reason"])
+
+    def test_unknown_bias_is_ignored(self):
+        self.project.update_config({"route_bias": "亂寫"})
+        backend, model, note = apply_bias(self.project, "claude", "sonnet", "find_files")
+        self.assertEqual((backend, model, note), ("claude", "sonnet", ""))
+
+
+# ------------------------------------------------------------ TUI 指令
+
+class PromptCommandTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(tempfile.mkdtemp(prefix="ccb-prompt-cmd-"))
+        (root / ".ai-shared").mkdir()
+        self.ctl = TuiController(Project(root))
+
+    def notices(self):
+        return "\n".join(self.ctl.take_notices())
+
+    def test_prompt_lists_builtins_when_empty(self):
+        self.ctl.handle_input("/prompt")
+        out = self.notices()
+        self.assertIn("目前取向", out)
+        self.assertIn("簡潔", out)
+
+    def test_prompt_switch_and_off(self):
+        self.ctl.handle_input("/prompt 嚴謹")
+        self.assertIn("取向已切到「嚴謹」", self.notices())
+        self.assertEqual(prompts.active_name(self.ctl.project), "嚴謹")
+        self.ctl.handle_input("/prompt off")
+        self.assertIn("已停用", self.notices())
+        self.assertEqual(prompts.active_name(self.ctl.project), "")
+
+    def test_prompt_unknown_name_reports_cleanly(self):
+        self.ctl.handle_input("/prompt 不存在的")
+        self.assertIn("找不到", self.notices())
+
+    def test_bias_command(self):
+        self.ctl.handle_input("/bias")
+        self.assertIn("balanced", self.notices())
+        self.ctl.handle_input("/bias local")
+        self.assertIn("local", self.notices())
+        self.assertEqual(self.ctl.project.config["route_bias"], "local")
+        self.ctl.handle_input("/bias 亂寫")
+        self.assertIn("取向只能是", self.notices())
+
+    def test_route_shows_classifier_and_bias(self):
+        self.ctl.handle_input("/route")
+        out = self.notices()
+        self.assertIn("分類器", out)
+        self.assertIn("整體取向", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

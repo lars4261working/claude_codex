@@ -113,15 +113,73 @@ DEFAULTS = {
     # 設 false（或 ccb tui --no-splash）就沿用舊行為：直接載入最近的對話。
     "tui_startup": True,
 
+    # 提示詞設定檔（.ai-shared/prompts/*.md）---------------------------
+    # 空字串 = 不套用。用 `ccb prompt import <檔案>` 匯入、`ccb prompt use <名稱>`
+    # 啟用，或在對話中用 /prompt 切換。
+    # Qwen 會直接進系統提示詞（切換立刻生效）；Claude/Codex 則由
+    # `ccb prompt use` 寫進 CLAUDE.md / AGENTS.md 的 ccb:prompt 區塊，
+    # 它們**下一個新 session** 才讀得到。
+    "prompt_profile": "",
+
     # ccb chat「自動」模式的路由設定 --------------------------------
-    # 分類用的模型（快又便宜；空字串 = 交給 claude CLI 預設）
+    # 誰來做意圖分類：
+    #   "claude"  用 router_model（預設 haiku）分類，準但每則訊息都會打一次雲端
+    #   "qwen"    用本機模型分類（完全離線，但服務沒載入時會很慢，會自動退回關鍵字）
+    #   "keyword" 完全不呼叫模型，只用下面的 keywords 比對（最快、最省、完全離線）
+    "router_backend": "claude",
     "router_model": "haiku",
+
+    # 整體取向。套在路由結果之上：
+    #   "balanced" 照 routes 表（預設）
+    #   "local"    盡量用本機 Qwen（生圖除外，本機沒有這個能力）
+    #   "quality"  維持路由的後端，但一律用該後端最強的模型
+    #   "fast"     維持路由的後端，但一律用最快最省的模型
+    "route_bias": "balanced",
+
     # 意圖類別 → 後端與模型。分類器會把訊息歸到其中一個 key。
+    #   description  給分類器看的說明（改這裡就能改變分類取向）
+    #   keywords     關鍵字 fallback（分類器不可用/逾時時用；CJK 用子字串比對，
+    #                純 ASCII 用詞邊界）
+    # 想新增類別直接加一個 key 就好，分類提示詞與關鍵字表都會自動跟上。
     "routes": {
-        "find_files": {"backend": "claude", "model": "sonnet"},  # 找檔案 → Sonnet
-        "image":      {"backend": "codex",  "model": ""},        # 生圖/海報 → Codex
-        "code":       {"backend": "codex",  "model": ""},        # 寫程式/重構 → Codex
-        "general":    {"backend": "claude", "model": ""},        # 其他 → Claude 預設
+        "image": {
+            "backend": "codex", "model": "",
+            "description": "要生成或編輯圖片、海報、插圖、logo 等點陣圖",
+            "keywords": ["生圖", "生成圖", "畫一", "畫張", "畫個", "海報", "圖片",
+                         "插圖", "logo", "poster", "image", "picture", "圖示",
+                         "貼圖", "縮圖", "banner", "橫幅", "示意圖", "封面"],
+        },
+        "local": {
+            "backend": "qwen", "model": "",
+            "description": "明確要求用本機模型／離線處理，或內容敏感不想送出這台電腦",
+            "keywords": ["本機", "離線", "不要上傳", "不要外傳", "隱私", "地端",
+                         "local", "offline"],
+        },
+        "find_files": {
+            "backend": "claude", "model": "sonnet",
+            "description": "只是要尋找、搜尋、列出檔案或程式碼位置",
+            "keywords": ["找檔", "找一下", "搜尋", "在哪", "哪個檔", "哪些檔",
+                         "grep", "find file", "search", "locate", "列出",
+                         "檔案", "有哪些"],
+        },
+        "code": {
+            "backend": "codex", "model": "",
+            "description": "要寫程式、重構、修 bug、寫測試等實作工作",
+            "keywords": ["重構", "改一下", "修 bug", "修bug", "實作", "寫一個",
+                         "寫個", "函式", "寫測試", "加測試", "跑測試", "單元測試",
+                         "refactor", "implement", "fix", "debug"],
+        },
+        "general": {
+            "backend": "claude", "model": "",
+            "description": "其他一般問答、討論、規劃",
+            "keywords": [],
+        },
+    },
+
+    # 各後端在 quality / fast 取向下要用的模型（route_bias 用）
+    "bias_models": {
+        "quality": {"claude": "opus", "codex": "gpt-5.6-codex"},
+        "fast": {"claude": "haiku", "codex": "gpt-5"},
     },
 }
 
@@ -179,6 +237,28 @@ class Project:
             except (json.JSONDecodeError, OSError):
                 pass
         return {"sources": {}}
+
+    def update_config(self, patch: dict) -> dict:
+        """把 patch 併進 config.json 並存檔，回傳併後的完整內容。
+
+        只動指定的 key，其餘原樣保留——使用者手改過的東西不能被覆蓋掉。
+        原檔壞掉時視為空物件重建（總比讓設定指令整個失效好）。
+        """
+        data: dict = {}
+        if self.config_file.is_file():
+            try:
+                loaded = json.loads(self.config_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except (json.JSONDecodeError, OSError, ValueError):
+                data = {}
+        data.update(patch)
+        self.shared_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.config_file.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                       encoding="utf-8")
+        tmp.replace(self.config_file)      # 原子寫入，中途斷電不會壞檔
+        return data
 
     def save_state(self, state: dict) -> None:
         self.state_file.write_text(

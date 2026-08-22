@@ -223,9 +223,33 @@ def _cmd_scope(ctl, arg):
     ctl.add_scope(arg)
 
 
+def _cmd_prompt(ctl, arg):
+    """切換「取向」——也就是套在所有後端上的自訂提示詞設定檔。"""
+    if not arg.strip():
+        ctl.notify_many(ctl.prompt_lines())
+        return
+    ctl.set_prompt_profile(arg)
+
+
+def _cmd_bias(ctl, arg):
+    if not arg.strip():
+        from ..cli import _BIAS_HELP
+        current = ctl.project.config.get("route_bias", "balanced")
+        ctl.notify_many([f"自動路由取向：{current}",
+                         *[f"  {k:<9}{v}" for k, v in _BIAS_HELP.items()],
+                         "用 /bias <名稱> 切換"])
+        return
+    ctl.set_route_bias(arg)
+
+
 def _cmd_route(ctl, arg):
-    routes = ctl.project.config.get("routes") or {}
-    lines = ["自動模式的路由表（.ai-shared/config.json 的 routes）："]
+    cfg = ctl.project.config
+    routes = cfg.get("routes") or {}
+    who = cfg.get("router_backend", "claude")
+    lines = [f"分類器：{who}"
+             + (f"（{cfg.get('router_model')}）" if who == "claude" else "")
+             + f"　整體取向：{cfg.get('route_bias', 'balanced')}",
+             "自動模式的路由表（.ai-shared/config.json 的 routes）："]
     reaches_qwen = False
     for category, route in routes.items():
         if not isinstance(route, dict):
@@ -329,6 +353,10 @@ COMMANDS: tuple[Command, ...] = (
             "[目錄|clear]"),
     Command("/tools", "設定", "本機 Qwen 的工具層狀態", _cmd_tools),
     Command("/route", "設定", "自動模式的路由表（為什麼沒選到 Qwen）", _cmd_route),
+    Command("/prompt", "設定", "切換 AI 的取向（自訂提示詞設定檔）", _cmd_prompt,
+            "[名稱|off]"),
+    Command("/bias", "設定", "自動路由取向：balanced/local/quality/fast", _cmd_bias,
+            "[取向]"),
     Command("/mouse", "設定", "切換滑鼠滾輪（關閉才能用滑鼠框選複製）", _cmd_mouse),
     # ---- 其他
     Command("/cost", "其他", "本次工作階段的用量", _cmd_cost, "", ("/usage",)),

@@ -13,7 +13,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import ccb.chat.server as server_mod
-from ccb.chat.router import _classify_by_keyword
+from ccb.chat.router import classify_by_keyword
+from ccb.config import DEFAULTS
+
+# 關鍵字表現在來自設定（routes[*].keywords），測的是預設那一份
+DEFAULT_ROUTES = DEFAULTS["routes"]
 from tests.fake_backend import make_fake
 from tests.test_server import api, free_port, start_server, wait_idle
 
@@ -29,7 +33,7 @@ class KeywordRouterTest(unittest.TestCase):
             "今天禮拜幾": "general",
         }
         for msg, exp in cases.items():
-            self.assertEqual(_classify_by_keyword(msg), exp, msg)
+            self.assertEqual(classify_by_keyword(DEFAULT_ROUTES, msg), exp, msg)
 
 
 class AutoRouteServerTest(unittest.TestCase):

@@ -12,8 +12,11 @@ import ccb.claude_source as claude_source
 import ccb.codex_source as codex_source
 import ccb.hooks as hooks
 from ccb.chat.engine import resolve_image
-from ccb.chat.router import _classify_by_keyword, classify
-from ccb.config import Project
+from ccb.chat.router import classify, classify_by_keyword
+from ccb.config import DEFAULTS, Project
+
+# 關鍵字表現在來自設定（routes[*].keywords），測的是預設那一份
+DEFAULT_ROUTES = DEFAULTS["routes"]
 from ccb.context import Handoff
 from ccb.sync import run_sync
 
@@ -81,9 +84,9 @@ class RouterRobustTest(unittest.TestCase):
 
     def test_keyword_word_boundary(self):
         # 英文詞邊界：fix 不該在 prefix/suffix 命中、search 不該在 research 命中
-        self.assertEqual(_classify_by_keyword("explain prefix vs suffix"), "general")
-        self.assertEqual(_classify_by_keyword("what is research about"), "general")
-        self.assertEqual(_classify_by_keyword("fix this bug"), "code")
+        self.assertEqual(classify_by_keyword(DEFAULT_ROUTES, "explain prefix vs suffix"), "general")
+        self.assertEqual(classify_by_keyword(DEFAULT_ROUTES, "what is research about"), "general")
+        self.assertEqual(classify_by_keyword(DEFAULT_ROUTES, "fix this bug"), "code")
 
 
 class HooksRobustTest(unittest.TestCase):

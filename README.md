@@ -146,6 +146,8 @@ ccb sync --recent        # 重新匯入最近一個 session
 | `ccb note "文字"` | 手動寫一則交接筆記 |
 | `ccb status` | 顯示執行檔、模型、同步狀態 |
 | `ccb tools` | 顯示本機 Qwen 目前開放的工具、權限與網路設定（免開對話、免載入模型） |
+| `ccb prompt …` | 管理提示詞設定檔（改變 AI 的取向；`ccb prompt` 看完整用法） |
+| `ccb route …` | 檢視或調整「自動」模式的路由取向（`ccb route` 看完整用法） |
 | `ccb watch [-i 秒]` | 背景輪詢自動同步（VSCode 工作流） |
 | `ccb hook` | 安裝 Claude Code Stop hook（每輪自動同步） |
 | `ccb clear` | 歸檔並清空交接檔 |
@@ -237,6 +239,27 @@ ccb sync --recent        # 重新匯入最近一個 session
 > 渲染方式，以及斜線指令的補全/建議機制，見
 > [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#斜線指令與對話壓縮)。
 
+## 提示詞設定檔與自動路由設定
+
+改變 AI 取向（`ccb prompt`）與自動模式的路由（`ccb route`）都由
+`.ai-shared/config.json` 控制：
+
+| 設定名 | 預設值 | 說明 |
+|---|---|---|
+| `prompt_profile` | `""` | 目前套用的提示詞設定檔名稱（空字串＝不套用）。Qwen 下一則就生效；Claude/Codex 要等下一個新 session |
+| `router_backend` | `"claude"` | 自動模式的意圖分類器：`claude`（準，每則都打一次雲端）/ `qwen`（離線，僅本機服務已載入時用，否則退回關鍵字）/ `keyword`（不呼叫模型，最快最省、完全離線） |
+| `router_model` | `"haiku"` | `router_backend` 為 `claude` 時使用的分類模型 |
+| `route_bias` | `"balanced"` | 套在路由結果之上的整體取向：`balanced`（照 routes 表）/ `local`（盡量用 Qwen，生圖除外）/ `quality`（維持後端但換最強模型）/ `fast`（維持後端但換最省模型） |
+| `routes` | 5 個預設類別 | 意圖類別 → `{backend, model, description, keywords}`；`description` 給分類器看（改它就改變分類取向），`keywords` 是分類器不可用時的 fallback；新增類別只要加一個 key |
+| `bias_models` | `{quality:{…}, fast:{…}}` | `route_bias` 為 `quality`/`fast` 時，Claude/Codex 各自要換成哪個模型（Qwen 無此設定，取向不影響它用的模型） |
+
+> 完整指令、內建範例與情境範例（例如「所有 AI 回答都簡短一點」「盡量用
+> 本機模型省 Max 額度」）見
+> [docs/USAGE.md](docs/USAGE.md#自訂-ai-取向提示詞設定檔)；`build_prompt()`
+> 怎麼從 `description` 組出分類提示詞、`apply_bias()` 怎麼套用
+> `route_bias`，以及提示詞設定檔在三個後端各走哪條路徑，見
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
 ## 專案結構
 
 ```
@@ -244,6 +267,7 @@ claude_codex/
 ├── bin/ccb                  # 執行檔入口
 ├── ccb/                     # Python 套件（模組化，每檔一個職責）
 │   ├── config.py            #   路徑與設定
+│   ├── prompts.py           #   提示詞設定檔（.ai-shared/prompts/*.md）存取層
 │   ├── util.py              #   終端輸出小工具
 │   ├── markers.py           #   chat 交接前言標記（同步時濾除）
 │   ├── agent/               #   本機 Qwen 的代理層（工具、沙箱、迴圈）
@@ -257,7 +281,7 @@ claude_codex/
 │   │   ├── conversation.py  #     對話狀態、水位線、交接前言、持久化
 │   │   ├── compact.py       #     對話摘要與壓縮（/compact、/recap）
 │   │   ├── backends.py      #     Claude / Codex CLI 與本機 Qwen MLX adapter
-│   │   ├── router.py        #     自動模式意圖分類（Haiku + 關鍵字 fallback）
+│   │   ├── router.py        #     自動模式意圖分類（設定驅動：routes/router_backend/route_bias）
 │   │   ├── engine.py        #     回合引擎（chat/tui 共用：路由→交接→串流→生圖）
 │   │   ├── server.py        #     網頁前端：HTTP + SSE + 圖片服務
 │   │   ├── controller.py    #     終端前端核心（可測試，無 curses）
@@ -277,6 +301,7 @@ claude_codex/
 │   └── cli.py               #   指令分派
 ├── tests/                   # 測試套件（unittest，零模型呼叫）
 ├── templates/               # 注入 CLAUDE.md / AGENTS.md 的模板
+│   └── prompts/             #   內建提示詞設定檔範例（簡潔／教學／嚴謹／離線優先）
 ├── docs/
 │   ├── ARCHITECTURE.md      # 架構與設計決策
 │   └── USAGE.md             # 詳細使用手冊與 FAQ

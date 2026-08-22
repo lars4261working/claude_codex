@@ -369,13 +369,24 @@ class ContextRouteTest(unittest.TestCase):
         ctl.handle_input("/context")
         self.assertTrue(ctl.notices)
 
-    def test_route_warns_when_no_category_reaches_qwen(self):
-        """使用者踩到的坑：預設路由表沒有任何類別會選到 Qwen，
-        auto 模式下手動切了也白切——/route 必須把這件事講清楚。"""
+    def test_route_warns_only_when_no_category_reaches_qwen(self):
+        """使用者踩過的坑：路由表若沒有任何類別會選到 Qwen，
+        auto 模式下手動切了也白切——/route 必須把這件事講清楚。
+
+        預設值現在含 local→qwen，所以預設**不該**警告；
+        把 routes 換成沒有 qwen 的版本才該警告。
+        """
+        import json
         ctl = make_controller()
         ctl.handle_input("/route")
-        joined = "\n".join(ctl.notices)
-        self.assertIn("沒有任何類別會路由到 Qwen", joined)
+        self.assertNotIn("沒有任何類別會路由到 Qwen", "\n".join(ctl.notices))
+
+        ctl.notices.clear()
+        (ctl.project.shared_dir / "config.json").write_text(json.dumps(
+            {"routes": {"general": {"backend": "claude", "model": ""}}},
+            ensure_ascii=False), encoding="utf-8")
+        ctl.handle_input("/route")
+        self.assertIn("沒有任何類別會路由到 Qwen", "\n".join(ctl.notices))
 
 
 if __name__ == "__main__":

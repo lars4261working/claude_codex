@@ -151,6 +151,14 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
         if extra:      # /scope 加的臨時唯讀範圍，疊在 config 的設定之上
             backend_options["qwen"]["qwen_extra_roots"] = (
                 list(backend_options["qwen"].get("qwen_extra_roots") or []) + list(extra))
+        # 提示詞設定檔（.ai-shared/prompts/）併進系統提示詞的自訂區。
+        # Qwen 每回合重組系統提示詞，所以 /prompt 切換是立刻生效的。
+        from ..prompts import active_text
+        profile = active_text(project)
+        if profile:
+            inline = str(backend_options["qwen"].get("qwen_system_prompt") or "").strip()
+            backend_options["qwen"]["qwen_system_prompt"] = (
+                profile + ("\n\n" + inline if inline else ""))
         backend_options["qwen"]["history"] = qwen_history
         backend_options["qwen"]["history_has_other_ai"] = qwen_mixed
     result = backend.run(

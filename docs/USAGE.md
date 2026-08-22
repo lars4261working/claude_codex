@@ -4,6 +4,8 @@
 
 - [安裝與初始化](#安裝與初始化)
 - [統一對話介面 ccb chat](#統一對話介面-ccb-chat)
+- [自訂 AI 取向（提示詞設定檔）](#自訂-ai-取向提示詞設定檔)
+- [調整自動路由](#調整自動路由)
 - [三種工作流](#三種工作流)
 - [模型切換](#模型切換)
 - [情境範例](#情境範例)
@@ -73,19 +75,22 @@ ccb chat --no-browser
 
 ### 自動模式（免自己選後端）
 
-輸入框上方選「**自動**」(預設),就不必每則手動選後端+模型。系統會先用
-便宜模型(預設 Claude Haiku,花極少額度)判斷你這句話的意圖,再自動路由:
+輸入框上方選「**自動**」(預設),就不必每則手動選後端+模型。系統會先判斷
+你這句話的意圖(預設用 Claude Haiku 分類,花極少額度),再自動路由:
 
 | 意圖 | 路由到 | 例子 |
 |---|---|---|
 | 找檔案/搜尋 | **Claude Sonnet** | 「server.py 在哪」「列出所有測試檔」 |
 | 生圖/海報 | **Codex** | 「畫一張貓咪海報」「生成一個 logo」 |
 | 寫程式/重構 | **Codex** | 「重構這個函式」「修這個 bug」 |
+| 本機/離線/隱私 | **Qwen（本機）** | 「這份不要外傳,用本機模型看」「離線處理就好」 |
 | 其他問答 | Claude 預設 | 「解釋一下這個專案」 |
 
 每則訊息上方會顯示 `🧭 自動路由 → Codex（模型分類 → image）`,讓你知道它判斷成什麼。
-分類器若逾時/不可用,會退回關鍵字判斷,絕不卡住。規則可在
-`.ai-shared/config.json` 的 `routes` 自訂(見下)。
+分類器若逾時/不可用,會退回關鍵字判斷,絕不卡住。
+
+想新增/調整分類、換分類器、或整體偏好用本機模型,見下一節
+[調整自動路由](#調整自動路由)。
 
 ### AI 生圖(走 Codex)
 
@@ -341,6 +346,8 @@ skill 選單只在 `/claude` 或 `/codex` 模式有內容（auto 模式請先切
 | `/scope` | `[目錄\|clear]` | | 把專案外的目錄加進 Qwen 唯讀範圍 |
 | `/tools` | | | 本機 Qwen 的工具層狀態 |
 | `/route` | | | 自動模式的路由表（為什麼沒選到 Qwen） |
+| `/prompt` | `[名稱\|off]` | | 切換 AI 的取向（自訂提示詞設定檔） |
+| `/bias` | `[取向]` | | 自動路由取向：balanced/local/quality/fast |
 | `/mouse` | | | 切換滑鼠滾輪（關閉才能用滑鼠框選複製） |
 
 #### 其他
@@ -419,6 +426,186 @@ Qwen 的 MLX HTTP 後端是 stateless，所以它每回合都重帶受上限保�
   工具活動會以 ⚙ 小字顯示。Qwen 的工具權限與範圍受 `qwen_permission` 限制，
   詳見上方「Qwen 工具層怎麼用」。
 - 一次處理一則訊息；上一則還在跑時要先按「停止」或等它完成。
+
+---
+
+## 自訂 AI 取向（提示詞設定檔）
+
+「取向」是疊加在後端本身之上的自訂指示——例如要求所有回答都簡短一點，
+或凡事先講為什麼再講怎麼做。存成 `.ai-shared/prompts/*.md`，一份檔案就是
+一種取向，可以備好幾份隨時切換，而不是把長長一段指示塞進 `config.json`
+的字串裡（那樣沒辦法版控、也難改）。
+
+```bash
+ccb prompt                          # 列出目前啟用的取向、專案內的設定檔、內建範例
+ccb prompt import <檔案> [--name X] [--force]
+                                     # 從檔案匯入一份，--force 允許覆寫同名
+ccb prompt import --builtin <名稱>  # 直接複製一份內建範例進專案
+ccb prompt show [名稱]              # 印出內容；不給名稱＝印目前啟用的那份
+ccb prompt use <名稱>               # 啟用
+ccb prompt use off                  # 停用，回到各後端的預設行為
+ccb prompt delete <名稱>            # 刪除
+```
+
+對話中則用 `/prompt`（不帶參數列清單、`/prompt <名稱>` 切換、
+`/prompt off` 停用）。
+
+### 內建範例
+
+`templates/prompts/` 附了四份現成的取向，`ccb prompt import --builtin <名稱>`
+即可直接用：
+
+| 名稱 | 取向 |
+|---|---|
+| `簡潔` | 先結論後理由、不寒暄、程式碼直接給，不為了顯得完整硬湊條列 |
+| `教學` | 先講「為什麼」再講「怎麼做」，把取捨講出來，陌生名詞第一次出現就解釋 |
+| `嚴謹` | 講程式碼行為前一定先去讀那段程式碼，位置一律附 `檔案路徑:行號`，沒驗證過的事明講是推測 |
+| `離線優先` | 內容不離開這台電腦，能本機處理就不送雲端，要連網先問過你 |
+
+### 三個後端的生效時機不一樣（最重要的一點）
+
+| 後端 | 套用方式 | 生效時機 |
+|---|---|---|
+| **Qwen** | 併進每回合重組的系統提示詞 | **切換後下一則訊息就生效** |
+| **Claude** | 寫進 `CLAUDE.md` 的 `<!-- ccb:prompt:begin -->` 受管區塊 | 它**下一個新 session** 才讀得到 |
+| **Codex** | 寫進 `AGENTS.md` 的同名區塊 | 同上 |
+
+原因：Claude/Codex 的 harness 在它們自己的 CLI 裡，ccb 沒有插手其系統提示詞
+的管道；`CLAUDE.md` / `AGENTS.md` 正是官方設計給「專案層指示」的地方，所以
+ccb 選擇走這條路——代價是已經開著的 Claude/Codex 對話讀不到剛切換的取向，
+要等它們開一個新 session（例如重開 `ccb claude`，或 `ccb chat` 裡這個對話
+下一次切到 Claude/Codex 時剛好要開新 session）才會套用。Qwen 沒有這個限制，
+因為系統提示詞是 ccb 自己組的、每回合重送。
+
+`ccb prompt use` 與對話中的 `/prompt` 執行時都會即時印出這個提醒。
+
+### 字元上限：20,000
+
+匯入時若超過 20,000 字元會被拒絕。取向不是越長越好——塞太多會稀釋真正
+重要的指示，對本機小模型（Qwen）尤其明顯：一大段自訂提示詞會擠壓它本來就
+有限的注意力，效果反而比精簡的版本差。
+
+### 名稱規則
+
+只能用中英文、數字、底線、空白、點與減號，不能含 `/` 或 `\`（路徑分隔符號），
+長度上限 59 字。副檔名 `.md` 可寫可不寫，`ccb prompt import` 會自動處理。
+
+### 情境範例：我想要所有 AI 回答都簡短一點
+
+```bash
+ccb prompt import --builtin 簡潔
+ccb prompt use 簡潔
+```
+
+Qwen 下一句就會變簡潔；Claude/Codex 則要等它們下次開新 session 才會套用。
+也可以先 `ccb prompt show 簡潔` 看內容，或複製一份改成自己的用詞，用
+`ccb prompt import 我的版本.md --name 我的簡潔` 存成另一份取向。
+
+---
+
+## 調整自動路由
+
+自動模式的路由完全由 `.ai-shared/config.json` 的設定決定，不寫死在程式碼裡：
+
+```jsonc
+"routes": {
+  "image": {
+    "backend": "codex", "model": "",
+    "description": "要生成或編輯圖片、海報、插圖、logo 等點陣圖",
+    "keywords": ["生圖", "海報", "logo", "image", "…"]
+  },
+  "local": {
+    "backend": "qwen", "model": "",
+    "description": "明確要求用本機模型／離線處理，或內容敏感不想送出這台電腦",
+    "keywords": ["本機", "離線", "隱私", "local", "offline", "…"]
+  },
+  …
+}
+```
+
+- **`description`**：給分類器看的說明——分類器不是照關鍵字比對，而是把每個
+  類別的 `description` 組成一段「你是意圖分類器，把訊息歸到下列類別」的
+  提示詞（`router.py` 的 `build_prompt()`）。**改 description 就是改分類
+  取向**，不用碰程式碼。
+- **`keywords`**：分類器不可用時（逾時、找不到執行檔、`router_backend` 設成
+  `keyword`）的 fallback，逐一比對訊息內容；CJK 關鍵字用子字串比對，純
+  ASCII 用詞邊界（避免 `fix` 命中 `prefix` 這種誤判）。
+- **新增類別只要在 `routes` 加一個 key**——分類提示詞（給分類器看的）與
+  關鍵字表（fallback 用的）都會自動跟上，不必分別去改兩個地方。
+
+### 預設的五個類別
+
+| 類別 | 後端 | 例子 |
+|---|---|---|
+| `find_files` | Claude Sonnet | 「server.py 在哪」「列出所有測試檔」 |
+| `image` | Codex | 「畫一張貓咪海報」「生成一個 logo」 |
+| `code` | Codex | 「重構這個函式」「修這個 bug」 |
+| `local` | **Qwen（本機）** | 「這份不要外傳」「離線處理就好」「隱私內容」 |
+| `general` | Claude 預設 | 其餘一般問答 |
+
+`local` 是新加的類別——在它之前，預設的 `routes` 表沒有任何一類會選到
+Qwen，自動模式實際上永遠只會用到 Claude/Codex；現在說「本機」「離線」
+「隱私」等字眼會被分類到 `local`，自動模式才真的會用到本機模型。
+
+### 誰來分類：`router_backend`
+
+```bash
+ccb route classifier claude    # 準，但每則訊息都會打一次雲端（用 router_model，預設 haiku）
+ccb route classifier qwen      # 離線；只在本機 Qwen 服務已經載入時才用，沒載入自動退回關鍵字
+ccb route classifier keyword   # 完全不呼叫模型，只用 keywords 比對——最快、最省、完全離線
+```
+
+`qwen` 這個選項不會為了分類另外去載入 52 GB 權重（那要等好幾分鐘，得不
+償失）——服務沒載入時直接退回關鍵字比對，跟 `keyword` 一樣快。
+
+### 整體取向：`route_bias`
+
+在 `routes` 表選出的結果之上再套一層偏好：
+
+```bash
+ccb route bias balanced   # 照 routes 表（預設）
+ccb route bias local      # 盡量用本機 Qwen（生圖除外——本機做不到）
+ccb route bias quality    # 維持 routes 表選的後端，但一律換該後端最強的模型
+ccb route bias fast       # 維持 routes 表選的後端，但一律換最快最省的模型
+```
+
+`quality` / `fast` 換哪個模型由 `bias_models` 決定：
+
+```jsonc
+"bias_models": {
+  "quality": { "claude": "opus",  "codex": "gpt-5.6-codex" },
+  "fast":    { "claude": "haiku", "codex": "gpt-5" }
+}
+```
+
+只列了 `claude` / `codex`——Qwen 沒有「更強/更省」的模型可切（本機只有
+`qwen_model_path` 指定的那一份權重），所以 `quality` / `fast` 對路由到
+Qwen 的類別沒有作用，仍然用原本設定的模型。
+
+### 對話中查看與調整
+
+```
+/route              # 看目前分類器、整體取向、路由表（哪一類去哪個後端）
+/bias                # 看目前 route_bias 與四個選項的說明
+/bias local          # 切換
+```
+
+`route_bias` 只在自動模式下才有作用；不是自動模式時 `/bias` 仍會存檔，
+但要先 `/auto` 才會實際用到。
+
+### 情境範例：我想要盡量都用本機模型省 Max 額度
+
+```bash
+ccb route bias local
+```
+
+（對話中等效：`/auto` 切到自動模式後 `/bias local`。）
+
+之後除了「生圖」這個類別（本機做不到，仍會用 Codex）以外，其餘所有訊息都會
+被改路由到 Qwen——不管原本 `routes` 表把它分到哪一類。第一句仍需要載入
+約 54 GB 權重，會比之後慢一些；服務會在 ccb 開著期間常駐。想確認實際會不會
+用到本機模型，`ccb route` 或對話中 `/route` 都會列出目前的路由表，沒有任何
+類別會到 Qwen 時會主動提醒。
 
 ---
 
@@ -523,6 +710,8 @@ ccb sync [--recent [N]] [--quiet]
 ccb note "文字"              寫一則手動交接筆記
 ccb status                   環境檢查 + 同步狀態
 ccb tools                    顯示本機 Qwen 目前開放的工具、權限與網路設定
+ccb prompt …                 管理提示詞設定檔（改變 AI 的取向；用法見 ccb prompt）
+ccb route  …                 檢視或調整「自動」模式的路由取向（用法見 ccb route）
 ccb watch [-i 秒]            輪詢自動同步（預設 20 秒）
 ccb hook                     安裝 Claude Code Stop hook
 ccb clear                    歸檔並清空交接檔
@@ -561,12 +750,32 @@ ccb --version / --help
   "max_handoff_kb": 64,      // 交接檔輪替門檻
   "keep_recent_kb": 32,      // 輪替後保留量
 
-  "router_model": "haiku",   // 自動模式分類用的模型（快又便宜）
-  "routes": {                // 意圖類別 → 後端與模型（可自訂）
-    "find_files": { "backend": "claude", "model": "sonnet" },
-    "image":      { "backend": "codex",  "model": "" },
-    "code":       { "backend": "codex",  "model": "" },
-    "general":    { "backend": "claude", "model": "" }
+  // 提示詞設定檔（.ai-shared/prompts/*.md，改變 AI 取向；見「自訂 AI 取向」一節）
+  "prompt_profile": "",       // 目前啟用的取向名稱；空字串 = 不套用
+
+  // 自動模式的路由（見「調整自動路由」一節）
+  "router_backend": "claude", // 分類器：claude（準）/ qwen（離線，服務未載入時退回關鍵字）/ keyword（不呼叫模型）
+  "router_model": "haiku",    // router_backend 為 claude 時使用的分類模型
+  "route_bias": "balanced",   // balanced / local（盡量用 Qwen，生圖除外）/ quality（換最強模型）/ fast（換最省模型）
+  "routes": {                 // 意圖類別 → {backend, model, description, keywords}；新增類別直接加一個 key
+    "image":      { "backend": "codex", "model": "",
+                     "description": "要生成或編輯圖片、海報、插圖、logo 等點陣圖",
+                     "keywords": ["生圖", "海報", "logo", "image", "…"] },
+    "local":      { "backend": "qwen",  "model": "",
+                     "description": "明確要求用本機模型／離線處理，或內容敏感不想送出這台電腦",
+                     "keywords": ["本機", "離線", "隱私", "local", "offline"] },
+    "find_files": { "backend": "claude", "model": "sonnet",
+                     "description": "只是要尋找、搜尋、列出檔案或程式碼位置",
+                     "keywords": ["找檔", "搜尋", "在哪", "grep", "find file"] },
+    "code":       { "backend": "codex", "model": "",
+                     "description": "要寫程式、重構、修 bug、寫測試等實作工作",
+                     "keywords": ["重構", "修 bug", "實作", "refactor", "implement"] },
+    "general":    { "backend": "claude", "model": "",
+                     "description": "其他一般問答、討論、規劃", "keywords": [] }
+  },
+  "bias_models": {             // route_bias 為 quality/fast 時，各後端要用的模型（Qwen 無此設定）
+    "quality": { "claude": "opus",  "codex": "gpt-5.6-codex" },
+    "fast":    { "claude": "haiku", "codex": "gpt-5" }
   },
 
   // chat/tui 的預設權限（貼近原生「能在這個資料夾裡做事」）

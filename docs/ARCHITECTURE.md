@@ -144,10 +144,11 @@ TUI 切換流的交接單位是「整個 session」；統一對話介面把交�
   開了工具層後真正防止無界生成的是 `qwen_max_iterations` 與
   `qwen_turn_timeout`（見「本機 Qwen 的代理層」一節），`qwen_max_tokens`
   只約束單次呼叫的長度。
-- **自動路由**（`router.py`）：後端選「自動」時，先用便宜模型（Haiku）把訊息
-  分類成 `find_files / image / code / general`，再依 `config.json` 的 `routes`
-  對應到後端+模型（找檔案→Sonnet、生圖/寫程式→Codex…）。分類器逾時/失敗
-  自動退回關鍵字判斷，永不卡住。
+- **自動路由**（`router.py`）：後端選「自動」時，依 `router_backend` 用
+  claude/qwen/keyword 其中一種方式判斷訊息意圖，再依 `route_bias` 套一層
+  整體偏好，才決定實際的後端＋模型。類別、分類提示詞、關鍵字表全部由
+  `config.json` 的 `routes` 生成，不寫死在程式碼裡——細節見「設定驅動的
+  路由與提示詞設定檔」一節。分類器逾時/失敗自動退回關鍵字判斷，永不卡住。
 - **AI 生圖**：生圖訊息路由到 Codex，它用內建 imagegen 技能（走 Max plan、
   免 API key）產出點陣圖到 `~/.codex/generated_images/`。`backends.py` 以
   mtime 掃出「這回合的新圖」（chat 單工，時間窗即可唯一對應），server 複製到
@@ -406,6 +407,78 @@ user 訊息。
 （`parse_tool_calls_from_text()`），同時處理上述 XML 格式與
 `<tool_call>{"name":...,"arguments":{...}}</tool_call>` 的 JSON 格式，
 換模型或換推論後端時不會整組壞掉。
+
+## 設定驅動的路由與提示詞設定檔
+
+`router.py`（自動路由）與 `prompts.py`（提示詞設定檔）都刻意做成「行為
+由 `.ai-shared/config.json` / `.ai-shared/prompts/*.md` 決定，程式碼裡不
+寫死類別或文案」，理由跟其他設定驅動的模組（`commands.py` 的 `COMMANDS`
+註冊表）一樣：新增一種取向或一個路由類別不該要求改程式碼。
+
+### 分類提示詞由 routes 的 description 組成
+
+`_routes(project)` 把 `config.json` 的 `routes` 讀成
+`{name: {backend, model, description, keywords}}`（壞掉的項目直接略過，
+全壞才給一個保底的 `general`）。`build_prompt(routes, message)` 逐一把
+`- {name}：{description}` 接起來，包進固定的頭尾（「你是一個意圖分類器
+…」／「只回覆一個代號（…）：」），組成送給分類器的完整提示詞——這是
+`_classify_by_claude()` 與 `_classify_by_qwen()` 共用的同一個函式，兩個
+分類器看到的類別說明永遠一致。**改某個類別的 `description` 就是改分類
+取向，不用碰 `router.py`**；新增類別也只要在 `routes` 加一個 key，
+`build_prompt()` 與 `classify_by_keyword()` 的關鍵字表都會自動涵蓋。
+
+### classify() 的分派與 apply_bias() 的疊加
+
+```
+classify(project, message)
+   │
+   ├─ router_backend == "claude" → _classify_by_claude()（呼叫 claude -p --model <router_model>）
+   ├─ router_backend == "qwen"   → _classify_by_qwen()（先探測本機服務是否已載入，
+   │                                未載入直接回 None，不為了分類另外去載 52 GB 權重）
+   ├─ router_backend == "codex"  → 目前無實作（codex 沒有便宜的一次性分類模式），直接 None
+   └─ 以上任何一個回傳 None（逾時/找不到執行檔/服務未載入）
+         → classify_by_keyword()：逐一比對每個類別的 keywords，CJK 用子字串、
+           純 ASCII 用詞邊界（`(?<![a-z])word(?![a-z])`，避免 fix 命中 prefix）
+
+routes[category] 選出 (backend, model) 之後
+   └─ apply_bias(project, backend, model, category) 依 route_bias 再調整一次：
+        "balanced" → 原樣返回
+        "local"    → 一律改成 backend="qwen"（category=="image" 或本來就是 qwen 時不動——
+                      生圖本機做不到，這一類不能被搶走）
+        "quality"/"fast" → 查 bias_models[bias][backend]，有值就換成該模型；
+                      Qwen 沒有對應項目，所以這兩種取向不影響 Qwen 用的模型
+```
+
+`classify()` 永不拋例外（分類失敗絕不能拖垮送訊息），回傳
+`{"backend", "model", "category", "reason"}`；`reason` 會標出這次是
+「模型分類」「本機分類」還是「關鍵字」判斷、以及是否套用了 bias（例如
+「模型分類 → image（取向 local → 改用本機 Qwen）」；`local` 遇到
+`image` 例外時 backend 不變，`reason` 也就不會附註 bias，因為
+`apply_bias()` 這時回傳的說明文字是空字串）。
+
+### 提示詞設定檔在三個後端各走哪條路徑
+
+`prompts.py` 是純儲存層（讀寫 `.ai-shared/prompts/*.md`，`MAX_PROFILE_CHARS`
+= 20,000，`normalise_name()` 擋路徑分隔符號，`read_profile()` 找不到專案內
+的檔案會 fallback 到 `templates/prompts/` 的內建範例），本身不管怎麼套用
+到後端；套用邏輯分兩條路：
+
+- **Qwen**：`engine.run_turn()` 組 `backend_options["qwen"]` 時呼叫
+  `prompts.active_text(project)`，把目前啟用的取向文字接在
+  `qwen_system_prompt` 前面（`profile + "\n\n" + 原本的 qwen_system_prompt`）。
+  每回合都重新組一次，所以 `/prompt` 切換**下一則訊息就生效**，不需要
+  重開任何東西。
+- **Claude / Codex**：`initproj.apply_prompt_profile()` 把
+  `prompts.active_text(project)` 寫進 `CLAUDE.md` / `AGENTS.md` 的
+  `<!-- ccb:prompt:begin/end -->` 受管區塊（`_replace_block()`，跟交接
+  用的 `<!-- ccb:begin/end -->` 是分開的兩個區塊，換取向不會動到交接
+  指示，反之亦然）。這兩個 CLI 的系統提示詞組裝在它們自己的 harness 裡，
+  ccb 沒有插手的管道；`CLAUDE.md` / `AGENTS.md` 正是官方設計給「專案層
+  指示」的地方，所以借道於此——代價是**已經在跑的 session 讀不到**，要
+  等 Claude/Codex 下一次開新 session 才會讀進去。`apply_prompt_profile()`
+  在 `ccb prompt use` / `ccb prompt off` / `ccb prompt delete`（`cli.py`）、
+  `/prompt`（`controller.set_prompt_profile()`）、以及 `ccb init` 時都會
+  呼叫；取向為空字串時 `_replace_block()` 會把區塊整個移除，不留空殼。
 
 ## 設計決策記錄
 

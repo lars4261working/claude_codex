@@ -235,6 +235,58 @@ class TuiController:
         self.pending = None
         return text
 
+    def prompt_lines(self) -> list[str]:
+        """/prompt 不帶參數時的清單。"""
+        from .. import prompts
+        active = prompts.active_name(self.project)
+        lines = [f"目前取向：{active or '（無，使用各後端預設）'}",
+                 f"存放位置：{prompts.prompts_dir(self.project)}"]
+        mine = prompts.list_profiles(self.project)
+        if mine:
+            lines.append("專案內：")
+            lines += [f"  {'●' if m['name'] == active else ' '} {m['name']}"
+                      f"（{m['chars']} 字元）{m['title']}" for m in mine]
+        builtins = prompts.list_builtins()
+        if builtins:
+            lines.append("內建範例（終端機執行 ccb prompt import --builtin 名稱）：")
+            lines += [f"    {b['name']}　{b['title']}" for b in builtins]
+        lines.append("用 /prompt <名稱> 切換、/prompt off 停用")
+        return lines
+
+    def set_prompt_profile(self, name: str) -> None:
+        """切換取向。Qwen 立刻生效；Claude/Codex 要等它們下一個新 session。"""
+        from .. import prompts
+        from ..initproj import apply_prompt_profile
+        wanted = "" if name.strip().lower() in ("off", "none", "無", "停用") else name.strip()
+        try:
+            applied = prompts.set_active(self.project, wanted or None)
+        except prompts.PromptError as exc:
+            self.notify(str(exc))
+            return
+        try:
+            apply_prompt_profile(self.project, quiet=True)
+        except OSError as exc:
+            self.notify(f"記憶檔更新失敗：{exc}")
+        if applied:
+            self.notify(f"取向已切到「{applied}」——Qwen 下一則就生效；"
+                        f"Claude／Codex 要等它們開新 session 才讀得到")
+        else:
+            self.notify("已停用取向設定，回到各後端的預設行為")
+
+    def set_route_bias(self, value: str) -> None:
+        from ..cli import _BIAS_HELP
+        value = value.strip().lower()
+        if value not in _BIAS_HELP:
+            self.notify(f"取向只能是：{'、'.join(_BIAS_HELP)}")
+            return
+        try:
+            self.project.update_config({"route_bias": value})
+        except OSError as exc:
+            self.notify(f"寫入設定失敗：{exc}")
+            return
+        self.notify(f"自動路由取向：{value}（{_BIAS_HELP[value]}）"
+                    + ("" if self.mode == "auto" else "；目前不是自動模式，先 /auto 才會用到"))
+
     def scope_list(self) -> list[str]:
         """目前生效的額外唯讀範圍（config 設定的 ＋ /scope 臨時加的）。"""
         configured = [str(x) for x in (self.project.config.get("qwen_extra_roots") or [])
@@ -326,6 +378,7 @@ class TuiController:
         return lines
 
     def status_lines(self) -> list[str]:
+        from .. import prompts
         from ..launcher import find_claude, find_codex
         cfg = self.project.config
         stats = compact_mod.context_stats(self.conv)
@@ -335,6 +388,9 @@ class TuiController:
             f"（{stats['messages']} 則、約 {stats['approx_tokens']:,} tokens）",
             f"目前後端：{self.mode_label()}"
             + (f" · {self.model}" if self.model else ""),
+            f"取向：{prompts.active_name(self.project) or '（無）'}"
+            f"　路由偏好：{cfg.get('route_bias', 'balanced')}"
+            f"　分類器：{cfg.get('router_backend', 'claude')}",
             f"claude 執行檔：{find_claude() or '（找不到）'}",
             f"codex 執行檔：{find_codex() or '（找不到）'}",
             f"Qwen 模型：{cfg.get('qwen_model_path')}",
@@ -448,6 +504,14 @@ class TuiController:
                          f"（{latest['count']} 則 · {_fmt_ago(latest['updated'])}）")
         else:
             lines.append("💬 對話    （還沒有任何對話）")
+
+        from .. import prompts
+        profile = prompts.active_name(self.project)
+        bias = cfg.get("route_bias", "balanced")
+        taste = f"🎚 取向    {profile or '（無自訂提示詞）'}"
+        if self.mode == "auto" and bias not in ("", "balanced"):
+            taste += f"　路由偏好 {bias}"
+        lines.append(_clip_w(taste, 74))
 
         scopes = self.scope_list()
         if scopes:
