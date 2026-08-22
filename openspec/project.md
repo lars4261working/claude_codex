@@ -63,7 +63,14 @@ Qwen 拿到的是**真正的 role 訊息陣列**，由 `conversation.build_messa
    使用者輪次；若把工具結果標成 `role="user"`，Qwen3 會清掉先前的思考內容，多步推理斷掉。
    這是 R-C2 與 R-H5 的唯一理由。
 
-5. **mlx_lm 串流時 `tool_calls` 是完整物件、不是分片。**
+5. **送進去的 `tool_calls.arguments` 要是 JSON 字串，收回來的也是。**
+   `server.py` 的 `process_message_content()`（146-150 行）對每個進來的 tool_call 做
+   `func["arguments"] = json.loads(args)`——所以 HTTP body 必須放字串，dict 會讓它
+   拋 TypeError 並回 404。**注意這跟 chat template 需要 dict 並不衝突：轉換是 mlx_lm 做的。**
+   踩過一次：先前用 `apply_chat_template()` 驗協定，驗的是轉換之後那一層，
+   所以驗過了還是炸。驗協定要驗進入點。
+
+6. **mlx_lm 串流時 `tool_calls` 是完整物件、不是分片。**
    `server.py` 的 `generate_response()` 把 `tool_formatter(tool_calls)` 整包放進
    `choices[0].delta.tool_calls`，`arguments` 已經是 JSON 字串。不需要像 OpenAI 那樣做
    增量拼接（但 `client.py` 仍然容忍分片，換後端時不會壞）。

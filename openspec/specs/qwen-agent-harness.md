@@ -43,16 +43,33 @@
 ## R-H5 · 回填格式（不可更動）
 
 ```python
-# assistant：arguments 必須是 dict，不是 JSON 字串
+# assistant：arguments 必須是 JSON 「字串」（OpenAI 標準），不是 dict
 {"role": "assistant", "content": "…",
  "tool_calls": [{"type": "function", "id": "…",
-                 "function": {"name": "…", "arguments": {"path": "a.txt"}}}]}
+                 "function": {"name": "…", "arguments": "{\"path\": \"a.txt\"}"}}]}
 # 工具結果：role 必須是 "tool"
 {"role": "tool", "name": "…", "tool_call_id": "…", "content": "…"}
 ```
 
-**理由 A（arguments 必須是 dict）**：Qwen3.8 的 chat template 對它做
-`{%- for args_name, args_value in tool_call.arguments|items %}`，傳字串會直接把模板炸掉。
+**理由 A（arguments 必須是 JSON 字串）**：這裡有兩層，各要不同型別，很容易搞混：
+
+```
+HTTP 請求  ──字串──▶  mlx_lm server.py:146-150 自己 json.loads()
+                             │
+                             └──dict──▶  Qwen3 chat template 的
+                                         `tool_call.arguments|items`
+```
+
+模板確實需要 dict，但**轉換是 mlx_lm 負責的**。直接送 dict 會讓它的 `json.loads(dict)`
+拋 TypeError，server 回 HTTP 404 帶
+`{"error": "the JSON object must be str, bytes or bytearray, not dict"}`。
+
+> **這個坑實際踩過一次。** 當時用 `tokenizer.apply_chat_template()` 驗協定，
+> 驗的是**轉換之後**那一層，所以驗過了也沒發現；直到用真權重跑端到端才炸出來。
+> 教訓：驗協定要驗**進入點**（HTTP body），不是驗中間層。
+> 為了讓它不再只有真模型才測得出來，`tests/test_agent_loop.py` 的假 server
+> 也複製了 mlx_lm 這層 `json.loads()`，並把送上線的原始 body 記在 `raw_requests`、
+> 轉換後的記在 `requests`，兩層型別各自被測試鎖住。
 
 **理由 B（role 必須是 tool）**：見 `project.md` 實測 4。標成 `user` 會清掉模型先前的思考內容。
 

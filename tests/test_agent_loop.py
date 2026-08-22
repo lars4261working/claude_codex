@@ -35,7 +35,8 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
     """依 script 逐次回覆；腳本用完就一直重播最後一則。"""
 
     script: list = []
-    requests: list = []
+    requests: list = []       # mlx_lm 轉換後的樣子（tool_calls.arguments 已成 dict）
+    raw_requests: list = []   # 實際送上線的樣子（tool_calls.arguments 仍是字串）
 
     def log_message(self, *args):
         pass
@@ -53,7 +54,17 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        payload = self.rfile.read(length).decode("utf-8")
+        type(self).raw_requests.append(json.loads(payload))
+        body = json.loads(payload)
+        # 模擬 mlx_lm server.py:146-150 對 tool_calls 做的 json.loads()。
+        # 假 server 一定要跟真 server 一樣嚴格，否則「送 dict」這種錯誤
+        # 會在單元測試裡全綠、上真模型才炸（實際發生過一次）。
+        for message in body.get("messages", []):
+            for call in (message.get("tool_calls") or []):
+                args = (call.get("function") or {}).get("arguments")
+                if args:
+                    call["function"]["arguments"] = json.loads(args)
         cls = type(self)
         cls.requests.append(body)
         index = len(cls.requests) - 1
@@ -100,6 +111,7 @@ class _RawHandler(_ScriptedHandler):
 class LoopTestBase(unittest.TestCase):
     def setUp(self):
         _ScriptedHandler.requests = []
+        _ScriptedHandler.raw_requests = []
         _ScriptedHandler.script = [turn(text="好的")]
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _ScriptedHandler)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -157,17 +169,31 @@ class ToolRoundTripTest(LoopTestBase):
         self.assertIn("第一行", tool_msg["content"])
         self.assertIn("a.txt", tool_msg["content"])
 
-    def test_assistant_tool_call_arguments_stay_a_dict(self):
-        """Qwen3 的 chat template 會對 arguments 做 |items；傳字串會炸掉模板。"""
+    def test_assistant_tool_call_arguments_are_a_json_string(self):
+        """回填的 arguments 必須是 JSON 字串——mlx_lm 自己會 json.loads 成 dict。
+
+        送 dict 會讓 mlx_lm 的 `json.loads(dict)` 拋 TypeError，server 回 404
+        「the JSON object must be str, bytes or bytearray, not dict」。
+        這個回歸只有真的打 server 才會現形（假 server 不做這層轉換），
+        所以這裡明確把「型別是 str」鎖起來。
+        """
         self.run_loop([
             turn(tool_calls=[("read_file", {"path": "a.txt"})]),
             turn(text="好"),
         ])
         assistant = next(m for m in self.request(1)["messages"]
                          if m["role"] == "assistant" and m.get("tool_calls"))
-        arguments = assistant["tool_calls"][0]["function"]["arguments"]
-        self.assertIsInstance(arguments, dict)
-        self.assertEqual(arguments["path"], "a.txt")
+        # 看「上線前」的原始 body：假 server 已經照 mlx_lm 的行為把它轉成 dict 了
+        raw = next(m for m in _ScriptedHandler.raw_requests[1]["messages"]
+                   if m["role"] == "assistant" and m.get("tool_calls"))
+        arguments = raw["tool_calls"][0]["function"]["arguments"]
+        self.assertIsInstance(arguments, str)
+        self.assertEqual(json.loads(arguments)["path"], "a.txt")
+        # 轉換後（模型實際看到的）才是 dict，模板的 |items 迭代靠它
+        assistant = next(m for m in self.request(1)["messages"]
+                         if m["role"] == "assistant" and m.get("tool_calls"))
+        self.assertIsInstance(
+            assistant["tool_calls"][0]["function"]["arguments"], dict)
 
     def test_status_bar_is_appended_to_last_tool_result(self):
         """狀態列附在工具結果尾巴，不另開 user 訊息（會切斷 Qwen3 的思考脈絡）。"""
@@ -187,6 +213,7 @@ class ToolRoundTripTest(LoopTestBase):
         self.assertIn("run_bash", names)
 
         _ScriptedHandler.requests = []
+        _ScriptedHandler.raw_requests = []
         self.run_loop([turn(text="嗨")], tools=False)
         self.assertNotIn("tools", self.request(0))
 
@@ -322,7 +349,9 @@ class UsageAndEventsTest(LoopTestBase):
             turn(tool_calls=[("read_file", {"path": "a.txt"})]),
             turn(text="好"),
         ])
-        self.assertTrue(any(a.startswith("⚙ read_file") for a in self.activities()))
+        # 活動文字本身不帶 ⚙——網頁與終端前端會自己加，重複加會變成「⚙ ⚙」
+        self.assertTrue(any(a.startswith("read_file") for a in self.activities()))
+        self.assertFalse(any(a.startswith("⚙") for a in self.activities()))
 
     def test_text_before_a_tool_call_still_reaches_the_user(self):
         result = self.run_loop([
@@ -339,6 +368,7 @@ class BackendIntegrationTest(unittest.TestCase):
 
     def setUp(self):
         _ScriptedHandler.requests = []
+        _ScriptedHandler.raw_requests = []
         _ScriptedHandler.script = [
             turn(tool_calls=[("read_file", {"path": "note.md"})]),
             turn(text="裡面寫著「工具層測試」。"),

@@ -61,15 +61,26 @@ def _args_key(call: ToolCall) -> str:
 def _assistant_message(text: str, calls: list[ToolCall]) -> dict:
     """組回填給模型的 assistant 訊息。
 
-    注意 `arguments` 必須是 **dict** 不是 JSON 字串——Qwen3 的 chat template
-    會對它做 `|items` 迭代（`{%- for args_name, args_value in
-    tool_call.arguments|items %}`），傳字串會直接把模板炸掉。
+    `arguments` 必須是 **JSON 字串**（OpenAI 標準格式），不是 dict。
+    很容易搞混的地方是「兩層各要什麼」：
+
+        HTTP 請求  ──字串──▶  mlx_lm server.py:146-150 自己 json.loads()
+                                     │
+                                     └──dict──▶  Qwen3 chat template 的
+                                                 `tool_call.arguments|items`
+
+    模板確實需要 dict，但**轉換是 mlx_lm 負責的**。直接送 dict 會讓它的
+    `json.loads(dict)` 拋 TypeError，server 回 404
+    「the JSON object must be str, bytes or bytearray, not dict」。
+    這個坑只有真的打 server 才測得出來——用 tokenizer 直接驗模板會驗錯層。
     """
     message: dict = {"role": "assistant", "content": text or ""}
     if calls:
         message["tool_calls"] = [
             {"type": "function", "id": call.id,
-             "function": {"name": call.name, "arguments": call.arguments}}
+             "function": {"name": call.name,
+                          "arguments": json.dumps(call.arguments,
+                                                  ensure_ascii=False)}}
             for call in calls
         ]
     return message
@@ -175,7 +186,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                 note(f"擋下重複呼叫：{call.name}")
             else:
                 spec_summary = _summarise(specs, call)
-                note(f"⚙ {spec_summary}")
+                note(spec_summary)
                 output, failed = execute(ctx, call.name, call.arguments)
                 used_chars += len(output)
 
