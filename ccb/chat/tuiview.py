@@ -78,6 +78,12 @@ def build_lines(snapshot: dict, width: int) -> list[tuple[str, str]]:
     for msg in snapshot["messages"]:
         if msg["role"] == "user":
             add(f"你：{msg['text']}", "user")
+        elif msg["role"] == "summary":
+            # /compact 產生的摘要。要讓使用者一眼看出「這裡壓縮過」，
+            # 否則會以為前面的對話憑空消失了。
+            add(f"✻ 先前 {msg.get('covers', '?')} 則對話已壓縮成摘要"
+                f"（原對話已備份在 chat/archive/）", "meta")
+            add(msg.get("text", ""), "meta", indent="  ")
         else:
             b = msg.get("backend", "claude")
             head = f"{_backend_label(b)}" + (f"·{msg['model']}" if msg.get("model") else "")

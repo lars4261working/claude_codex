@@ -104,6 +104,10 @@ class ChatServer:
             self.busy = True
             self.control = TurnControl()   # 讓 stop 隨時可觸及本回合
         try:
+            # 記住這個對話用的後端／模型：重開瀏覽器或切回這個對話時要恢復，
+            # 否則會悄悄退回 auto，而預設路由表不會選到 Qwen。
+            self.conv.remember_ui(backend, model)
+            self.conv.save()
             threading.Thread(target=self._process, daemon=True,
                              args=(text, backend, model, options)).start()
         except Exception:

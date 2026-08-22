@@ -1,0 +1,224 @@
+"""對話摘要與壓縮（/compact、/recap 的核心）。
+
+為什麼需要它：ccb 的對話是「唯一事實來源」，每次切後端都要把對方沒看過的部分
+重帶一次。談久了這份歷史會越來越長，Claude/Codex 的 context 會被塞滿，
+本機 Qwen 更是每回合都重帶完整歷史——不壓縮的話，同一段舊對話會被反覆付費。
+
+設計取捨：
+
+* **摘要用真模型做，不用規則式。** 參考實作（claw-code 的 `compact.rs`）是規則式
+  （數角色、抓檔名、抓含 todo 的句子），便宜但摘出來的東西不能用。這裡花一次
+  便宜模型的呼叫換一份真的能接續的摘要。
+
+* **舊訊息不會被刪掉。** 壓縮前先把整個對話原封不動備份到 `chat/archive/`，
+  壓縮只是換掉 `conv.messages`。使用者反悔或摘要爛掉時還救得回來。
+
+* **摘要是一個獨立的 role（"summary"）**，不是偽裝成 user 或 assistant 的訊息。
+  渲染層看得出「這裡壓縮過」，模型也看得到「（先前 N 則對話的摘要）」的明確標示。
+
+* **內部呼叫帶 `<ccb-internal>` 標記**，`ccb sync` 會整筆略過，
+  免得摘要 prompt 把 HANDOFF.md 洗版。
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+from ..markers import CCB_INTERNAL_MARKER
+
+# 壓縮時保留最近幾則原文（其餘進摘要）
+KEEP_RECENT_DEFAULT = 6
+
+# 送進摘要器的對話上限（字元）；太長的話摘要器自己也會爆
+_TRANSCRIPT_LIMIT = 120_000
+_MSG_LIMIT = 8_000
+
+_ROLE_LABEL = {"claude": "Claude", "codex": "Codex", "qwen": "Qwen"}
+
+_PROMPT = """{marker}
+你正在為一段「多個 AI 協作」的對話做摘要。這份摘要會**取代原始訊息**成為後續對話
+唯一的上下文，所以漏掉的東西就等於永遠消失了。請用繁體中文寫，並嚴格遵守：
+
+必須保留：
+- 使用者的目標與需求（原話的意思，不要美化）
+- 已經做出的決定**與理由**
+- 動過的檔案路徑、執行過的指令、具體的數值與名稱
+- 還沒做完的事、卡住的地方、待確認的問題
+
+必須丟掉：
+- 寒暄、客套、重複的內容
+- 已經被推翻的做法（除非「為什麼被推翻」很重要）
+- 工具輸出的原文（保留結論即可）
+
+格式要求：
+- 不要呼叫任何工具，直接輸出摘要本文
+- 不要寫「以下是摘要」這種開場白，也不要寫結語
+- 用條列，必要時分小標題
+{extra}
+以下是要摘要的對話：
+
+<對話>
+{transcript}
+</對話>"""
+
+
+def build_transcript(messages: list[dict], limit: int = _TRANSCRIPT_LIMIT) -> str:
+    """把訊息攤平成摘要器讀得懂的文字。太長時從最舊的開始丟。"""
+    lines: list[str] = []
+    total = 0
+    dropped = 0
+    for index in range(len(messages) - 1, -1, -1):
+        msg = messages[index]
+        text = (msg.get("text") or "").strip()
+        if not text:
+            continue
+        if len(text) > _MSG_LIMIT:
+            text = text[:_MSG_LIMIT] + "…（截斷）"
+        if msg["role"] == "user":
+            label = "【使用者】"
+        elif msg["role"] == "summary":
+            label = "【更早的摘要】"
+        else:
+            who = _ROLE_LABEL.get(msg.get("backend", ""), "AI")
+            label = f"【{who}】"
+        entry = f"{label}{text}"
+        if total + len(entry) > limit and lines:
+            dropped = index + 1
+            break
+        lines.insert(0, entry)
+        total += len(entry)
+    if dropped:
+        lines.insert(0, f"（更早的 {dropped} 則訊息因篇幅未納入）")
+    return "\n\n".join(lines)
+
+
+def build_prompt(messages: list[dict], instruction: str = "") -> str:
+    extra = ""
+    if instruction.strip():
+        extra = (f"\n使用者特別要求這份摘要著重於：{instruction.strip()}\n"
+                 f"（仍然要遵守上面的必須保留/丟掉規則）\n")
+    return _PROMPT.format(marker=CCB_INTERNAL_MARKER, extra=extra,
+                          transcript=build_transcript(messages))
+
+
+def resolve_backend(project, requested: str) -> tuple[str, str]:
+    """決定摘要要用哪個後端。回傳 (後端, 為什麼)。
+
+    "auto" 的意思是「用最省的那個」：本機 Qwen 服務**已經**載入好的話就用它
+    （免費、離線、不動 Max 額度）；沒載入就不為了摘要去載 52 GB，退回 Claude haiku。
+    """
+    requested = (requested or "auto").strip().lower()
+    if requested != "auto":
+        return requested, ""
+    from .backends import _qwen_health
+    base_url = str(project.config.get("qwen_base_url") or "http://127.0.0.1:8766")
+    if _qwen_health(base_url):
+        return "qwen", "本機 Qwen 服務已載入，直接用它（離線、不計費）"
+    return "claude", "本機 Qwen 未載入，改用 Claude haiku（不為了摘要載入 52 GB）"
+
+
+def summarize(project, messages: list[dict], *, backend: str, model: str = "",
+              instruction: str = "", stopped=None) -> tuple[str, str]:
+    """跑一次摘要。回傳 (摘要文字, 錯誤訊息)；成功時錯誤為空字串。"""
+    from .backends import BACKEND_CLASSES
+
+    usable = [m for m in messages if (m.get("text") or "").strip()]
+    if not usable:
+        return "", "這個對話還沒有內容可以摘要。"
+    if backend not in BACKEND_CLASSES:
+        return "", f"未知的摘要後端：{backend}"
+
+    prompt = build_prompt(usable, instruction)
+    options: dict = {}
+    if backend == "qwen":
+        cfg = project.config
+        options["qwen"] = {
+            key: cfg.get(key) for key in (
+                "qwen_model_path", "qwen_python", "qwen_base_url",
+                "qwen_auto_start", "qwen_start_timeout", "qwen_enable_thinking",
+                "qwen_temperature", "qwen_top_p", "qwen_top_k",
+            )
+        }
+        # 摘要不需要工具，也不該讀專案記憶（那會混進不屬於這段對話的東西）
+        options["qwen"].update({"qwen_tools": False, "qwen_project_memory": False,
+                                "qwen_max_tokens": 2048, "qwen_system_prompt": ""})
+
+    instance = BACKEND_CLASSES[backend]()
+    if stopped is not None and stopped():
+        return "", "已由使用者停止"
+    result = instance.run(prompt, model or None, None, project.root,
+                          options, lambda *_: None)
+    text = (result.get("text") or "").strip()
+    if not result.get("ok") and not text:
+        return "", result.get("error") or "摘要失敗"
+    if not text:
+        return "", "摘要器沒有回傳任何內容"
+    return text, ""
+
+
+def archive(conv) -> Path | None:
+    """壓縮前先整份備份，讓使用者反悔時救得回來。回傳備份路徑。"""
+    try:
+        directory = conv.chat_dir / "archive"
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{conv.id}-{int(time.time())}.json"
+        path.write_text(json.dumps(conv.to_dict(), ensure_ascii=False, indent=1),
+                        encoding="utf-8")
+        return path
+    except OSError:
+        return None
+
+
+class BackupFailed(Exception):
+    """備份寫不出去。壓縮是破壞性動作，備份失敗就必須中止。"""
+
+
+def compact(conv, summary: str, keep_recent: int = KEEP_RECENT_DEFAULT
+            ) -> tuple[int, Path]:
+    """用摘要取代較早的訊息。回傳 (被摘要掉幾則, 備份路徑)。
+
+    備份失敗會丟 BackupFailed 並**完全不動對話**——壓縮會蓋掉原始訊息，
+    沒有備份就等於永久刪除，這種情況寧可什麼都不做。
+    """
+    keep_recent = max(0, int(keep_recent))
+    cut = len(conv.messages) - keep_recent
+    if cut <= 0:
+        return 0, None
+
+    backup = archive(conv)
+    if backup is None:
+        raise BackupFailed(
+            f"無法把原對話備份到 {conv.chat_dir / 'archive'}；"
+            f"為了不弄丟訊息，這次不進行壓縮。請檢查磁碟空間與目錄權限。")
+    node = {"role": "summary", "text": summary, "covers": cut, "ts": time.time()}
+    conv.messages = [node] + conv.messages[cut:]
+
+    # 水位線是訊息索引，壓縮後整串往前位移，必須跟著修正，
+    # 否則下一次交接會把不該重送的內容再送一次（或漏送）。
+    for state in conv.backends.values():
+        seen = state.get("seen", 0) or 0
+        state["seen"] = (0 if seen <= 0
+                         else min(len(conv.messages), max(0, seen - cut + 1)))
+    conv.save()
+    return cut, backup
+
+
+def context_stats(conv) -> dict:
+    """/context 用：粗估這個對話目前佔多少上下文。"""
+    per_role = {"user": 0, "assistant": 0, "summary": 0}
+    chars = 0
+    for msg in conv.messages:
+        size = len(msg.get("text") or "")
+        chars += size
+        per_role[msg["role"] if msg["role"] in per_role else "assistant"] += size
+    return {
+        "messages": len(conv.messages),
+        "chars": chars,
+        "user_chars": per_role["user"],
+        "assistant_chars": per_role["assistant"],
+        "summary_chars": per_role["summary"],
+        # CJK 大致 1 字元 ≈ 1 token，英文約 4 字元 ≈ 1 token；取保守的中間值
+        "approx_tokens": int(chars / 1.6),
+    }

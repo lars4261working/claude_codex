@@ -16,10 +16,11 @@ import json
 from pathlib import Path
 
 from .config import CODEX_SESSIONS_DIR
-from .markers import extract_chat_user_text
+from .markers import CCB_INTERNAL_MARKER, extract_chat_user_text
 
 # 使用者訊息若包含這些標記，代表是 Codex 自己注入的環境資訊
 _SKIP_MARKERS = (
+    CCB_INTERNAL_MARKER,   # ccb 自己發的摘要/分類請求，不是真人講的話
     "<environment_context>",
     "<user_instructions>",
     "<ENVIRONMENT_CONTEXT>",

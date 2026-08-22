@@ -150,6 +150,27 @@ ccb sync --recent        # 重新匯入最近一個 session
 | `ccb hook` | 安裝 Claude Code Stop hook（每輪自動同步） |
 | `ccb clear` | 歸檔並清空交接檔 |
 
+### ccb tui 的斜線指令
+
+`ccb tui` 內建 29 個以 `/` 開頭的斜線指令，依用途分「做事 / 上下文 / 輸出 /
+設定 / 其他」五組；輸入時提示列會列出候選，`Tab` 補全，打錯字會提示
+「你是不是要打…」。常用的幾個：
+
+| 指令 | 說明 |
+|---|---|
+| `/auto` `/claude` `/codex` `/qwen` | 切換後端 |
+| `/again` | 換一個 AI 重答上一題 |
+| `/model [名稱]` | 設定模型 |
+| `/compact` | 壓縮對話（舊訊息換成摘要，會先備份） |
+| `/recap` | 只看摘要、不修改對話 |
+| `/copy` | 複製回覆到剪貼簿 |
+| `/mouse` | 切換滑鼠滾輪（預設關閉，可直接框選複製） |
+| `/route` | 檢查自動模式的路由表 |
+| `/help` | 顯示完整指令說明 |
+
+完整 29 個指令、參數與別名的表格見
+[docs/USAGE.md](docs/USAGE.md#ccb-tui-的斜線指令)。
+
 ## 在 VSCode 使用
 
 **方式一（推薦）**：終端機跑 `ccb chat --no-browser`，然後
@@ -196,6 +217,23 @@ ccb sync --recent        # 重新匯入最近一個 session
 > `codex_sandbox` 控制（見上方指令一覽）。設計理由（為什麼是硬邊界/軟邊界、
 > 為什麼只給 7 個工具）見 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
+## 對話壓縮與 TUI 設定
+
+`/compact` / `/recap` 的摘要器，以及 `ccb tui` 的滑鼠行為，由
+`.ai-shared/config.json` 的以下設定控制：
+
+| 設定名 | 預設值 | 說明 |
+|---|---|---|
+| `compact_backend` | `"auto"` | `/compact` `/recap` 用哪個後端跑摘要：`auto` / `claude` / `codex` / `qwen`；`auto`＝本機 Qwen 服務已經載入好就用它（免費、離線、不動 Max 額度），沒載入就不為了摘要另外載入 52 GB 權重，退回 Claude haiku |
+| `compact_model` | `"haiku"` | 摘要用的模型；空字串＝該後端預設 |
+| `compact_keep_recent` | `6` | 壓縮後保留最近幾則原文，其餘進摘要 |
+| `tui_mouse` | `false` | `ccb tui` 是否預設開啟滑鼠滾輪；開啟後終端機左鍵框選會被吃掉，需按修飾鍵繞過或改用 `/copy` |
+
+> 摘要不需要推理能力，需要的是忠實地不漏掉重點，所以預設優先用已經常駐的本機
+> Qwen，其次是便宜快的 Claude Haiku，不必花 Opus/Sonnet 額度。壓縮的資料流、`role="summary"` 在各介面的
+> 渲染方式，以及斜線指令的補全/建議機制，見
+> [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#斜線指令與對話壓縮)。
+
 ## 專案結構
 
 ```
@@ -214,11 +252,13 @@ claude_codex/
 │   │   └── loop.py          #     agentic 迴圈（約束 / 驗證 / 糾正 / 收斂）
 │   ├── chat/                #   統一對話介面（網頁 + 終端共用核心）
 │   │   ├── conversation.py  #     對話狀態、水位線、交接前言、持久化
+│   │   ├── compact.py       #     對話摘要與壓縮（/compact、/recap）
 │   │   ├── backends.py      #     Claude / Codex CLI 與本機 Qwen MLX adapter
 │   │   ├── router.py        #     自動模式意圖分類（Haiku + 關鍵字 fallback）
 │   │   ├── engine.py        #     回合引擎（chat/tui 共用：路由→交接→串流→生圖）
 │   │   ├── server.py        #     網頁前端：HTTP + SSE + 圖片服務
 │   │   ├── controller.py    #     終端前端核心（可測試，無 curses）
+│   │   ├── commands.py      #     斜線指令註冊表（說明/補全/錯字建議同一份真相）
 │   │   ├── inputbuffer.py   #     多行輸入 + 游標（CJK-aware，可測試）
 │   │   ├── skills.py        #     列舉各後端內建 skill
 │   │   ├── tuiview.py       #     終端渲染輔助（CJK 寬字元換行）

@@ -55,6 +55,32 @@ def run_tui(project: Project) -> None:
     curses.wrapper(_main, project)
 
 
+def set_mouse_reporting(enabled: bool) -> None:
+    """開/關終端機的滑鼠回報。
+
+    開啟時可以用滾輪捲動，但**無法用滑鼠框選複製**（左鍵事件被程式收走）。
+    多數終端機可按住修飾鍵繞過：iTerm2 是 Option、macOS 內建終端機是 Fn、
+    多數 Linux 終端機是 Shift。
+    """
+    try:
+        import sys as _sys
+        _sys.stdout.write("\x1b[?1000h\x1b[?1006h" if enabled
+                          else "\x1b[?1006l\x1b[?1000l")
+        _sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+
+
+def _common_prefix(names: list[str]) -> str:
+    if not names:
+        return ""
+    first, last = min(names), max(names)
+    for i, ch in enumerate(first):
+        if i >= len(last) or last[i] != ch:
+            return first[:i]
+    return first
+
+
 def _init_colors() -> None:
     names = ("user", "claude", "codex", "qwen", "meta", "err", "img", "text", "hint", "sel")
     if not curses.has_colors():
@@ -141,9 +167,14 @@ class _View:
         stdscr.refresh()
 
     def _draw_header(self, snap, cols) -> None:
+        # 目前是哪個 AI 一定要放在最顯眼的地方。原本這個值算了卻沒用（死碼），
+        # 後端只出現在底部統計列——實際發生過「以為在跟 Qwen 講話、其實是
+        # Claude 在回」而沒有及時發現的情況。
         mode = {"auto": "自動", "claude": "Claude", "codex": "Codex",
-                "qwen": "Qwen"}[snap["mode"]]
-        h = f" ccb tui · 📁 {snap['title']}"
+                "qwen": "Qwen 本機"}[snap["mode"]]
+        model = snap["model"] or ""
+        tag = f"[{mode}{'·' + model if model else ''}]"
+        h = f" ccb tui · {tag} 📁 {snap['title']}"
         toast = self._toast()
         if snap["busy"]:
             h += f"   {'·✢✳✴✻✽✻✴✳'[self.frame % 9]} {snap['status'] or '處理中…'}"
@@ -199,8 +230,26 @@ class _View:
                 _STYLE_ATTR.get("meta"), cols)
 
     def _draw_hint(self, snap, y, cols) -> None:
-        hint = ("Enter送出 · Ctrl+J換行 · Ctrl+P模型 · Ctrl+K skill · "
-                "Ctrl+L對話 · Ctrl+O圖 · /help")
+        prefix = self._command_prefix()
+        if prefix:
+            matches = self.ctl.command_suggestions(prefix)
+            if matches:
+                shown = "  ".join(m.display for m in matches[:5])
+                more = f" …+{len(matches) - 5}" if len(matches) > 5 else ""
+                tip = "Tab 補全" if len(matches) > 1 else matches[0].summary
+                _addstr(self.stdscr, y, 0, f"  {shown}{more}　（{tip}）".ljust(cols),
+                        _STYLE_ATTR.get("hint"), cols)
+                return
+            _addstr(self.stdscr, y, 0,
+                    f"  沒有以 {prefix} 開頭的指令（/help 看全部）".ljust(cols),
+                    _STYLE_ATTR.get("err"), cols)
+            return
+        hint = ("Enter送出 · Tab補全 · Ctrl+P模型 · Ctrl+K skill · "
+                "Ctrl+L對話 · /help")
+        # 滾輪關著時要讓人知道「可以框選」也知道「滾輪去哪了」——
+        # 否則習慣用滾輪的人會以為壞掉。
+        hint += (" · 可框選複製（滾輪:/mouse）" if not snap.get("mouse", False)
+                 else " · 滾輪開（框選需 /mouse 關閉）")
         if self.scroll_off > 0:
             hint = f"[↑{self.scroll_off}行 PgDn回底] " + hint
         _addstr(self.stdscr, y, 0, ("  " + hint).ljust(cols),
@@ -407,6 +456,8 @@ class _View:
             self._open_overlay("conv")
         elif key == "\x0f":               # Ctrl+O：開最新圖
             self._open_latest_image()
+        elif key == "\t":                 # Tab：補全斜線指令
+            self._complete_command()
         elif key == "\x15":               # Ctrl+U：清空輸入
             self.inp.clear()
         elif key == "\x01":               # Ctrl+A：行首
@@ -416,6 +467,31 @@ class _View:
         elif key.isprintable():
             self.inp.insert(key)
         self.dirty.set()
+
+    def _command_prefix(self) -> str | None:
+        """輸入框正在打一個還沒帶參數的斜線指令時，回傳那段前綴。"""
+        text = self.inp.text
+        if not text.startswith("/") or "\n" in text or " " in text:
+            return None
+        return text
+
+    def _complete_command(self) -> None:
+        prefix = self._command_prefix()
+        if prefix is None:
+            return
+        matches = self.ctl.command_suggestions(prefix)
+        if not matches:
+            return
+        if len(matches) == 1:
+            target = matches[0].name
+        else:
+            # 多個候選：補到共同前綴為止（跟 shell 的 Tab 行為一致）
+            target = _common_prefix([m.name for m in matches])
+            if len(target) <= len(prefix):
+                return
+        self.inp.clear()
+        for ch in target:
+            self.inp.insert(ch)
 
     def _handle_special(self, key) -> None:
         if key in (curses.KEY_BACKSPACE, 127, 8):
@@ -445,11 +521,6 @@ class _View:
         text = self.inp.text.strip()
         if not text:
             return
-        if text == "/help":                       # 用資訊浮層顯示（提示列放不下）
-            self.inp.clear()
-            self.overlay = {"kind": "info", "items": self.ctl.help_lines(),
-                            "sel": 0, "scroll": 0}
-            return
         # 回覆進行中且這是一般訊息（非指令）：保留輸入、不清空，提示使用者
         if self.ctl.busy and not text.startswith("/"):
             self.ctl.notices.append("回覆進行中，訊息已保留；請 /stop 或待完成後再送")
@@ -458,6 +529,27 @@ class _View:
         self.inp.clear()
         self.scroll_off = 0
         self.ctl.handle_input(text)
+        self._apply_view_requests()
+
+    def _apply_view_requests(self) -> None:
+        """執行只有檢視層做得到的事（controller 用 request_view 排隊）。"""
+        for kind, payload in self.ctl.take_view_requests():
+            if kind == "overlay":
+                if payload == "help":
+                    self.overlay = {"kind": "info", "items": self.ctl.help_lines(),
+                                    "sel": 0, "scroll": 0}
+                else:
+                    self._open_overlay(str(payload))
+            elif kind == "input":
+                self.inp.clear()
+                for ch in str(payload):
+                    if ch == "\n":
+                        self.inp.newline()
+                    else:
+                        self.inp.insert(ch)
+            elif kind == "mouse":
+                set_mouse_reporting(bool(payload))
+        self.dirty.set()
 
     # ------------------------------------------------ 選單輸入
     def _open_overlay(self, kind) -> None:
@@ -549,21 +641,13 @@ def _main(stdscr, project: Project) -> None:
     except (curses.error, AttributeError):
         pass
     stdscr.keypad(True)
-    # 滑鼠滾輪：不用 ncurses 的解析（它對「滾輪向下 / button5」支援常殘缺），
-    # 直接開 SGR 1006 回報、由 _next_key 自己解析——上下都吃得到。
-    try:
-        import sys as _sys
-        _sys.stdout.write("\x1b[?1000h\x1b[?1006h")
-        _sys.stdout.flush()
-    except OSError:
-        pass
     _init_colors()
+    ctl = TuiController(project)
+    # 滑鼠滾輪預設**關閉**。開啟 X11 滑鼠回報（?1000h）之後，終端機的左鍵
+    # 按下/放開會被程式吃掉，使用者就無法框選複製——而「複製 AI 的回覆」
+    # 是聊天工具的核心需求，比滾輪重要。要滾輪的人用 /mouse 打開。
+    set_mouse_reporting(ctl.mouse_enabled)
     try:
-        _View(stdscr, TuiController(project)).loop()
+        _View(stdscr, ctl).loop()
     finally:
-        try:
-            import sys as _sys
-            _sys.stdout.write("\x1b[?1006l\x1b[?1000l")   # 離開時關閉滑鼠回報
-            _sys.stdout.flush()
-        except OSError:
-            pass
+        set_mouse_reporting(False)

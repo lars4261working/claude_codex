@@ -38,6 +38,11 @@ class Conversation:
         self.created: float = data.get("created", time.time())
         self.updated: float = data.get("updated", self.created)
         self.messages: list[dict] = data.get("messages", [])
+        # 這個對話上次用的介面選擇（後端／模型）。存在對話裡而不是全域設定，
+        # 因為「跟哪個 AI 談」本來就是對話的屬性：重開 ccb 後回到同一個對話，
+        # 應該還是跟同一個 AI 講話。不記住的話會悄悄退回 auto，而預設路由表
+        # 裡沒有 qwen，使用者就會發現「我明明開 Qwen 卻是 Claude 回話」。
+        self.ui: dict = data.get("ui") or {}
         # 每個後端都補齊預設，避免舊檔或未來新增後端時 build_prompt KeyError
         self.backends: dict = {
             name: {"session_id": None, "seen": 0} for name in BACKENDS
@@ -99,6 +104,7 @@ class Conversation:
             "id": self.id, "title": self.title,
             "created": self.created, "updated": self.updated,
             "messages": self.messages, "backends": self.backends,
+            "ui": self.ui,
         }
 
     def save(self) -> None:
@@ -214,8 +220,9 @@ class Conversation:
             if total + len(content) > limit and kept:
                 dropped = index + 1
                 break
-            kept.insert(0, {"role": ("user" if msg["role"] == "user" else "assistant"),
-                            "content": content})
+            # 摘要放在 user 位置：它是「給模型的背景資料」，不是模型說過的話。
+            role = "user" if msg["role"] in ("user", "summary") else "assistant"
+            kept.insert(0, {"role": role, "content": content})
             total += len(content)
         if dropped and kept:
             kept[0]["content"] = (f"（更早的 {dropped} 則訊息因篇幅略過）\n\n"
@@ -237,6 +244,8 @@ class Conversation:
             text = text[:_HANDOFF_MSG_CHARS] + "…（截斷）"
         if msg["role"] == "user":
             return text
+        if msg["role"] == "summary":
+            return f"（先前 {msg.get('covers', '?')} 則對話的摘要）\n{text}"
         # 別的 AI 的回覆放在 assistant 位置，但標明來源，免得模型把它當成
         # 自己說過的話而前後矛盾。標記的意義由系統提示詞解釋。
         origin = msg.get("backend")
@@ -245,6 +254,16 @@ class Conversation:
             model = msg.get("model") or ""
             return f"【{label}{'·' + model if model else ''}】{text}"
         return text
+
+    def remember_ui(self, mode: str, model: str) -> None:
+        """記住這個對話用的後端與模型（下次載入這個對話時恢復）。"""
+        self.ui["mode"] = mode
+        self.ui["model"] = model or ""
+
+    def recall_ui(self, default_mode: str = "auto") -> tuple[str, str]:
+        """取回上次的後端與模型；沒記錄過就回預設值。"""
+        mode = self.ui.get("mode") or default_mode
+        return str(mode), str(self.ui.get("model") or "")
 
     def mark_seen(self, backend: str) -> None:
         """該後端已看完目前所有訊息（在它成功回覆後呼叫）。"""
@@ -271,6 +290,8 @@ class Conversation:
         for msg in reversed(gap):  # 從最新往回收，超量就丟更舊的
             if msg["role"] == "user":
                 label = "【使用者】"
+            elif msg["role"] == "summary":
+                label = f"【先前 {msg.get('covers', '?')} 則對話的摘要】"
             else:
                 who = _ROLE_LABEL.get(msg.get("backend", ""), "AI")
                 model = msg.get("model") or ""

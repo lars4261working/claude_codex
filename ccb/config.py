@@ -94,6 +94,19 @@ DEFAULTS = {
     "claude_permission": "acceptEdits",     # default / acceptEdits / bypassPermissions
     "codex_sandbox": "workspace-write",     # read-only / workspace-write / danger-full-access
 
+    # /compact 與 /recap 的摘要器 -----------------------------------
+    # 用便宜快的模型就夠：摘要不需要推理，需要的是忠實。
+    # "auto"＝本機 Qwen 服務已經載入好就用它（免費、離線、不動 Max 額度），
+    # 否則退回 Claude haiku。刻意不為了摘要去載 52 GB 權重——那要等好幾分鐘。
+    "compact_backend": "auto",            # auto / claude / codex / qwen
+    "compact_model": "haiku",             # 空字串 = 該後端預設
+    "compact_keep_recent": 6,             # 壓縮後保留最近幾則原文
+
+    # ccb tui ---------------------------------------------------------
+    # 滑鼠滾輪捕捉。預設 false——開啟後終端機的左鍵會被程式吃掉，
+    # 就無法用滑鼠框選複製了。要捲動可用 PgUp/PgDn，要複製可用 /copy。
+    "tui_mouse": False,
+
     # ccb chat「自動」模式的路由設定 --------------------------------
     # 分類用的模型（快又便宜；空字串 = 交給 claude CLI 預設）
     "router_model": "haiku",

@@ -11,6 +11,10 @@ CLI 原封不動記進本機 session 紀錄，而 `ccb sync` 又會收割這些�
 
 from __future__ import annotations
 
+# ccb 自己發給後端的內部請求（摘要、分類…）開頭。這些不是真人講的話，
+# 同步時必須整筆丟掉，否則 HANDOFF.md 會被摘要 prompt 洗版。
+CCB_INTERNAL_MARKER = "<ccb-internal>"
+
 # 前言開頭（用來辨識這是 chat 組出的 prompt）
 CHAT_PREAMBLE_PREFIX = "（系統交接："
 

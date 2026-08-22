@@ -17,10 +17,11 @@ import re
 from pathlib import Path
 
 from .config import CLAUDE_PROJECTS_DIR
-from .markers import extract_chat_user_text
+from .markers import CCB_INTERNAL_MARKER, extract_chat_user_text
 
 # 使用者訊息若以這些字樣開頭 / 包含這些標記，代表是系統注入而非真人輸入
 _SKIP_MARKERS = (
+    CCB_INTERNAL_MARKER,   # ccb 自己發的摘要/分類請求，不是真人講的話
     "<command-name>",
     "<local-command-stdout>",
     "<system-reminder>",

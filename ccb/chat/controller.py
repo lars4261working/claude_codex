@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 
 from ..config import Project
+from . import commands as commands_mod
+from . import compact as compact_mod
 from . import skills as skills_mod
 from .conversation import BACKENDS, Conversation
 from .engine import TurnControl, run_turn
@@ -28,15 +31,8 @@ _MODELS = {
 _PERMISSIONS = ["default", "acceptEdits", "bypassPermissions"]   # Claude
 _SANDBOXES = ["read-only", "workspace-write", "danger-full-access"]  # Codex
 
-_HELP = [
-    "快捷鍵：Ctrl+P 模型選單 · Ctrl+K skill 選單 · Ctrl+L 對話清單",
-    "        Shift+Enter 換行 · Ctrl+O 開最新圖 · Ctrl+C 停止/離開",
-    "指令：",
-    "  /auto /claude /codex /qwen  切換後端（qwen=本機 MLX）",
-    "  /model <名稱>          設定模型（空白=預設）；/model 清除",
-    "  /perm  /sandbox        切換 Claude 權限 / Codex 沙箱",
-    "  /new /stop /help /quit 開新對話 / 停止 / 說明 / 離開",
-]
+# 循環順序刻意讓第一下往「更安全」走，不要一按就跳到 full-access
+_QWEN_PERMISSIONS = ["workspace-write", "read-only", "full-access"]
 
 
 class TuiController:
@@ -53,11 +49,17 @@ class TuiController:
         self.model = ""             # 手動模型覆寫（auto 模式忽略）
         self.permission = cfg.get("claude_permission", "acceptEdits")  # Claude 權限
         self.sandbox = cfg.get("codex_sandbox", "workspace-write")     # Codex 沙箱
+        self.qwen_permission = cfg.get("qwen_permission", "workspace-write")
+        # 滑鼠滾輪捕捉。預設關閉——開著的話終端機的左鍵被程式吃掉，
+        # 使用者就無法框選複製，而「複製 AI 的回覆」是聊天工具的核心需求。
+        self.mouse_enabled = bool(cfg.get("tui_mouse", False))
+        self.view_requests: list[tuple[str, object]] = []
         self.busy = False
         self.busy_lock = threading.Lock()
         self.control = TurnControl()
 
         self.conv = self._load_latest_or_new()
+        self.mode, self.model = self.conv.recall_ui(default_mode=self.mode)
         self.pending = None         # 進行中回覆：{backend,model,text,activities,images,route}
         self.pending_user = None    # 送出後、conv 尚未寫入前的即時回聲
         self.status = ""            # 暫時狀態列（分類中/回覆中/錯誤）
@@ -98,43 +100,279 @@ class TuiController:
             self.submit(line)
 
     def _handle_command(self, line: str) -> None:
-        parts = line.split(maxsplit=1)
-        cmd = parts[0].lower()
-        arg = parts[1].strip() if len(parts) > 1 else ""
-
-        if cmd in ("/auto", "/claude", "/codex", "/qwen"):
-            self.mode = cmd[1:]
-            self.notices.append(f"已切換到「{self._mode_label()}」模式")
-        elif cmd == "/model":
-            self.model = arg
-            self.notices.append(f"模型設為「{arg or '預設'}」"
-                                + ("（auto 模式由路由決定，此設定僅在手動模式生效）"
-                                   if self.mode == "auto" else ""))
-        elif cmd == "/new":
-            self.new_conversation()
-            return
-        elif cmd == "/perm":
-            self.cycle_permission()
-            return
-        elif cmd == "/sandbox":
-            self.cycle_sandbox()
-            return
-        elif cmd == "/stop":
-            self.stop()
-        elif cmd == "/help":
-            self.notices.extend(_HELP)
-        elif cmd in ("/quit", "/exit", "/q"):
-            self.should_quit = True
-        else:
-            self.notices.append(f"未知指令：{cmd}（/help 看說明）")
+        commands_mod.dispatch(self, line)
         self._touch()
+
+    # ------------------------------------------------------ 給 commands.py 用
+
+    def notify(self, text: str) -> None:
+        self.notices.append(text)
+
+    def notify_many(self, lines) -> None:
+        self.notices.extend(lines)
+
+    def request_view(self, kind: str, payload=None) -> None:
+        """請檢視層做一件它才做得到的事（開浮層、填輸入框、切換滑鼠回報）。"""
+        self.view_requests.append((kind, payload))
+
+    def take_view_requests(self) -> list[tuple[str, object]]:
+        out = list(self.view_requests)
+        self.view_requests.clear()
+        return out
+
+    def set_mode(self, mode: str, quiet: bool = False) -> None:
+        if mode not in _MODES:
+            self.notify(f"未知後端：{mode}")
+            return
+        self.mode = mode
+        self._remember_ui()
+        if quiet:
+            return
+        note = f"已切換到「{self.mode_label()}」模式"
+        if mode == "auto" and not self._auto_can_reach_qwen():
+            note += "（提醒：目前路由表不會選到 Qwen，用 /route 看）"
+        self.notify(note)
+
+    def set_model(self, model: str) -> None:
+        self.model = model.strip()
+        self._remember_ui()
+        self.notify(f"模型設為「{self.model or '預設'}」"
+                    + ("（auto 模式由路由決定，此設定僅在手動模式生效）"
+                       if self.mode == "auto" else ""))
+
+    def mode_label(self) -> str:
+        return self._mode_label()
+
+    def backend_label(self, backend: str) -> str:
+        return self._backend_label(backend)
+
+    def message_text(self, index=None) -> str | None:
+        """取某一則訊息的文字；index 為 None 時取最後一則 AI 回覆。"""
+        messages = self.conv.messages
+        if index is None:
+            for msg in reversed(messages):
+                if msg["role"] != "user" and (msg.get("text") or "").strip():
+                    return msg["text"]
+            return None
+        if not -len(messages) <= index < len(messages):
+            self.notify(f"沒有第 {index} 則訊息（共 {len(messages)} 則，從 0 起算）")
+            return None
+        return messages[index].get("text") or ""
+
+    def pop_last_exchange(self) -> str | None:
+        """撤掉最後一輪（AI 回覆 + 使用者提問），回傳那則提問的原文。"""
+        if self.busy:
+            self.notify("回覆進行中，請先 /stop")
+            return None
+        messages = self.conv.messages
+        while messages and messages[-1]["role"] != "user":
+            messages.pop()
+        if not messages:
+            self.notify("沒有可撤回的訊息")
+            return None
+        text = messages.pop().get("text") or ""
+        # 水位線不能超過現有訊息數，否則下次交接會算出負的缺口
+        for state in self.conv.backends.values():
+            state["seen"] = min(state.get("seen", 0) or 0, len(messages))
+        self.conv.save()
+        self.pending = None
+        return text
+
+    def cycle_qwen_permission(self) -> None:
+        try:
+            i = (_QWEN_PERMISSIONS.index(self.qwen_permission) + 1) % len(_QWEN_PERMISSIONS)
+        except ValueError:
+            i = 0
+        self.qwen_permission = _QWEN_PERMISSIONS[i]
+        note = f"Qwen 工具權限：{self.qwen_permission}"
+        if self.qwen_permission == "full-access":
+            note += "（⚠ 路徑邊界與危險指令攔截全部解除）"
+        self.notify(note)
+
+    def toggle_mouse(self) -> None:
+        self.mouse_enabled = not self.mouse_enabled
+        self.request_view("mouse", self.mouse_enabled)
+        self.notify("滑鼠滾輪已開啟——此時無法用滑鼠框選，"
+                    "要複製請用 /copy，或按住 Option/Fn/Shift 繞過"
+                    if self.mouse_enabled else
+                    "滑鼠滾輪已關閉——現在可以正常框選複製了（捲動用 PgUp/PgDn）")
+
+    def tool_layer_lines(self) -> list[str]:
+        from ..agent.sandbox import Workspace
+        from ..agent.tools import TOOL_SPECS, available_tools
+        cfg = self.project.config
+        if not cfg.get("qwen_tools", True):
+            return ["本機 Qwen 的工具層已關閉（config.json 的 qwen_tools=false）"]
+        workspace = Workspace(self.project.root, permission=self.qwen_permission,
+                              allow_network=bool(cfg.get("qwen_allow_network")))
+        active = {spec.name for spec in available_tools(workspace)}
+        lines = [
+            f"Qwen 工具層：{self.qwen_permission}　"
+            f"網路{'允許' if cfg.get('qwen_allow_network') else '禁止'}　"
+            f"每回合最多 {cfg.get('qwen_max_iterations', 12)} 輪",
+        ]
+        for spec in TOOL_SPECS:
+            mark = "✓" if spec.name in active else "✗"
+            lines.append(f"  {mark} {spec.name:<12}"
+                         f"{spec.description.split('。', 1)[0]}。")
+        lines.append("用 /qperm 切換權限；細節見 ccb tools")
+        return lines
+
+    def status_lines(self) -> list[str]:
+        from ..launcher import find_claude, find_codex
+        cfg = self.project.config
+        stats = compact_mod.context_stats(self.conv)
+        return [
+            f"專案：{self.project.root}",
+            f"對話：{self.conv.title or '（新對話）'}"
+            f"（{stats['messages']} 則、約 {stats['approx_tokens']:,} tokens）",
+            f"目前後端：{self.mode_label()}"
+            + (f" · {self.model}" if self.model else ""),
+            f"claude 執行檔：{find_claude() or '（找不到）'}",
+            f"codex 執行檔：{find_codex() or '（找不到）'}",
+            f"Qwen 模型：{cfg.get('qwen_model_path')}",
+            f"交接檔：{self.project.handoff_file}",
+        ]
+
+    def run_sync(self) -> None:
+        def work():
+            from ..sync import run_sync as do_sync
+            counts = do_sync(self.project, quiet=True)
+            total = sum(counts.values())
+            self.notify(f"同步完成：新增 {total} 則到交接檔"
+                        if total else "同步完成：沒有新訊息")
+        self._run_background("同步中…", work)
+
+    def write_note(self, text: str) -> None:
+        try:
+            from ..context import Handoff
+            Handoff(self.project).append_note(text)
+            self.notify("已寫入交接筆記")
+        except OSError as exc:
+            self.notify(f"寫入失敗：{exc}")
+
+    def export_markdown(self, target: str = "") -> str | None:
+        """把目前對話寫成 Markdown。回傳實際路徑。"""
+        conv = self.conv
+        lines = [f"# {conv.title or '（新對話）'}", "",
+                 f"對話 id：`{conv.id}`　匯出於 "
+                 f"{time.strftime('%Y-%m-%d %H:%M', time.localtime())}", ""]
+        for msg in conv.messages:
+            text = (msg.get("text") or "").rstrip()
+            if msg["role"] == "user":
+                lines += ["## 你", "", text, ""]
+            elif msg["role"] == "summary":
+                lines += [f"## ✻ 先前 {msg.get('covers', '?')} 則對話的摘要",
+                          "", text, ""]
+            else:
+                who = self._backend_label(msg.get("backend", ""))
+                model = f" · {msg['model']}" if msg.get("model") else ""
+                lines += [f"## {who}{model}", ""]
+                for act in (msg.get("activities") or []):
+                    lines.append(f"> ⚙ {act}")
+                if msg.get("activities"):
+                    lines.append("")
+                lines += [text, ""]
+                for img in (msg.get("images") or []):
+                    lines += [f"![{img}]({img})", ""]
+        try:
+            if target:
+                path = Path(target).expanduser()
+                if path.is_dir():
+                    path = path / f"{conv.id}.md"
+            else:
+                directory = self.chat_dir / "export"
+                directory.mkdir(parents=True, exist_ok=True)
+                path = directory / f"{conv.id}.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("\n".join(lines), encoding="utf-8")
+            return str(path)
+        except OSError as exc:
+            self.notify(f"匯出失敗：{exc}")
+            return None
+
+    # ------------------------------------------------------ 壓縮 / 摘要
+
+    def start_compact(self, instruction: str, *, replace: bool) -> None:
+        """/compact（replace=True）與 /recap（replace=False）共用。"""
+        if not self.conv.messages:
+            self.notify("這個對話還沒有內容")
+            return
+        cfg = self.project.config
+        backend, why = compact_mod.resolve_backend(
+            self.project, str(cfg.get("compact_backend") or "auto"))
+        model = str(cfg.get("compact_model") or "")
+        if backend == "qwen":
+            model = ""          # Qwen 的模型由 qwen_model_path 唯一決定
+        if why:
+            self.notify(why)
+        keep = int(cfg.get("compact_keep_recent", compact_mod.KEEP_RECENT_DEFAULT))
+        if replace and len(self.conv.messages) <= keep:
+            self.notify(f"目前只有 {len(self.conv.messages)} 則訊息，"
+                        f"不到壓縮門檻（保留最近 {keep} 則），不用壓縮")
+            return
+        verb = "壓縮" if replace else "摘要"
+
+        def work():
+            summary, error = compact_mod.summarize(
+                self.project, self.conv.messages, backend=backend, model=model,
+                instruction=instruction, stopped=lambda: self.control.stop_requested)
+            if error:
+                self.notify(f"{verb}失敗：{error}")
+                return
+            if not replace:
+                self.notify_many([f"── 對話摘要（由 {self._backend_label(backend)} 產生）──",
+                                  *summary.splitlines(),
+                                  "──（這只是顯示，對話沒有被修改；要真的壓縮用 /compact）──"])
+                return
+            try:
+                covered, backup = compact_mod.compact(self.conv, summary, keep)
+            except compact_mod.BackupFailed as exc:
+                self.notify(f"壓縮已中止：{exc}")
+                return
+            if covered == 0:
+                self.notify("沒有可壓縮的訊息")
+                return
+            note = f"已壓縮 {covered} 則訊息成摘要，保留最近 {keep} 則"
+            if backup:
+                note += f"（原對話已備份到 {backup.name}）"
+            self.notify(note)
+
+        self._run_background(f"{verb}中（{self._backend_label(backend)}）…", work)
+
+    def _run_background(self, status: str, work) -> None:
+        """跑一件會花時間的事，期間鎖住 busy（跟送訊息共用同一把鎖）。"""
+        with self.busy_lock:
+            if self.busy:
+                self.notify("上一件事還在處理中，請稍候或 /stop")
+                return
+            self.busy = True
+            self.control = TurnControl()
+        self.status = status
+        self._touch()
+
+        def runner():
+            try:
+                work()
+            except Exception as exc:              # noqa: BLE001
+                self.notify(f"失敗：{type(exc).__name__}：{exc}")
+            finally:
+                self.busy = False
+                self.status = ""
+                self._touch()
+
+        threading.Thread(target=runner, daemon=True).start()
 
     def _mode_label(self) -> str:
         return {"auto": "自動", "claude": "Claude", "codex": "Codex",
                 "qwen": "Qwen（本機）"}[self.mode]
 
     def help_lines(self) -> list[str]:
-        return list(_HELP)
+        return commands_mod.help_lines()
+
+    def command_suggestions(self, prefix: str):
+        """輸入 / 開頭時的補全候選（給檢視層畫提示列）。"""
+        return commands_mod.suggest(prefix)
 
     # ------------------------------------------------------------ 送訊息
 
@@ -157,7 +395,9 @@ class TuiController:
         try:
             result = run_turn(self.project, conv, self.images_dir,
                               self.mode, self.model, text,
-                              {"permission": self.permission, "sandbox": self.sandbox},
+                              {"permission": self.permission,
+                               "sandbox": self.sandbox,
+                               "qwen_permission": self.qwen_permission},
                               self._emit, self.control)
             self._accumulate_usage(result)
         except Exception as exc:
@@ -248,9 +488,23 @@ class TuiController:
         if mode in _MODES:
             self.mode = mode
             self.model = model
+            self._remember_ui()
             self.notices.append(f"已切換：{self._mode_label()}"
                                 + (f" · {model}" if model else ""))
             self._touch()
+
+    def _remember_ui(self) -> None:
+        """把目前的後端／模型寫進對話檔，重開 ccb 才不會悄悄退回 auto。"""
+        self.conv.remember_ui(self.mode, self.model)
+        try:
+            self.conv.save()
+        except OSError:
+            pass
+
+    def _auto_can_reach_qwen(self) -> bool:
+        routes = self.project.config.get("routes") or {}
+        return any(isinstance(r, dict) and r.get("backend") == "qwen"
+                   for r in routes.values())
 
     def cycle_permission(self) -> None:
         i = (_PERMISSIONS.index(self.permission) + 1) % len(_PERMISSIONS)
@@ -284,7 +538,8 @@ class TuiController:
             return False
         self.conv = Conversation.new(self.chat_dir)
         self.pending = None
-        self.notices.append("已開新對話")
+        self._remember_ui()          # 新對話沿用目前的後端，不要退回 auto
+        self.notices.append(f"已開新對話（{self._mode_label()}）")
         self._touch()
         return True
 
@@ -305,6 +560,7 @@ class TuiController:
             return False
         self.conv = conv
         self.pending = None
+        self.mode, self.model = conv.recall_ui(default_mode=self.mode)
         self._touch()
         return True
 
@@ -318,6 +574,7 @@ class TuiController:
             conv.delete()
             if conv.id == self.conv.id:
                 self.conv = self._load_latest_or_new()
+                self.mode, self.model = self.conv.recall_ui(default_mode=self.mode)
                 self.pending = None
         self._touch()
 
@@ -346,6 +603,8 @@ class TuiController:
             "session": dict(self.session),
             "elapsed": int(time.time() - self.started_at),
             "rate_limit": dict(self.rate_limit),
+            "qwen_permission": self.qwen_permission,
+            "mouse": self.mouse_enabled,
         }
 
     def take_notices(self) -> list[str]:

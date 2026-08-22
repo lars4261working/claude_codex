@@ -1,0 +1,285 @@
+"""compact.py（/compact、/recap 的摘要與壓縮核心）測試。
+
+一律用 tests/fake_backend.py 的假後端（monkeypatch ccb.chat.backends.BACKEND_CLASSES），
+絕不啟動真的 claude/codex/qwen 行程；一律 tempfile，絕不碰使用者真實檔案。
+
+同時涵蓋 role="summary" 這個新角色在其他三層（conversation.build_messages /
+build_prompt、tuiview.build_lines）的渲染——這是「壓縮」這個功能能不能被使用者
+看懂、能不能被模型正確接續的關鍵，值得跨檔案一起測。
+"""
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import ccb.chat.backends as backends_mod
+from ccb.chat import compact as compact_mod
+from ccb.chat import tuiview
+from ccb.chat.conversation import Conversation
+from ccb.config import Project
+from ccb.markers import CCB_INTERNAL_MARKER
+from tests.fake_backend import make_fake
+
+
+def make_project() -> Project:
+    tmp = Path(tempfile.mkdtemp(prefix="ccb-compact-proj-"))
+    (tmp / ".ai-shared").mkdir()
+    return Project(tmp)
+
+
+def make_conv(n_pairs: int) -> Conversation:
+    """建一個有 n_pairs 組（使用者問＋Claude答）訊息的對話。"""
+    d = Path(tempfile.mkdtemp(prefix="ccb-compact-conv-"))
+    conv = Conversation.new(d)
+    for i in range(n_pairs):
+        conv.add_user(f"問{i}")
+        conv.add_assistant("claude", None, f"答{i}", True)
+    return conv
+
+
+# ------------------------------------------------------------------ 1. build_transcript
+
+class BuildTranscriptTest(unittest.TestCase):
+    def test_labels_user_assistant_summary(self):
+        messages = [
+            {"role": "user", "text": "使用者說的話"},
+            {"role": "assistant", "backend": "claude", "text": "Claude回覆"},
+            {"role": "summary", "text": "摘要內容", "covers": 3},
+        ]
+        transcript = compact_mod.build_transcript(messages)
+        self.assertIn("【使用者】使用者說的話", transcript)
+        self.assertIn("【Claude】Claude回覆", transcript)
+        self.assertIn("【更早的摘要】摘要內容", transcript)
+
+    def test_drops_oldest_when_over_limit_and_notes_count(self):
+        """超過字元上限時要從最舊的開始丟，並在最前面註明丟了幾則——
+        否則使用者看不出摘要漏掉了什麼。"""
+        messages = [{"role": "user", "text": f"訊息{i}" * 30} for i in range(6)]
+        transcript = compact_mod.build_transcript(messages, limit=300)
+        self.assertIn("因篇幅未納入", transcript)
+        self.assertIn("訊息5", transcript)      # 最新的一定留著
+        self.assertNotIn("訊息0", transcript)    # 最舊的被丟了
+
+    def test_empty_messages_are_skipped(self):
+        messages = [{"role": "user", "text": ""},
+                   {"role": "user", "text": "   "},
+                   {"role": "user", "text": "有內容"}]
+        transcript = compact_mod.build_transcript(messages)
+        self.assertEqual(transcript, "【使用者】有內容")
+
+
+# ------------------------------------------------------------------ 2. build_prompt
+
+class BuildPromptTest(unittest.TestCase):
+    def test_starts_with_ccb_internal_marker(self):
+        """`ccb sync` 靠這個標記整筆略過摘要 prompt，否則 HANDOFF.md 會被洗版。"""
+        messages = [{"role": "user", "text": "任意內容"}]
+        prompt = compact_mod.build_prompt(messages)
+        self.assertTrue(prompt.startswith(CCB_INTERNAL_MARKER))
+
+    def test_instruction_appears_in_prompt(self):
+        messages = [{"role": "user", "text": "任意內容"}]
+        prompt = compact_mod.build_prompt(messages, instruction="著重在 API 變更")
+        self.assertIn("著重在 API 變更", prompt)
+
+    def test_no_instruction_still_valid_prompt(self):
+        messages = [{"role": "user", "text": "任意內容"}]
+        prompt = compact_mod.build_prompt(messages, instruction="")
+        self.assertTrue(prompt.startswith(CCB_INTERNAL_MARKER))
+        self.assertIn("任意內容", prompt)
+
+
+# ------------------------------------------------------------------ 3. compact()
+
+class CompactTest(unittest.TestCase):
+    def test_below_keep_recent_threshold_is_noop(self):
+        conv = make_conv(2)   # 4 則訊息，keep_recent 預設 6 > 4
+        before = list(conv.messages)
+        covered, backup = compact_mod.compact(conv, "摘要文字")
+        self.assertEqual((covered, backup), (0, None))
+        self.assertEqual(conv.messages, before)
+
+    def test_normal_compaction_shape(self):
+        conv = make_conv(5)   # 10 則訊息
+        keep = 6
+        covered, backup = compact_mod.compact(conv, "摘要文字", keep_recent=keep)
+        self.assertEqual(covered, 10 - keep)
+        self.assertEqual(len(conv.messages), keep + 1)
+        self.assertEqual(conv.messages[0]["role"], "summary")
+        self.assertEqual(conv.messages[0]["covers"], covered)
+        self.assertEqual(conv.messages[0]["text"], "摘要文字")
+
+    def test_backup_is_written_under_chat_archive_with_full_pre_compact_content(self):
+        """「救得回來」的保證：備份必須是壓縮前的完整對話，且真的落在 chat/archive/。"""
+        conv = make_conv(5)
+        original = list(conv.messages)   # 壓縮前的淺拷貝：compact() 是整批換掉 messages，
+                                         # 不會原地修改這些 dict，所以這份拷貝仍代表壓縮前內容
+        covered, backup = compact_mod.compact(conv, "摘要文字", keep_recent=6)
+        self.assertIsNotNone(backup)
+        self.assertTrue(backup.is_file())
+        self.assertEqual(backup.parent, conv.chat_dir / "archive")
+        data = json.loads(backup.read_text(encoding="utf-8"))
+        self.assertEqual(data["messages"], original)
+
+    def test_watermark_clamped_to_new_message_count(self):
+        """壓縮前 seen 超前的後端，壓縮後不能超過新的訊息數，否則下次交接
+        會用負的 gap；seen=0（從沒交接過）要維持 0。"""
+        conv = make_conv(5)   # 10 則
+        conv.backends["claude"]["seen"] = 20   # 刻意設成超前
+        conv.backends["codex"]["seen"] = 0
+        compact_mod.compact(conv, "摘要文字", keep_recent=6)
+        new_len = len(conv.messages)   # keep_recent + 1 = 7
+        self.assertLessEqual(conv.backends["claude"]["seen"], new_len)
+        self.assertEqual(conv.backends["codex"]["seen"], 0)
+
+    def test_compact_saves_conversation_to_disk(self):
+        conv = make_conv(5)
+        compact_mod.compact(conv, "摘要文字", keep_recent=6)
+        saved = json.loads((conv.chat_dir / f"{conv.id}.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["messages"][0]["role"], "summary")
+
+
+# ------------------------------------------------------------------ 4. summarize()
+
+class SummarizeTest(unittest.TestCase):
+    """絕不呼叫真的 claude/codex/qwen：BACKEND_CLASSES 整個換成假後端。"""
+
+    def setUp(self):
+        self._orig_backend_classes = backends_mod.BACKEND_CLASSES
+
+    def tearDown(self):
+        backends_mod.BACKEND_CLASSES = self._orig_backend_classes
+
+    def test_success_path_returns_summary_and_empty_error(self):
+        backends_mod.BACKEND_CLASSES = {"claude": make_fake(reply="這是摘要文字")}
+        project = make_project()
+        text, error = compact_mod.summarize(
+            project, [{"role": "user", "text": "問題"}], backend="claude")
+        self.assertEqual(error, "")
+        self.assertEqual(text, "這是摘要文字")
+
+    def test_failure_path_returns_empty_text_and_error_message(self):
+        backends_mod.BACKEND_CLASSES = {
+            "claude": make_fake(reply="", ok=False, error="爆炸了")}
+        project = make_project()
+        text, error = compact_mod.summarize(
+            project, [{"role": "user", "text": "問題"}], backend="claude")
+        self.assertEqual(text, "")
+        self.assertEqual(error, "爆炸了")
+
+    def test_empty_conversation_returns_error(self):
+        backends_mod.BACKEND_CLASSES = {"claude": make_fake()}
+        project = make_project()
+        text, error = compact_mod.summarize(project, [], backend="claude")
+        self.assertEqual(text, "")
+        self.assertIn("還沒有內容", error)
+
+    def test_only_blank_messages_treated_as_empty_conversation(self):
+        backends_mod.BACKEND_CLASSES = {"claude": make_fake()}
+        project = make_project()
+        text, error = compact_mod.summarize(
+            project, [{"role": "user", "text": "   "}], backend="claude")
+        self.assertEqual(text, "")
+        self.assertIn("還沒有內容", error)
+
+    def test_unknown_backend_returns_error_without_touching_real_backends(self):
+        backends_mod.BACKEND_CLASSES = {"claude": make_fake()}
+        project = make_project()
+        text, error = compact_mod.summarize(
+            project, [{"role": "user", "text": "問題"}], backend="不存在的後端")
+        self.assertEqual(text, "")
+        self.assertIn("未知的摘要後端", error)
+
+
+# ------------------------------------------------------------------ 5. context_stats()
+
+class ContextStatsTest(unittest.TestCase):
+    def test_char_counts_and_role_breakdown(self):
+        conv = make_conv(0)
+        conv.messages = [
+            {"role": "user", "text": "使用者" * 2},        # 3字*2 = 6 字元
+            {"role": "assistant", "backend": "claude", "text": "AI回覆" * 3},  # 4字*3 = 12 字元
+            {"role": "summary", "text": "摘要" * 4, "covers": 2},  # 2字*4 = 8 字元
+        ]
+        stats = compact_mod.context_stats(conv)
+        self.assertEqual(stats["messages"], 3)
+        self.assertEqual(stats["user_chars"], 6)
+        self.assertEqual(stats["assistant_chars"], 12)
+        self.assertEqual(stats["summary_chars"], 8)
+        self.assertEqual(stats["chars"], 6 + 12 + 8)
+        self.assertEqual(stats["approx_tokens"], int((6 + 12 + 8) / 1.6))
+
+
+# ------------------------------------------------------------------ 6. summary role 的跨層渲染
+
+class SummaryRoleCrossLayerTest(unittest.TestCase):
+    """role="summary" 是這次新增的角色，必須在三層都正確渲染，
+    否則使用者或模型會看不出「這裡壓縮過」。"""
+
+    def _conv_with_summary(self):
+        d = Path(tempfile.mkdtemp(prefix="ccb-compact-summary-"))
+        conv = Conversation.new(d)
+        conv.messages.append({"role": "summary", "text": "摘要內容",
+                              "covers": 5, "ts": 0})
+        return conv
+
+    def test_build_messages_places_summary_at_user_role_with_prefix(self):
+        conv = self._conv_with_summary()
+        msgs = conv.build_messages("claude")
+        self.assertEqual(len(msgs), 1)
+        self.assertEqual(msgs[0]["role"], "user")
+        self.assertIn("先前 5 則對話的摘要", msgs[0]["content"])
+        self.assertIn("摘要內容", msgs[0]["content"])
+
+    def test_build_prompt_labels_summary_with_handoff_tag(self):
+        conv = self._conv_with_summary()
+        prompt = conv.build_prompt("claude", "新問題")
+        self.assertIn("【先前 5 則對話的摘要】", prompt)
+        self.assertIn("摘要內容", prompt)
+        self.assertTrue(prompt.endswith("新問題"))
+
+    def test_tuiview_build_lines_renders_meta_style_heading(self):
+        conv = self._conv_with_summary()
+        lines = tuiview.build_lines({"messages": conv.messages}, width=80)
+        heading = next((text for text, style in lines if text.startswith("✻")), None)
+        self.assertIsNotNone(heading, "沒有找到 ✻ 開頭的摘要標題行")
+        self.assertIn("先前 5 則對話已壓縮成摘要", heading)
+        found_style = next(style for text, style in lines if text.startswith("✻"))
+        self.assertEqual(found_style, "meta")
+
+
+
+class BackupFailureTest(unittest.TestCase):
+    """備份寫不出去時，壓縮必須完全不動對話。
+
+    壓縮會蓋掉原始訊息，沒有備份就等於永久刪除。這條測試把
+    「寧可什麼都不做」的行為鎖住——曾經的實作是備份失敗照樣壓縮。
+    """
+
+    def test_backup_failure_aborts_without_touching_conversation(self):
+        chat_dir = Path(tempfile.mkdtemp(prefix="ccb-backupfail-"))
+        conv = Conversation.new(chat_dir)
+        for i in range(10):
+            conv.add_user(f"問{i}")
+            conv.add_assistant("claude", None, f"答{i}", True)
+        before = [dict(m) for m in conv.messages]
+        before_seen = {k: dict(v) for k, v in conv.backends.items()}
+
+        original = compact_mod.archive
+        compact_mod.archive = lambda c: None      # 模擬磁碟滿 / 沒權限
+        try:
+            with self.assertRaises(compact_mod.BackupFailed):
+                compact_mod.compact(conv, "摘要", keep_recent=6)
+        finally:
+            compact_mod.archive = original
+
+        self.assertEqual(conv.messages, before, "壓縮中止後訊息不該被更動")
+        self.assertEqual(conv.backends, before_seen, "水位線也不該被更動")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -69,6 +69,8 @@
   .msg.error .body { border-color: var(--err); }
   .msg .errline { color: var(--err); font-size: 13px; margin-top: 6px; }
   .activity { font-size: 12px; color: var(--dim); margin: 2px 0 2px 4px; }
+  .msg.summary { opacity: .82; border-left: 3px solid var(--dim); padding-left: 10px; }
+  .msg.summary .chip.meta { background: transparent; border: 1px solid var(--dim); color: var(--dim); }
   .body code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; font-size: 13px; }
   .body pre {
     background: var(--panel2); padding: 10px; border-radius: 8px;
@@ -221,6 +223,16 @@ function addMessage(msg) {
   const div = document.createElement("div");
   div.className = "msg " + msg.role + (msg.ok === false ? " error" : "");
   let whoHtml = "";
+  if (msg.role === "summary") {
+    // /compact 的摘要：明確標示這裡壓縮過，別讓人以為對話憑空消失
+    div.className = "msg summary";
+    div.innerHTML =
+      `<div class="who"><span class="chip meta">✻ 先前 ${msg.covers || "?"} 則對話已壓縮成摘要</span></div>` +
+      `<div class="body">${renderMarkdown(msg.text || "")}</div>`;
+    $("messages").appendChild(div);
+    scrollBottom();
+    return div;
+  }
   if (msg.role === "assistant") {
     const b = msg.backend || "claude";
     whoHtml = `<div class="who"><span class="chip ${b}">${backendLabel(b)}</span>` +
@@ -354,6 +366,14 @@ function renderState(st) {
     appliedDefaults = true;
   }
   currentId = st.current.id;
+  // 恢復這個對話上次用的後端／模型。不做的話每次重開瀏覽器都會退回 auto，
+  // 而預設路由表沒有任何類別會選到 Qwen——使用者就會遇到
+  // 「我明明選了 Qwen，怎麼是 Claude 回話」。
+  const savedUi = st.current.ui || {};
+  if (savedUi.mode) {
+    backend = savedUi.mode;
+    if (savedUi.model) modelChoice[backend] = savedUi.model;
+  }
   renderSidebar(st);
   // 訊息
   $("messages").innerHTML = "";
@@ -463,7 +483,7 @@ $("textInput").addEventListener("input", function () {
 });
 
 // ---------------- 啟動 ----------------
-setBackend("auto");
+setBackend(backend);          // 實際值由 renderState 依對話記錄恢復
 api("/api/state").then(renderState);
 connectSSE();
 </script>

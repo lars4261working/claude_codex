@@ -167,6 +167,98 @@ TUI 切換流的交接單位是「整個 session」；統一對話介面把交�
   `ccb sync` 收割時用 `markers.extract_chat_user_text()` 只取真正的使用者
   訊息，HANDOFF.md 不會被前言污染。
 
+## 斜線指令與對話壓縮
+
+### 為什麼指令集中在 commands.py 的註冊表
+
+`ccb tui` 的每個 `/` 指令都是一筆 `Command`（`ccb/chat/commands.py`）：
+名稱、所屬分組、一句話說明、處理函式、參數提示、別名。指令**不**散落在
+`controller.py` 或 `tui.py` 裡各自 `if line == "/xxx"` 判斷，因為說明
+（`/help`）、自動補全（`Tab`、輸入 `/` 時的提示列）、錯字建議
+（「你是不是要打 …」）這三件事都得讀同一份「目前有哪些指令」的清單——
+分開維護遲早會兜不攏（例如補全知道某個指令，`/help` 卻忘了列）。做成
+同一份 `COMMANDS` 註冊表後，`help_lines()` / `suggest()` /
+`did_you_mean()` / `dispatch()` 全部從這裡讀，新增一個指令只要加一筆
+`Command`，三件事自動一起跟上，不需要改三個地方。
+
+`dispatch()` 找不到指令時用 `difflib.get_close_matches()`
+（`did_you_mean()`，`cutoff=0.6`）給一個最接近的既有指令名或別名；
+`suggest()` 給 `Tab` 補全與提示列用，依 `ALL_NAMES`（含別名，已排序去重）
+比對前綴。
+
+### controller 與 view 的分工：request_view()
+
+`TuiController`（`controller.py`）是無 curses、可單元測試的狀態機；
+`_View`（`tui.py`）只負責把 `snapshot()` 畫出來、把按鍵丟進
+`handle_input()`。但有些事只有握著 curses/終端機的 view 做得到——開一個
+浮層選單（`/resume`、`/help`）、把文字填進輸入框（`/rewind` 把上一輪的
+問題放回去讓你改寫）、切換終端機的滑鼠回報（`/mouse`）。controller 處理
+指令時不能直接動 curses 物件，所以改用排隊機制：
+
+```
+commands.py 的 handler          controller.request_view(kind, payload)
+        │                              │  append 進 view_requests
+        ▼                              ▼
+   純狀態變更（mode/conv/…）    tui.py 每次 _submit() 之後
+                                 呼叫 take_view_requests() 取出並執行
+```
+
+目前有三種 `kind`：`request_view("overlay", "conv")`（`/resume`，開對話清單
+浮層）、`request_view("input", text)`（`/rewind`，把文字填回輸入框）、
+`request_view("mouse", enabled)`（`/mouse`，切換終端機滑鼠回報）。
+`take_view_requests()` 是唯一的消費點，取出後立刻清空，保證同一個請求
+不會被執行兩次。
+
+### 壓縮的資料流與 role="summary"
+
+`/compact`（覆蓋對話）與 `/recap`（只顯示不修改）共用 `compact.py`：
+`resolve_backend()` 先把 `compact_backend` 的設定值（預設 `"auto"`）解析成
+實際要用的後端——`"auto"` 不是隨機挑，是「用最省的那個」：探測本機 Qwen
+服務是否**已經**載入（`backends._qwen_health()` 打一次健康檢查），已載入
+就用它（免費、離線、不動 Max Plan 額度），否則不為了摘要另外花好幾分鐘去
+載 52 GB 權重，退回 Claude haiku；`controller.start_compact()` 會把
+`resolve_backend()` 回傳的原因文字（例如「本機 Qwen 服務已載入，直接用
+它」）用 `notify()` 顯示出來，讓使用者知道這次摘要實際跑在哪。解析出後端
+之後，`build_transcript()` 把訊息攤平成摘要器讀得懂的文字（從最新往回收，
+超過 `_TRANSCRIPT_LIMIT` 就丟最舊的）→ `build_prompt()` 包成帶
+`<ccb-internal>` 標記的 prompt → `summarize()` 用解析出的後端／
+`compact_model` 跑一次真模型呼叫（不是規則式抓關鍵字）→ 拿到摘要文字後，
+`/compact` 才呼叫 `compact()` 真正動對話；`/recap` 到這步就結束，只把
+結果丟回聊天視窗。
+
+`compact()` 產生的訊息既不是 user 也不是 assistant，而是第三種角色
+`role="summary"`——渲染層要看得出「這裡壓縮過」，模型也要看得到「這是
+摘要，不是誰說過的話」的明確標示。這個角色在四個地方各自渲染：
+
+| 位置 | 檔案 / 函式 | 呈現方式 |
+|---|---|---|
+| 送給 Qwen 的訊息清單 | `conversation.py` `build_messages()` | 放在 `role="user"` 位置（給模型的背景資料，不是模型說過的話） |
+| Claude/Codex 的交接前言 | `conversation.py` `_format_gap()` | `【先前 N 則對話的摘要】` 標籤 |
+| 終端 UI | `tuiview.py` `build_lines()` | `✻` 開頭、`meta` 樣式（跟一般回覆的顏色不同） |
+| 網頁 UI | `static/index.html` | `.msg.summary` class（淡化透明度 + 左邊框） |
+
+### 壓縮時必須修正水位線
+
+`conv.backends[*]["seen"]` 記的是「這個後端已經看過對話前幾則」的**訊息
+索引**。壓縮把 `conv.messages` 前面一段整串換成一則摘要，索引整體往前
+位移；`compact()`（`compact.py`）壓縮完一定要跟著位移每個後端的 `seen`
+（`seen - cut + 1`，並夾在 `[0, len(messages)]` 之間），否則下次
+`build_prompt()` 算交接缺口時，索引指向的位置已經是別的訊息，會把不該
+重送的內容再送一次，或者漏送真正沒看過的部分。同一個坑
+`controller.pop_last_exchange()`（`/rewind`）也處理過一次——凡是會讓
+`conv.messages` 長度改變的操作，都要重新檢查水位線。
+
+### 摘要 prompt 不能污染 HANDOFF.md
+
+`compact.py` 的摘要 prompt 開頭帶 `markers.CCB_INTERNAL_MARKER`
+（`<ccb-internal>`）。這個 prompt 會被摘要用的後端 CLI（Claude/Codex）
+原封不動記進它自己的原生 session 紀錄，而 `ccb sync` 又會去讀那份紀錄；
+`claude_source.py` / `codex_source.py` 的 `_SKIP_MARKERS` 清單裡有這個
+標記，比對到就把整筆訊息略過，不會被收進 `HANDOFF.md`——跟 chat 本身的
+交接前言用同一套機制（`CHAT_PREAMBLE_PREFIX` / `extract_chat_user_text()`）
+處理，差別只在交接前言是「取出真正的使用者訊息保留」，`ccb-internal`
+是「整筆都不是真人講的話，直接丟棄」。
+
 ## 本機 Qwen 的代理層
 
 Claude 與 Codex 各是「把 prompt 丟給一個本身就有完整 harness 的 CLI」——

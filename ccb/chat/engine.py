@@ -143,6 +143,10 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
                 "qwen_tool_budget_chars", "qwen_bash_timeout",
             )
         }
+        # 前端（/qperm）可以就這一回合覆寫權限，不必去改 config.json
+        override = options.get("qwen_permission")
+        if override:
+            backend_options["qwen"]["qwen_permission"] = override
         backend_options["qwen"]["history"] = qwen_history
         backend_options["qwen"]["history_has_other_ai"] = qwen_mixed
     result = backend.run(
