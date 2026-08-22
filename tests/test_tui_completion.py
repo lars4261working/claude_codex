@@ -14,8 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ccb.chat.controller import TuiController
 from ccb.chat.inputbuffer import InputBuffer
-from ccb.chat.tui import (_CLICK, _MOUSE_IGNORE, _WHEEL_DOWN, _WHEEL_UP,
-                          _View, _common_prefix)
+from ccb.chat import tui as tui_mod
+from ccb.chat.tui import (_DRAG, _MOUSE_IGNORE, _PRESS, _RELEASE, _WHEEL_DOWN,
+                          _WHEEL_UP, _View, _common_prefix)
 from ccb.config import Project
 
 
@@ -331,20 +332,19 @@ class MouseEventTest(unittest.TestCase):
         self.assertEqual(_View._mouse_event("64;10;5M"), _WHEEL_UP)
         self.assertEqual(_View._mouse_event("65;10;5M"), _WHEEL_DOWN)
 
-    def test_left_press_becomes_a_click_with_zero_based_coords(self):
-        self.assertEqual(_View._mouse_event("0;13;7M"), (_CLICK, 12, 6))
+    def test_left_button_has_three_states(self):
+        """按下→放開＝點擊；按下→移動→放開＝框選。三個都要分得出來。"""
+        self.assertEqual(_View._mouse_event("0;13;7M"), (_PRESS, 12, 6))
+        self.assertEqual(_View._mouse_event("32;13;9M"), (_DRAG, 12, 8))
+        self.assertEqual(_View._mouse_event("0;13;9m"), (_RELEASE, 12, 8))
 
-    def test_release_is_ignored(self):
-        """按下＋放開是兩個事件；兩個都收下的話一次點擊會切換兩次。"""
-        self.assertEqual(_View._mouse_event("0;13;7m"), _MOUSE_IGNORE)
-
-    def test_drag_and_other_buttons_are_ignored(self):
-        self.assertEqual(_View._mouse_event("32;13;7M"), _MOUSE_IGNORE)  # 拖曳
+    def test_other_buttons_are_ignored(self):
         self.assertEqual(_View._mouse_event("2;13;7M"), _MOUSE_IGNORE)   # 右鍵
+        self.assertEqual(_View._mouse_event("1;13;7M"), _MOUSE_IGNORE)   # 中鍵
 
-    def test_modifier_keys_still_count_as_a_click(self):
+    def test_modifier_keys_still_count_as_the_left_button(self):
         """Shift/Alt/Ctrl 只是加修飾位（4/8/16），按的還是左鍵。"""
-        self.assertEqual(_View._mouse_event("16;3;4M"), (_CLICK, 2, 3))
+        self.assertEqual(_View._mouse_event("16;3;4M"), (_PRESS, 2, 3))
 
     def test_malformed_sequences_never_raise(self):
         for bad in ("", "abc", "0;M", "0;x;y M"):
@@ -352,33 +352,109 @@ class MouseEventTest(unittest.TestCase):
 
     def test_prefixed_form_is_parsed_too(self):
         """自行組裝跳脫序列時拿到的是含 `[<` 前綴的整串。"""
-        self.assertEqual(_View._sgr_mouse("[<0;3;9M"), (_CLICK, 2, 8))
+        self.assertEqual(_View._sgr_mouse("[<0;3;9M"), (_PRESS, 2, 8))
 
 
-class ClickDispatchTest(unittest.TestCase):
-    """點擊只有座標、沒有元件，靠畫的時候記下的「螢幕列 → 目標」對應。"""
+class ClickAndSelectTest(unittest.TestCase):
+    """同一組左鍵事件的兩種結局：原地放開＝點擊，拖過一段＝框選複製。
+
+    ccb 自己做框選是因為開了滑鼠回報之後，終端機自己的框選就沒了——
+    而點擊展開思考跟框選複製是同一個開關的兩面，不能只要一個
+    （實際回報：「我怎麼線怎不能複製了 滑鼠拖動文字」）。
+    """
 
     def setUp(self):
         self.view = _make_view()
         self.view.overlay = None
         self.view.dirty = threading.Event()
         self.view._hits = {7: "1000.500000#0"}
+        self.view._rows = {5: "第一行文字", 6: "  中間這行", 7: "💭 思考 3 段"}
+        self.view._press = None
+        self.view._sel = None
+        self.view._dragging = False
+        self.copied = []
+        self._real = tui_mod.commands_mod.copy_to_clipboard
+        tui_mod.commands_mod.copy_to_clipboard = lambda t: self.copied.append(t)
 
-    def test_clicking_a_summary_toggles_that_block(self):
-        self.view._on_click(4, 7)
+    def tearDown(self):
+        tui_mod.commands_mod.copy_to_clipboard = self._real
+
+    def _press_release(self, x, y):
+        self.view._on_mouse(_PRESS, x, y)
+        self.view._on_mouse(_RELEASE, x, y)
+
+    # ---------------------------------------------------- 點擊
+    def test_press_and_release_in_place_toggles_that_block(self):
+        self._press_release(4, 7)
         self.assertEqual(self.view.ctl.expanded_thinking, {"1000.500000#0"})
-        self.view._on_click(4, 7)
+        self._press_release(4, 7)
         self.assertEqual(self.view.ctl.expanded_thinking, set())
+        self.assertEqual(self.copied, [], "沒有拖曳就不該複製")
 
     def test_clicking_empty_space_does_nothing(self):
-        self.view._on_click(4, 3)
+        self._press_release(4, 3)
         self.assertEqual(self.view.ctl.expanded_thinking, set())
 
-    def test_clicks_are_ignored_while_an_overlay_is_open(self):
+    def test_mouse_is_ignored_while_an_overlay_is_open(self):
         """浮層蓋在對話上，底下那些列的座標已經不代表原來的東西了。"""
         self.view.overlay = {"kind": "info", "items": [], "sel": 0, "scroll": 0}
-        self.view._on_click(4, 7)
+        self._press_release(4, 7)
         self.assertEqual(self.view.ctl.expanded_thinking, set())
+        self.assertIsNone(self.view._sel)
+
+    # ---------------------------------------------------- 框選
+    def test_dragging_selects_and_copies_on_release(self):
+        self.view._on_mouse(_PRESS, 0, 5)
+        self.view._on_mouse(_DRAG, 5, 5)
+        self.view._on_mouse(_RELEASE, 5, 5)
+        self.assertEqual(self.copied, ["第一行文字"[:3]])
+        self.assertEqual(self.view.ctl.expanded_thinking, set(),
+                         "拖曳過就不該再被當成點擊")
+
+    def test_drag_does_not_fire_a_click_even_on_a_summary_line(self):
+        self.view._on_mouse(_PRESS, 0, 7)
+        self.view._on_mouse(_DRAG, 6, 7)
+        self.view._on_mouse(_RELEASE, 6, 7)
+        self.assertEqual(self.view.ctl.expanded_thinking, set())
+        self.assertEqual(len(self.copied), 1)
+
+    def test_selection_spans_multiple_rows(self):
+        self.view._on_mouse(_PRESS, 2, 5)
+        self.view._on_mouse(_DRAG, 3, 6)
+        self.view._on_mouse(_RELEASE, 3, 6)
+        self.assertEqual(self.copied, ["一行文字\n  中"])
+
+    def test_dragging_backwards_gives_the_same_text(self):
+        self.view._on_mouse(_PRESS, 5, 5)
+        self.view._on_mouse(_DRAG, 0, 5)
+        self.view._on_mouse(_RELEASE, 0, 5)
+        self.assertEqual(self.copied, ["第一行文字"[:3]])
+
+    def test_a_drag_that_never_leaves_the_cell_is_still_a_click(self):
+        """手抖一下不該讓「點一下展開」失效。"""
+        self.view._on_mouse(_PRESS, 4, 7)
+        self.view._on_mouse(_DRAG, 4, 7)
+        self.view._on_mouse(_RELEASE, 4, 7)
+        self.assertEqual(self.view.ctl.expanded_thinking, {"1000.500000#0"})
+        self.assertEqual(self.copied, [])
+
+    def test_release_without_press_is_harmless(self):
+        self.view._on_mouse(_RELEASE, 4, 7)
+        self.assertEqual(self.view.ctl.expanded_thinking, set())
+        self.assertEqual(self.copied, [])
+
+    # ---------------------------------------------------- 座標計算
+    def test_bounds_are_normalised_and_include_the_cursor_cell(self):
+        self.view._sel = ((6, 4), (5, 1))
+        self.assertEqual(self.view._sel_bounds(), ((5, 1), (6, 5)))
+
+    def test_row_span_covers_first_middle_and_last_rows(self):
+        bounds = ((5, 2), (7, 4))
+        self.assertEqual(_View._row_span(4, bounds, 40), (None, None))
+        self.assertEqual(_View._row_span(5, bounds, 40), (2, 40))
+        self.assertEqual(_View._row_span(6, bounds, 40), (0, 40))
+        self.assertEqual(_View._row_span(7, bounds, 40), (0, 4))
+        self.assertEqual(_View._row_span(8, bounds, 40), (None, None))
 
 
 if __name__ == "__main__":

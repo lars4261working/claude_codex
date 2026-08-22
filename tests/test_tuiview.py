@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ccb.chat.tuiview import (build_lines, build_lines_with_hits, char_width,
-                             display_width, thinking_key, wrap_text)
+                             col_slice, display_width, thinking_key, wrap_text)
 
 
 class WidthTest(unittest.TestCase):
@@ -265,6 +265,28 @@ class ThinkingClickTest(unittest.TestCase):
         _, hit = self._find({"messages": [], "pending": pending,
                              "expand_thinking": False, "mouse": True}, "思考 1 段")
         self.assertEqual(hit, "p#0")
+
+
+class ColSliceTest(unittest.TestCase):
+    """框選是用螢幕欄位講話的，字串是用字元存的——CJK 一個字佔兩欄。"""
+
+    def test_ascii_is_one_to_one(self):
+        self.assertEqual(col_slice("abcdef", 1, 4), ("bcd", 1))
+
+    def test_wide_chars_count_as_two_columns(self):
+        self.assertEqual(col_slice("第一行文字", 0, 6), ("第一行", 0))
+        self.assertEqual(col_slice("第一行文字", 4, 10), ("行文字", 4))
+
+    def test_a_wide_char_straddling_the_edge_is_kept_whole(self):
+        """切一半會變成亂碼；整個算進來，並回報它真正的起始欄。"""
+        self.assertEqual(col_slice("第一行", 1, 4), ("第一", 0))
+
+    def test_mixed_width(self):
+        self.assertEqual(col_slice("ab中cd", 2, 4), ("中", 2))
+
+    def test_out_of_range_gives_empty(self):
+        self.assertEqual(col_slice("abc", 10, 20)[0], "")
+        self.assertEqual(col_slice("", 0, 5)[0], "")
 
 
 if __name__ == "__main__":

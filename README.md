@@ -174,7 +174,7 @@ ccb sync --recent        # 重新匯入最近一個 session
 | `/copy` | 複製回覆到剪貼簿 |
 | `/scope [目錄\|clear]` | 把專案外的目錄加進 Qwen 唯讀範圍 |
 | `/unload` | 卸載本機模型釋放記憶體（下次用會自動重載） |
-| `/mouse` | 切換滑鼠（預設開啟：滾輪＋點開思考；關掉才能直接框選複製） |
+| `/mouse` | 切換滑鼠（預設開啟：滾輪、拖曳選取即複製、點一下展開思考） |
 | `/route` | 檢查自動模式的路由表 |
 | `/help` | 顯示完整指令說明 |
 
@@ -238,7 +238,7 @@ ccb sync --recent        # 重新匯入最近一個 session
 | `compact_backend` | `"auto"` | `/compact` `/recap` 用哪個後端跑摘要：`auto` / `claude` / `codex` / `qwen`；`auto`＝本機 Qwen 服務已經載入好就用它（免費、離線、不動 Max 額度），沒載入就不為了摘要另外載入 52 GB 權重，退回 Claude haiku |
 | `compact_model` | `"haiku"` | 摘要用的模型；空字串＝該後端預設 |
 | `compact_keep_recent` | `6` | 壓縮後保留最近幾則原文，其餘進摘要 |
-| `tui_mouse` | `true` | `ccb tui` 的滑鼠：滾輪捲動、點一下展開思考。開著時終端機左鍵框選會被吃掉，需按 Option/Fn/Shift 繞過或改用 `/copy`；`/mouse` 可關 |
+| `tui_mouse` | `true` | `ccb tui` 的滑鼠：滾輪捲動、拖曳選取即複製、點一下展開思考。框選由 ccb 自己做（終端機原生框選會被關掉）；`/mouse` 可關回原生行為 |
 | `tui_startup` | `true` | `ccb tui` 啟動時是否先顯示環境摘要與「繼續／開新對話／切換 AI」的啟動畫面；設 `false`（或 `ccb tui --no-splash`）沿用舊行為，直接載入最近的對話 |
 
 > 摘要不需要推理能力，需要的是忠實地不漏掉重點，所以預設優先用已經常駐的本機

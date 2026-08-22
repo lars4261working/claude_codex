@@ -119,6 +119,23 @@ def _clipboard_command() -> list[str] | None:
     return None
 
 
+def copy_to_clipboard(text: str) -> str | None:
+    """把文字送進系統剪貼簿。成功回 None，失敗回一句要顯示給使用者的話。
+
+    /copy 與滑鼠框選都走這裡——兩條路的失敗訊息應該一模一樣。
+    """
+    if not text:
+        return "沒有選到任何文字"
+    cmd = _clipboard_command()
+    if cmd is None:
+        return "這台機器找不到剪貼簿指令（pbcopy / wl-copy / xclip）"
+    try:
+        subprocess.run(cmd, input=text.encode("utf-8"), check=True, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"複製失敗：{exc}"
+    return None
+
+
 def _cmd_copy(ctl, arg):
     """複製回覆到剪貼簿——比用滑鼠框選可靠，而且不會把行號/邊框一起框進去。"""
     index = None
@@ -132,16 +149,8 @@ def _cmd_copy(ctl, arg):
     if text is None:
         ctl.notify("沒有可複製的內容")
         return
-    cmd = _clipboard_command()
-    if cmd is None:
-        ctl.notify("這台機器找不到剪貼簿指令（pbcopy / wl-copy / xclip）")
-        return
-    try:
-        subprocess.run(cmd, input=text.encode("utf-8"), check=True, timeout=10)
-    except (OSError, subprocess.SubprocessError) as exc:
-        ctl.notify(f"複製失敗：{exc}")
-        return
-    ctl.notify(f"已複製 {len(text)} 字元到剪貼簿")
+    problem = copy_to_clipboard(text)
+    ctl.notify(problem or f"已複製 {len(text)} 字元到剪貼簿")
 
 
 def _cmd_export(ctl, arg):

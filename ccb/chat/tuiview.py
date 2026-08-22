@@ -61,6 +61,26 @@ def wrap_text(text: str, width: int) -> list[str]:
     return lines
 
 
+def col_slice(text: str, lo: int, hi: int) -> tuple[str, int]:
+    """取顯示欄位 [lo, hi) 範圍內的子字串，回傳 (子字串, 它實際的起始欄)。
+
+    框選是用「螢幕座標」講話的，但字串是用「字元」存的——CJK 一個字佔兩欄，
+    兩者不能直接當索引用。寬字元也不切半：只要跟範圍有交集就整個算進來，
+    所以實際起始欄可能比 lo 小一格（呼叫端畫反白時要用回傳的那個欄位）。
+    """
+    out, start, col = "", None, 0
+    for ch in text:
+        w = char_width(ch)
+        if col < hi and col + w > lo:
+            if start is None:
+                start = col
+            out += ch
+        col += w
+        if col >= hi:
+            break
+    return out, (start if start is not None else min(lo, col))
+
+
 def _activity_line(text: str) -> tuple[str, str]:
     """一則活動 → (要顯示的文字, 樣式)。
 

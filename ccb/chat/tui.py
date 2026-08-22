@@ -19,9 +19,10 @@ import threading
 import time
 
 from ..config import Project
+from . import commands as commands_mod
 from .controller import TuiController
 from .inputbuffer import InputBuffer
-from .tuiview import build_lines_with_hits, display_width
+from .tuiview import build_lines_with_hits, col_slice, display_width
 
 _STYLE_ATTR = {}
 
@@ -29,8 +30,12 @@ _STYLE_ATTR = {}
 _WHEEL_UP = "\x00wheel_up"
 _WHEEL_DOWN = "\x00wheel_down"
 _MOUSE_IGNORE = "\x00mouse_ignore"
-# 左鍵點擊：以 (_CLICK, x, y) 傳出去（0 起算的螢幕座標）
-_CLICK = "\x00click"
+# 左鍵三態：以 (種類, x, y) 傳出去（0 起算的螢幕座標）。
+# 點擊與框選是同一組事件的兩種結局：按下→放開＝點擊，按下→移動→放開＝框選。
+_PRESS = "\x00press"
+_DRAG = "\x00drag"
+_RELEASE = "\x00release"
+_MOUSE_KINDS = (_PRESS, _DRAG, _RELEASE)
 
 
 def _fmt_n(n: int) -> str:
@@ -95,13 +100,17 @@ def set_bracketed_paste(enabled: bool) -> None:
 def set_mouse_reporting(enabled: bool) -> None:
     """開/關終端機的滑鼠回報。
 
-    開啟時可以用滾輪捲動、可以點開收合起來的思考，但**無法用滑鼠框選複製**
-    （左鍵事件被程式收走——這是同一件事的兩面：要收得到點擊，就收得走框選）。
+    開啟時滾輪可捲動、可以點開收合的思考、可以拖曳框選（框選由 ccb 自己做，
+    見 `_View._on_release`）。終端機自己的框選會失效——左鍵事件被程式收走了，
+    這是同一件事的兩面：要收得到點擊，就收得走框選。
+
+    `?1002h`（button-event tracking）是框選需要的：沒有它只收得到按下與放開，
+    收不到中間的移動，就分不出「點一下」和「拖一段」。
     多數終端機可按住修飾鍵繞過：iTerm2 是 Option、macOS 內建終端機是 Fn、
     多數 Linux 終端機是 Shift。
     """
-    _write_term("\x1b[?1000h\x1b[?1006h" if enabled
-                else "\x1b[?1006l\x1b[?1000l")
+    _write_term("\x1b[?1000h\x1b[?1002h\x1b[?1006h" if enabled
+                else "\x1b[?1006l\x1b[?1002l\x1b[?1000l")
 
 
 # 內部訊號：不是真的按鍵，用獨立物件避免跟任何字元/鍵碼撞號
@@ -231,6 +240,10 @@ class _View:
         self.frame = 0
         self.overlay = None          # {"kind","items","sel","scroll"}
         self._hits: dict[int, str] = {}   # 螢幕列 → 點下去要切換的思考區塊鍵
+        self._rows: dict[int, str] = {}   # 螢幕列 → 那一列畫了什麼（框選要取字）
+        self._press = None                # 左鍵按下的位置，還沒放開
+        self._sel = None                  # ((列,欄), (列,欄))：選取的兩端
+        self._dragging = False
         self.pasting = False         # 正在接收貼上的內容（換行不可當送出）
         # 目前的浮層是不是從啟動畫面進來的。是的話關掉它要**回啟動畫面**，
         # 而不是掉進對話裡——按「調整設定」不等於「決定接續上次對話」。
@@ -256,7 +269,7 @@ class _View:
         in_y0 = rows - 3 - input_h
         sep1_y = in_y0 - 1
         self._draw_header(snap, cols)
-        self._hits = {}
+        self._hits, self._rows = {}, {}
         # 啟動畫面與設定面板要獨佔版面：這兩個都是整頁的東西，讓對話從浮層
         # 兩側露出來會糊成一片（實際回報過「看不出改了什麼」）。
         # 模型/skill/對話清單那種小選單則維持疊在對話上，看得到脈絡比較好選。
@@ -314,12 +327,24 @@ class _View:
         max_off = max(0, total - view_h)
         self.scroll_off = min(self.scroll_off, max_off)
         start = max(0, total - view_h - self.scroll_off)
+        bounds = self._sel_bounds()
         for i, (text, style) in enumerate(lines[start:start + view_h]):
-            _addstr(self.stdscr, top + i, 0, text,
-                    _STYLE_ATTR.get(style, curses.A_NORMAL), cols - 1)
+            row = top + i
+            attr = _STYLE_ATTR.get(style, curses.A_NORMAL)
+            _addstr(self.stdscr, row, 0, text, attr, cols - 1)
             # 捲動之後同一行會落在不同的螢幕列，所以對應表每次重畫都要重建
+            self._rows[row] = text
             if hits[start + i]:
-                self._hits[top + i] = hits[start + i]
+                self._hits[row] = hits[start + i]
+            if bounds:
+                lo, hi = self._row_span(row, bounds, cols - 1)
+                if lo is not None:
+                    # 反白是「重畫一次選到的那一段」，不是另一層——這樣寬字元的
+                    # 起始欄由 col_slice 算，不必自己維護第二套座標。
+                    sub_text, at = col_slice(text, lo, hi)
+                    if sub_text:
+                        _addstr(self.stdscr, row, at, sub_text,
+                                attr | curses.A_REVERSE, cols - 1 - at)
 
     def _draw_stats(self, snap, y, cols) -> None:
         mode = {"auto": "自動路由", "claude": "Claude", "codex": "Codex",
@@ -375,9 +400,9 @@ class _View:
                 "Ctrl+P模型 · Ctrl+L對話 · /help")
         # 滾輪關著時要讓人知道「可以框選」也知道「滾輪去哪了」——
         # 否則習慣用滾輪的人會以為壞掉。
-        hint += (" · 可框選複製（滾輪/點開思考:/mouse）"
+        hint += (" · 終端機框選（滾輪/點開思考:/mouse）"
                  if not snap.get("mouse", False)
-                 else " · 滾輪＋點開思考（框選需 /mouse 關閉）")
+                 else " · 拖曳選取即複製 · 點一下展開思考")
         if self.scroll_off > 0:
             hint = f"[↑{self.scroll_off}行 PgDn回底] " + hint
         _addstr(self.stdscr, y, 0, ("  " + hint).ljust(cols),
@@ -544,14 +569,16 @@ class _View:
         # 滾輪：bit6(64) 標示滾輪；最低位 0=上、1=下（可帶 Ctrl/Shift 等修飾位）
         if cb & 0x40:
             return _WHEEL_DOWN if (cb & 1) else _WHEEL_UP
-        # 左鍵按下：低兩位 = 0（其他鍵不管），bit5(32) 是拖曳中的移動不算點擊。
-        # 只認「按下」不認「放開」，否則一次點擊會被算成兩次切換。
-        if final == "M" and not cb & 0x23:
-            try:
-                return (_CLICK, int(bits[1]) - 1, int(bits[2]) - 1)
-            except (ValueError, IndexError):
-                return _MOUSE_IGNORE
-        return _MOUSE_IGNORE      # 放開、中/右鍵、拖曳：都不處理
+        if cb & 0x03:
+            return _MOUSE_IGNORE          # 中鍵/右鍵不管
+        try:
+            x, y = int(bits[1]) - 1, int(bits[2]) - 1
+        except (ValueError, IndexError):
+            return _MOUSE_IGNORE
+        if final == "m":
+            return (_RELEASE, x, y)
+        # bit5(32)：按著左鍵移動 = 拖曳；沒有這個位元就是剛按下去
+        return ((_DRAG if cb & 0x20 else _PRESS), x, y)
 
     def loop(self) -> None:
         self.stdscr.timeout(60)
@@ -577,9 +604,14 @@ class _View:
                 continue
             if key == _MOUSE_IGNORE:
                 continue
-            if isinstance(key, tuple) and key[:1] == (_CLICK,):
-                self._on_click(key[1], key[2])
+            if isinstance(key, tuple) and key and key[0] in _MOUSE_KINDS:
+                self._on_mouse(*key)
                 continue
+            # 其他任何操作（打字、捲動）都讓選取失效——列會位移，反白就對不上了
+            if self._sel or self._press:
+                self._sel = self._press = None
+                self._dragging = False
+                self.dirty.set()
             if key in (_WHEEL_UP, _WHEEL_DOWN):
                 self._on_wheel(1 if key == _WHEEL_UP else -1)
             elif self.overlay:
@@ -596,18 +628,92 @@ class _View:
             self.scroll_off = max(0, self.scroll_off + direction * 3)  # 上=看更舊
         self.dirty.set()
 
-    def _on_click(self, x: int, y: int) -> None:
+    # ------------------------------------------------ 滑鼠：點擊與框選
+    def _on_mouse(self, kind: str, x: int, y: int) -> None:
+        """按下→放開＝點擊；按下→移動→放開＝框選。兩者是同一組事件的兩種結局。
+
+        浮層開著時整組都不處理：底下那些列的座標已經不代表原來的東西了。
+        """
+        if self.overlay:
+            self._press, self._sel, self._dragging = None, None, False
+            return
+        if kind == _PRESS:
+            self._press = (y, x)
+            self._dragging = False
+            if self._sel:                 # 開始新的一次操作，舊的反白先清掉
+                self._sel = None
+                self.dirty.set()
+        elif kind == _DRAG:
+            if self._press is None:
+                return
+            if not self._dragging and (y, x) == self._press:
+                return                    # 還在原地，先不算拖曳
+            self._dragging = True
+            self._sel = (self._press, (y, x))
+            self.dirty.set()
+        elif kind == _RELEASE:
+            if self._press is None:
+                return
+            if self._dragging:
+                self._copy_selection()
+            else:
+                self._toggle_at(y)
+            self._press, self._dragging = None, False
+
+    def _toggle_at(self, row: int) -> None:
         """點擊只有座標、沒有元件，所以靠 `_hits`（畫的時候記下的列→目標）對應。
 
         點在沒有目標的地方就什麼都不做——不要順手把它當成「關掉浮層」之類的
         額外行為，那會讓誤觸變成破壞性操作。
         """
-        if self.overlay:
-            return
-        target = self._hits.get(y)
+        target = self._hits.get(row)
         if target:
             self.ctl.toggle_thinking_block(target)
             self.dirty.set()
+
+    def _sel_bounds(self):
+        """把兩端正規化成 (起, 迄)，迄的欄位是**開區間**（含游標所在那一格）。"""
+        if not self._sel:
+            return None
+        a, b = self._sel
+        if b < a:
+            a, b = b, a
+        return a, (b[0], b[1] + 1)
+
+    @staticmethod
+    def _row_span(row: int, bounds, width: int):
+        """這一列被選到的欄位範圍 (lo, hi)；沒被選到回 (None, None)。"""
+        (r1, c1), (r2, c2) = bounds
+        if row < r1 or row > r2:
+            return None, None
+        if r1 == r2:
+            return c1, c2
+        if row == r1:
+            return c1, width
+        if row == r2:
+            return 0, c2
+        return 0, width
+
+    def _selected_text(self) -> str:
+        bounds = self._sel_bounds()
+        if not bounds:
+            return ""
+        (r1, _), (r2, _) = bounds
+        out = []
+        for row in range(r1, r2 + 1):
+            text = self._rows.get(row, "")
+            lo, hi = self._row_span(row, bounds, display_width(text))
+            if lo is None:
+                continue
+            out.append(col_slice(text, lo, hi)[0].rstrip())
+        return "\n".join(out).strip("\n")
+
+    def _copy_selection(self) -> None:
+        """放開左鍵就複製。多一步「按 Ctrl+C 才複製」只會讓人以為沒選到。"""
+        text = self._selected_text()
+        problem = commands_mod.copy_to_clipboard(text)
+        self.ctl.notify(problem or f"已複製 {len(text)} 字元到剪貼簿")
+        self.dirty.set()
 
     def _on_ctrl_c(self) -> None:
         if self.overlay:
