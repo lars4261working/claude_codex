@@ -19,10 +19,10 @@ from ccb import imagegen
 from ccb.config import DEFAULTS
 
 
-def _fake_root(script: str) -> Path:
-    """造一個假的生圖環境：.venv/bin/mflux-generate-qwen 是一段 shell。"""
+def _fake_root(script: str, runner_name: str | None = None) -> Path:
+    """造一個假的生圖環境：指定的 mflux 入口是一段 shell。"""
     root = Path(tempfile.mkdtemp(prefix="ccb-img-"))
-    binary = root / ".venv" / "bin" / imagegen.RUNNER_NAME
+    binary = root / ".venv" / "bin" / (runner_name or imagegen.RUNNER_NAME)
     binary.parent.mkdir(parents=True)
     binary.write_text("#!/bin/bash\n" + textwrap.dedent(script), encoding="utf-8")
     binary.chmod(0o755)
@@ -81,6 +81,29 @@ class CommandTest(unittest.TestCase):
         cmd = self._cmd(False)
         self.assertIn("--metadata", cmd)
         self.assertEqual(cmd[cmd.index("--output") + 1], "/tmp/o.png")
+
+
+class EditCommandTest(unittest.TestCase):
+    """改圖的成敗邊界：原圖必須真的進入 Qwen Image Edit 命令。"""
+
+    def test_source_image_is_passed_to_the_edit_runner(self):
+        source = Path("/tmp/source.png")
+        cmd = imagegen.build_edit_command(
+            Path("/x/mflux-generate-qwen-edit"), DEFAULTS,
+            "只把裙子改成黑色直筒長褲，其他不變", [source],
+            Path("/tmp/edited.png"))
+        self.assertEqual(cmd[cmd.index("--image-paths") + 1], str(source))
+        self.assertEqual(cmd[cmd.index("--base-model") + 1], "qwen-image-edit")
+        self.assertIn("qwen-image-edit-2511-8bit",
+                      cmd[cmd.index("-m") + 1].lower())
+
+    def test_edit_keeps_the_source_aspect_ratio(self):
+        """不硬塞文生圖的正方形尺寸，讓 runner 依原圖決定寬高。"""
+        cmd = imagegen.build_edit_command(
+            Path("/x/edit"), DEFAULTS, "換裝", [Path("/tmp/source.png")],
+            Path("/tmp/edited.png"))
+        self.assertNotIn("--width", cmd)
+        self.assertNotIn("--height", cmd)
 
 
 class OutputPathTest(unittest.TestCase):
@@ -173,6 +196,32 @@ class GenerateTest(unittest.TestCase):
         imagegen.generate(_cfg(root), "一隻貓", text_mode=True,
                           on_activity=acts.append)
         self.assertTrue(any("16 步" in a for a in acts), acts)
+
+    def test_edit_runs_the_dedicated_runner_with_the_real_source(self):
+        root = _fake_root("""
+            while [[ $# -gt 0 ]]; do
+              [[ "$1" == "--image-paths" ]] && SOURCE="$2"
+              [[ "$1" == "--output" ]] && OUT="$2"
+              shift
+            done
+            printf '%s' "$SOURCE" > "$OUT"
+        """, runner_name=imagegen.EDIT_RUNNER_NAME)
+        source = root / "source.png"
+        source.write_bytes(b"source")
+        acts = []
+        path, error = imagegen.edit(
+            _cfg(root), "只把裙子換成黑色長褲", [source],
+            on_activity=acts.append)
+        self.assertIsNone(error)
+        self.assertEqual(path.read_text(encoding="utf-8"), str(source.resolve()))
+        self.assertTrue(any("改圖" in a for a in acts), acts)
+
+    def test_edit_refuses_a_missing_source_before_starting_the_model(self):
+        root = _fake_root("exit 99", runner_name=imagegen.EDIT_RUNNER_NAME)
+        path, error = imagegen.edit(
+            _cfg(root), "換裝", [root / "missing.png"])
+        self.assertIsNone(path)
+        self.assertIn("找不到原圖", error)
 
 
 if __name__ == "__main__":

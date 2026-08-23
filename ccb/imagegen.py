@@ -1,4 +1,4 @@
-"""本機生圖：mflux + MLX 跑 Qwen-Image-2512。
+"""本機生圖與改圖：mflux + MLX 跑 Qwen Image 系列。
 
 安裝與實測資料在 `~/Desktop/qwen_2512/README.md`（2026-08-22 在 M5 Max 上建的）。
 這裡只負責「把那份 README 的結論變成程式碼」，不重新發明參數。
@@ -26,7 +26,12 @@ import time
 from pathlib import Path
 
 RUNNER_NAME = "mflux-generate-qwen"
+EDIT_RUNNER_NAME = "mflux-generate-qwen-edit"
 BASE_MODEL = "qwen-image"
+EDIT_BASE_MODEL = "qwen-image-edit"
+DEFAULT_EDIT_MODEL = "mlx-community/qwen-image-edit-2511-8bit"
+DEFAULT_EDIT_STEPS = 30
+DEFAULT_EDIT_GUIDANCE = 2.5
 # 進度心跳的間隔：一張圖兩分鐘起跳，太久不吭聲會讓人以為當掉了
 HEARTBEAT_SECONDS = 15
 # 失敗時回報多少行輸出（mflux 的 traceback 重點在最後面）
@@ -52,13 +57,22 @@ def wants_text_mode(prompt: str) -> bool:
     return bool(_QUOTED.search(text)) or any(h in text.lower() for h in _TEXT_HINTS)
 
 
-def find_runner(root) -> Path | None:
-    """找 venv 裡的 mflux 進入點。沒有就回 None，由呼叫端給安裝提示。"""
+def _find_runner(root, name: str) -> Path | None:
     try:
-        candidate = Path(root).expanduser() / ".venv" / "bin" / RUNNER_NAME
+        candidate = Path(root).expanduser() / ".venv" / "bin" / name
     except (OSError, ValueError):
         return None
     return candidate if candidate.is_file() else None
+
+
+def find_runner(root) -> Path | None:
+    """找 venv 裡的文字生圖入口。"""
+    return _find_runner(root, RUNNER_NAME)
+
+
+def find_edit_runner(root) -> Path | None:
+    """找 venv 裡的 Qwen Image Edit 入口。"""
+    return _find_runner(root, EDIT_RUNNER_NAME)
 
 
 def build_command(runner: Path, cfg: dict, prompt: str, out: Path, *,
@@ -80,6 +94,23 @@ def build_command(runner: Path, cfg: dict, prompt: str, out: Path, *,
             "--height", str(int(cfg.get("image_height") or 1328)),
             "--metadata", "--output", str(out)]
     return cmd
+
+
+def build_edit_command(runner: Path, cfg: dict, prompt: str,
+                       source_paths: list[Path], out: Path) -> list[str]:
+    """組自然語言改圖命令；原圖是必要輸入，不能退化成文生圖。"""
+    steps = int(cfg.get("image_edit_steps") or DEFAULT_EDIT_STEPS)
+    guidance = float(cfg.get("image_edit_guidance") or DEFAULT_EDIT_GUIDANCE)
+    model = str(cfg.get("image_edit_model") or DEFAULT_EDIT_MODEL)
+    return [str(runner),
+            "-m", model,
+            "--base-model", EDIT_BASE_MODEL,
+            "--prompt", prompt,
+            "--steps", str(steps),
+            "--guidance", str(guidance),
+            "--image-paths", *(str(path) for path in source_paths),
+            # 不指定 width / height：mflux 會依第一張原圖保留長寬比
+            "--metadata", "--output", str(out)]
 
 
 def output_path(out_dir, stamp: str | None = None) -> Path:
@@ -118,6 +149,58 @@ def generate(cfg: dict, prompt: str, *, text_mode: bool | None = None,
     if text_mode is None:
         text_mode = wants_text_mode(prompt)
 
+    out = output_path(root / "output")
+    cmd = build_command(runner, cfg, prompt, out, text_mode=text_mode)
+    steps = cmd[cmd.index("--steps") + 1]
+    started_message = (f"本機生圖：{steps} 步"
+                       + ("（文字／海報模式：不掛 LoRA，筆畫才不會糊）"
+                          if text_mode else "（Lightning LoRA）"))
+    return _run_command(
+        cfg, root, cmd, out, started_message=started_message,
+        progress_label="生圖", timeout_key="image_timeout",
+        on_activity=on_activity, should_stop=should_stop)
+
+
+def edit(cfg: dict, prompt: str, source_paths, *,
+         on_activity=None, should_stop=None) -> tuple[Path | None, str | None]:
+    """用 Qwen Image Edit 修改原圖，保留未要求變更的內容。"""
+    prompt = (prompt or "").strip()
+    if not prompt:
+        return None, "請描述要修改什麼，例如：只把裙子改成黑色直筒長褲，其他不變"
+
+    sources: list[Path] = []
+    for raw in list(source_paths or [])[:4]:
+        try:
+            path = Path(raw).expanduser().resolve()
+        except (OSError, ValueError, TypeError):
+            return None, f"原圖路徑無效：{raw}"
+        if not path.is_file():
+            return None, f"找不到原圖：{path}"
+        sources.append(path)
+    if not sources:
+        return None, "沒有可編輯的原圖；請先把圖片附在訊息裡"
+
+    root = Path(str(cfg.get("image_root") or "")).expanduser()
+    runner = find_edit_runner(root)
+    if runner is None:
+        return None, (f"找不到本機改圖入口（{root}/.venv/bin/{EDIT_RUNNER_NAME}）。"
+                      f"請更新 image_root 裡的 mflux；不要改用文生圖冒充修改。")
+
+    out = output_path(root / "output")
+    cmd = build_edit_command(runner, cfg, prompt, sources, out)
+    steps = cmd[cmd.index("--steps") + 1]
+    return _run_command(
+        cfg, root, cmd, out,
+        started_message=(f"本機改圖：{steps} 步（Qwen-Image-Edit，"
+                         f"原圖 {len(sources)} 張）"),
+        progress_label="改圖", timeout_key="image_edit_timeout",
+        on_activity=on_activity, should_stop=should_stop)
+
+
+def _run_command(cfg: dict, root: Path, cmd: list[str], out: Path, *,
+                 started_message: str, progress_label: str, timeout_key: str,
+                 on_activity=None, should_stop=None) -> tuple[Path | None, str | None]:
+    """執行一個 mflux 命令；生圖與改圖共用停止、逾時、心跳與錯誤處理。"""
     def say(text: str) -> None:
         if on_activity:
             try:
@@ -125,12 +208,7 @@ def generate(cfg: dict, prompt: str, *, text_mode: bool | None = None,
             except Exception:            # noqa: BLE001 —— UI 出事不該拖垮生圖
                 pass
 
-    out = output_path(root / "output")
-    cmd = build_command(runner, cfg, prompt, out, text_mode=text_mode)
-    steps = cmd[cmd.index("--steps") + 1]
-    say(f"本機生圖：{steps} 步"
-        + ("（文字／海報模式：不掛 LoRA，筆畫才不會糊）" if text_mode
-           else "（Lightning LoRA）"))
+    say(started_message)
 
     try:
         proc = subprocess.Popen(cmd, cwd=str(root), stdout=subprocess.PIPE,
@@ -159,7 +237,7 @@ def generate(cfg: dict, prompt: str, *, text_mode: bool | None = None,
 
     threading.Thread(target=drain, daemon=True).start()
 
-    timeout = int(cfg.get("image_timeout") or 1800)
+    timeout = int(cfg.get(timeout_key) or cfg.get("image_timeout") or 1800)
     started = time.time()
     beat = started
     while proc.poll() is None:
@@ -170,16 +248,16 @@ def generate(cfg: dict, prompt: str, *, text_mode: bool | None = None,
             return None, "已由使用者停止"
         if now - started > timeout:
             _kill(proc)
-            return None, f"生圖超過 {timeout} 秒仍未完成，已中止"
+            return None, f"{progress_label}超過 {timeout} 秒仍未完成，已中止"
         if now - beat >= HEARTBEAT_SECONDS:
             beat = now
-            say(f"生圖中… 已經 {int(now - started)} 秒")
+            say(f"{progress_label}中… 已經 {int(now - started)} 秒")
 
     if proc.returncode != 0:
         tail = "\n".join(collected[-ERROR_TAIL_LINES:]) or "（沒有輸出）"
-        return None, f"生圖失敗（退出碼 {proc.returncode}）：\n{tail}"
+        return None, f"{progress_label}失敗（退出碼 {proc.returncode}）：\n{tail}"
     if not out.is_file():
-        return None, f"生圖結束但找不到輸出檔：{out}"
+        return None, f"{progress_label}結束但找不到輸出檔：{out}"
     say(f"完成，耗時 {int(time.time() - started)} 秒")
     return out, None
 
