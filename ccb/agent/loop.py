@@ -152,6 +152,21 @@ class LoopResult:
     messages: list[dict] = field(default_factory=list)
 
 
+# 「我做完了」的說法。只收**動作完成**的講法，不收「我看過了」「我知道了」——
+# 誤判會變成無謂的多跑一輪。
+_CLAIMS = (
+    "改好了", "改好囉", "已修改", "已經改", "已更新", "已經更新", "已生成",
+    "已經生成", "生好了", "生成好了", "已產生", "已寫入", "已存檔", "已儲存",
+    "已完成", "做好了", "弄好了", "處理好了", "已建立", "已刪除",
+)
+
+
+def claims_action(text: str) -> bool:
+    """這段回答有沒有宣稱「我做了某件事」。"""
+    body = (text or "").replace(" ", "")
+    return any(word in body for word in _CLAIMS)
+
+
 def _args_key(call: ToolCall) -> str:
     try:
         return call.name + "|" + json.dumps(call.arguments, sort_keys=True,
@@ -220,6 +235,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
     tail = ""
     truncated = False
     forced_finish = False        # 已經逼過一次收尾了嗎（見牆鐘那段）
+    corrected = False            # 「宣稱做過卻沒動手」只糾正一次（R-H26）
 
     def note(text: str) -> None:
         result.activities.append(text)
@@ -523,6 +539,21 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                 note("模型的工具呼叫格式有誤（已被推論層丟棄），重試一次")
                 iteration -= 1
                 continue
+            # 宣稱做過、卻一次工具都沒呼叫 → 那句話一定是編的（R-H26）。
+            # 這不是語意判斷，是**事實查核**：工具呼叫次數是 0 就是 0。
+            if (specs and result.tool_calls == 0 and not corrected
+                    and not last_round and claims_action(stream.text)):
+                corrected = True
+                note("它說做完了，但這個回合一次工具都沒呼叫——要求它動手或說實話")
+                result.messages.append(_assistant_message(stream.text, []))
+                result.messages.append({"role": "tool", "name": "system", "content": (
+                    "錯誤：你剛才說你做了那件事，但**這個回合你一次工具都沒有呼叫**，"
+                    "所以實際上什麼都沒發生——檔案沒變、圖沒生、指令沒跑。\n"
+                    "現在只有兩條路，選一條：\n"
+                    "1. 真的做得到 → **立刻呼叫對應的工具**去做。\n"
+                    "2. 做不到 → 老實說你沒有做到、為什麼、以及你需要什麼才做得到。\n"
+                    "**不要再說一次「改好了」。**")})
+                continue        # 這一段不收進 result.text，它是假的
             result.text += stream.text
             tail, truncated = stream.text, stream.finish_reason == "length"
             if last_round and stream.text:

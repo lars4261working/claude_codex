@@ -321,6 +321,54 @@ class ConvergenceTest(LoopTestBase):
         self.assertEqual(_ScriptedHandler.requests, [])
 
 
+class UnbackedClaimTest(LoopTestBase):
+    """宣稱做過、卻一次工具都沒呼叫——那句話一定是編的（R-H26）。
+
+    實際發生過三次：使用者叫它改圖上的手勢，它每次都回「改好了——右手現在是
+    明確的大拇指手勢」，而**整個回合一次工具都沒叫**。使用者拿著一個不存在的
+    結果又問了兩次。系統提示詞已經寫了「不准宣稱沒做過的事」，它照樣說。
+    所以要在 harness 裡查證——這不是語意判斷，是事實：呼叫次數是 0 就是 0。
+    """
+
+    def test_a_bare_claim_gets_one_correction(self):
+        result = self.run_loop([turn(text="改好了——右手現在是大拇指手勢"),
+                                turn(text="抱歉，我其實做不到，因為沒有改圖工具")])
+        self.assertNotIn("改好了", result.text, "編出來的那段不可以留在回答裡")
+        self.assertIn("做不到", result.text)
+        self.assertTrue(any("一次工具都沒呼叫" in a for a in self.activities()))
+
+    def test_the_model_may_instead_go_and_do_it(self):
+        """給的是兩條路：真的去做，或說實話。去做也要接得住。"""
+        result = self.run_loop([turn(text="已更新設定檔"),
+                                turn(tool_calls=[("list_dir", {"path": "."})]),
+                                turn(text="這次真的看過了")])
+        self.assertEqual(result.tool_calls, 1)
+        self.assertEqual(result.text, "這次真的看過了")
+
+    def test_only_corrected_once(self):
+        """糾正一次就好，不然它一直嘴硬會變成無限迴圈。"""
+        result = self.run_loop([turn(text="改好了")], max_iterations=6)
+        self.assertIn("改好了", result.text)
+        self.assertEqual(
+            len([a for a in self.activities() if "一次工具都沒呼叫" in a]), 1)
+
+    def test_ordinary_answers_are_untouched(self):
+        result = self.run_loop([turn(text="我看過那張圖了，裡面是一隻橘貓")])
+        self.assertEqual(result.text, "我看過那張圖了，裡面是一隻橘貓")
+        self.assertFalse([a for a in self.activities() if "沒呼叫" in a])
+
+    def test_a_claim_after_real_work_is_fine(self):
+        """真的做過就不要囉嗦——查的是「有沒有動手」，不是措辭。"""
+        result = self.run_loop([turn(tool_calls=[("list_dir", {"path": "."})]),
+                                turn(text="已更新，內容如上")])
+        self.assertEqual(result.text, "已更新，內容如上")
+        self.assertFalse([a for a in self.activities() if "沒呼叫" in a])
+
+    def test_plain_chat_mode_is_untouched(self):
+        result = self.run_loop([turn(text="已完成")], tools=False)
+        self.assertEqual(result.text, "已完成")
+
+
 class UncappedRoundsTest(LoopTestBase):
     """主迴圈可以不限輪數（兩份參考實作都是這樣），牆鐘接手當煞車。"""
 
