@@ -94,6 +94,10 @@ EXPLORE_CONTEXT_BUDGET_CHARS = 40_000
 EXPLORE_RESULT_MAX_CHARS = 6_000  # 回給上層的筆記上限
 EXPLORE_MAX_CALLS = 3            # 一個回合最多派幾次；派太多就失去省上下文的意義
 
+# ---- 待辦清單（R-H24）--------------------------------------------------
+TODO_MAX_ITEMS = 12          # 超過就不是計畫，是流水帳
+TODO_MAX_ITEM_CHARS = 120
+
 # ---- 專案記憶（CLAUDE.md / AGENTS.md）-----------------------------------
 MEMORY_MAX_FILE_CHARS = 4_000
 MEMORY_MAX_TOTAL_CHARS = 12_000

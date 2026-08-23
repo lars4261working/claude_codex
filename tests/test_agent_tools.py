@@ -1,4 +1,4 @@
-"""工具層測試：Workspace 沙箱（路徑邊界／權限／指令攔截）與 9 個工具。
+"""工具層測試：Workspace 沙箱（路徑邊界／權限／指令攔截）與 10 個工具。
 
 涵蓋 ccb/agent/sandbox.py、ccb/agent/tools.py、ccb/agent/limits.py。
 一律用 tempfile 建暫存工作區，絕不碰使用者的真實檔案；不執行任何網路或
@@ -139,13 +139,13 @@ class PermissionLevelTest(_TmpDirMixin, unittest.TestCase):
         ws = self.ws(permission="read-only")
         names = {spec.name for spec in available_tools(ws)}
         self.assertEqual(names, {"read_file", "list_dir", "glob_files",
-                                 "search_text", "explore"})
+                                 "search_text", "explore", "todo"})
 
     def test_workspace_write_exposes_every_tool(self):
         ws = self.ws(permission="workspace-write")
         names = {spec.name for spec in available_tools(ws)}
         self.assertEqual(names, set(TOOLS.keys()))
-        self.assertEqual(len(names), 9)
+        self.assertEqual(len(names), 10)
 
     def test_read_only_execute_rejects_write_file(self):
         ctx = self.ctx(permission="read-only")
@@ -651,6 +651,50 @@ class ExploreToolTest(_TmpDirMixin, unittest.TestCase):
         self.assertNotIn("explore", limits.EXPLORE_TOOLS)
         for name in limits.EXPLORE_TOOLS:
             self.assertEqual(TOOLS[name].need, NEED_READ, name)
+
+
+class TodoToolTest(_TmpDirMixin, unittest.TestCase):
+    """清單的用途是讓「我在原地打轉」變成看得見的東西（R-H24）。"""
+
+    def test_schema_stays_within_the_string_only_rule(self):
+        """claurst / claw-code 的 todos 是 array of object——照抄會被靜默丟掉。"""
+        props = TOOLS["todo"].parameters["properties"]
+        self.assertEqual({p["type"] for p in props.values()}, {"string"})
+
+    def test_marks_are_parsed(self):
+        from ccb.agent.tools import parse_todos
+        todos = parse_todos("[x] 做完了\n- [~] 進行中\n[ ] 還沒\n沒有標記")
+        self.assertEqual([t["status"] for t in todos],
+                         ["completed", "in_progress", "pending", "pending"])
+        self.assertEqual(todos[1]["content"], "進行中")
+
+    def test_blank_lines_and_empty_items_are_dropped(self):
+        from ccb.agent.tools import parse_todos
+        self.assertEqual(parse_todos("\n\n[ ]   \n[x] 有內容\n"),
+                         [{"status": "completed", "content": "有內容"}])
+
+    def test_too_many_items_are_capped(self):
+        from ccb.agent.tools import parse_todos
+        self.assertEqual(
+            len(parse_todos("\n".join(f"[ ] 第 {i} 項" for i in range(30)))),
+            limits.TODO_MAX_ITEMS)
+
+    def test_the_list_replaces_the_previous_one(self):
+        ctx = self.ctx()
+        execute(ctx, "todo", {"list": "[ ] 甲\n[ ] 乙"})
+        execute(ctx, "todo", {"list": "[x] 甲"})
+        self.assertEqual(ctx.todos, [{"status": "completed", "content": "甲"}])
+
+    def test_empty_list_is_refused(self):
+        out, failed = execute(self.ctx(), "todo", {"list": "   "})
+        self.assertTrue(failed)
+        self.assertIn("一行一項", out)
+
+    def test_result_tells_the_model_what_to_do_next(self):
+        out, failed = execute(self.ctx(), "todo", {"list": "[x] 甲\n[~] 乙"})
+        self.assertFalse(failed)
+        self.assertIn("1/2 完成", out)
+        self.assertIn("進行中", out)
 
 
 if __name__ == "__main__":

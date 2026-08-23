@@ -45,7 +45,12 @@ _TOOL_RULES = """## 工具使用規範
   前面的就被清掉了。已經知道要看哪一個檔案時，直接 read_file 更快。
 - 工具回傳「錯誤：…」時，那是給你的修正提示，請讀懂後換個做法再試，
   不要原封不動重試同一次呼叫。
-- 資訊已經足夠時就**停止呼叫工具，直接回答使用者**。"""
+- 資訊已經足夠時就**停止呼叫工具，直接回答使用者**。
+- **要跑三個步驟以上的任務，動手前先用 todo 寫下計畫**，每做完一項就更新它。
+  清單每一輪都會出現在狀態列，你看得到自己走到哪——同一項試了兩三次還在
+  「進行中」，就是該換做法或直接告訴使用者做不到的訊號。
+- **做不到的事要早點講**。花十輪證明做不到，不如第二輪就說清楚為什麼、
+  以及你需要什麼才做得到。"""
 
 _STYLE_RULES = """## 回答規範
 
@@ -192,7 +197,8 @@ def build_system_prompt(root: Path, *, permission: str, allow_network: bool,
 
 def build_status_bar(*, iteration: int, max_iterations: int, tool_calls: int,
                      used_chars: int, budget_chars: int,
-                     consecutive_errors: int = 0) -> str:
+                     consecutive_errors: int = 0,
+                     todos: str = "") -> str:
     """代理狀態列：把「還剩多少額度」這種隱式狀態變成模型看得見的文字。
 
     教材 ch2 的實測結論是這招對小模型 CP 值最高——沒有狀態列時，模型常常
@@ -208,6 +214,10 @@ def build_status_bar(*, iteration: int, max_iterations: int, tool_calls: int,
             f"工具輸出用量 {pct}%")
     if consecutive_errors:
         line += f" ‧ 連續錯誤 {consecutive_errors} 次"
+    if todos:
+        # 清單放在狀態列裡每一輪重貼一次（R-H24）：模型不必回頭翻自己幾輪前
+        # 寫過什麼，「這一項我已經試過三次了」變成當下看得見的事。
+        line += f"\n[待辦清單]\n{todos}"
     if remaining <= 0:
         line += "\n提醒：已達最後一輪，**這次必須直接給出最終回答**，不要再呼叫工具。"
     elif remaining <= 2:

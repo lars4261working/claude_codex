@@ -24,7 +24,7 @@ from .client import (ClientError, MlxClient, StreamResult, ToolCall,
                      content_text)
 from .sandbox import Workspace
 from .tools import (ToolContext, ToolSpec, available_tools, execute,
-                    openai_schema)
+                    openai_schema, render_todos)
 
 # 一輪裡最多接受幾個工具呼叫（Qwen3 偶爾會一口氣噴一串，全跑完會失控）
 MAX_CALLS_PER_ITERATION = 4
@@ -503,7 +503,8 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             iteration=iteration, max_iterations=config.max_iterations,
             tool_calls=result.tool_calls, used_chars=used_chars,
             budget_chars=config.tool_budget_chars,
-            consecutive_errors=consecutive_errors)
+            consecutive_errors=consecutive_errors,
+            todos=render_todos(ctx.todos))
         result.messages[-1]["content"] += "\n\n" + status
 
     # 跑了一堆工具卻一個字都沒回——對使用者來說等同「什麼都沒發生」。

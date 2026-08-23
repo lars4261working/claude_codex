@@ -63,6 +63,8 @@ class ToolContext:
     # 本機生圖的入口，同樣由 loop 注入。子代理不會有（它只該找事實，不該花
     # 兩分鐘畫圖），所以它的 ctx 這一格是 None。
     image: Callable[[str, str], str] | None = None
+    # 這個回合的待辦清單（R-H24）。放在 ctx 而不是全域：一個回合就是一份計畫。
+    todos: list[dict] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -441,6 +443,56 @@ def _do_explore(ctx: ToolContext, args: dict) -> str:
     return ctx.explore(task, _arg(args, "focus").strip())
 
 
+_TODO_MARKS = {"x": "completed", "~": "in_progress", " ": "pending", "": "pending"}
+_TODO_LINE = re.compile(r"^\s*(?:[-*]\s*)?\[(.?)\]\s*(.+?)\s*$")
+_TODO_SHOW = {"completed": "[x]", "in_progress": "[~]", "pending": "[ ]"}
+_TODO_EMPTY = re.compile(r"^\s*(?:[-*]\s*)?\[.?\]\s*$")
+
+
+def parse_todos(text: str) -> list[dict]:
+    """把一行一項的清單解析成 [{status, content}]。
+
+    **刻意用純文字而不是 JSON 陣列**：R-T3 規定參數只能宣告 string/boolean
+    （宣告 array 會讓 qwen3_coder parser 靜默丟掉整個 tool call），而且要 27B
+    在 XML 參數裡寫出一串合法的巢狀 JSON，錯字機率遠高於寫三行 `[ ] 做什麼`。
+    """
+    todos: list[dict] = []
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        match = _TODO_LINE.match(line)
+        if match:
+            status = _TODO_MARKS.get(match.group(1).strip().lower(), "pending")
+            content = match.group(2)
+        else:
+            # 只有標記沒有內容（例如「[ ]   」）——那不是一項，是空行
+            if _TODO_EMPTY.match(line):
+                continue
+            status, content = "pending", line.lstrip("-* ").strip()
+        if not content:
+            continue
+        todos.append({"status": status,
+                      "content": limits.clip(content, limits.TODO_MAX_ITEM_CHARS)})
+        if len(todos) >= limits.TODO_MAX_ITEMS:
+            break
+    return todos
+
+
+def render_todos(todos: list[dict]) -> str:
+    return "\n".join(f"{_TODO_SHOW[t['status']]} {t['content']}" for t in todos)
+
+
+def _do_todo(ctx: ToolContext, args: dict) -> str:
+    todos = parse_todos(_arg(args, "list"))
+    if not todos:
+        raise ToolError("todo 需要 list：一行一項，例如「[x] 讀原圖」")
+    ctx.todos[:] = todos
+    done = sum(1 for t in todos if t["status"] == "completed")
+    return (f"清單已更新（{done}/{len(todos)} 完成）：\n{render_todos(todos)}\n"
+            f"接著做「進行中」那一項。做完一項就再叫一次 todo 把它標成 [x]。")
+
+
 def _do_generate_image(ctx: ToolContext, args: dict) -> str:
     prompt = _arg(args, "prompt").strip()
     if not prompt:
@@ -598,6 +650,29 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         },
         need=NEED_READ, handler=_do_explore,
         summary=lambda a: f"explore {_full(a.get('task', ''))}",
+    ),
+    ToolSpec(
+        name="todo",
+        description=(
+            "寫下或更新這個回合的工作清單。**要跑三個步驟以上的任務，動手前先叫一次**；"
+            "每完成一項就再叫一次把它標成完成。"
+            "清單會出現在每一輪的狀態列裡，所以你隨時看得到自己走到哪、"
+            "哪一項已經試過了——這是避免在同一件事上原地打轉最有效的辦法。"
+            "單一步驟的小事不需要用。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "list": {"type": "string",
+                         "description": "整份清單（會整個取代舊的），一行一項，"
+                                        "行首用 [ ] 未開始、[~] 進行中、[x] 已完成。"
+                                        "例如：\n[x] 確認圖上的文字是不是可編輯圖層"
+                                        "\n[~] 找可用的字型\n[ ] 疊字輸出"},
+            },
+            "required": ["list"],
+        },
+        need=NEED_READ, handler=_do_todo,
+        summary=lambda a: f"todo {_short(' / '.join(a.get('list', '').split(chr(10))), 70)}",
     ),
     ToolSpec(
         name="generate_image",
