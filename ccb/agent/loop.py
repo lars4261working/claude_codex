@@ -107,6 +107,9 @@ class LoopConfig:
     explore_iterations: int = limits.EXPLORE_MAX_ITERATIONS
     # 本機生圖的設定；空字典 = 這個回合不能生圖（子代理永遠是空的）
     image_config: dict = field(default_factory=dict)
+    # 問使用者的入口（由前端提供）；None = 這個回合問不了。子代理永遠是 None
+    ask: object = None
+    ask_timeout: float = limits.DEFAULT_ASK_TIMEOUT
 
 
 @dataclass
@@ -172,6 +175,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                       result_max_chars=config.result_max_chars)
     deadline = time.time() + config.turn_timeout
     explore_calls = 0
+    ask_calls = 0
     used_chars = 0
     consecutive_errors = 0
     repeat_counter: dict[str, int] = {}
@@ -300,6 +304,8 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             compact_notes=config.compact_notes,
             allow_explore=False,
             explore_iterations=config.explore_iterations,
+            # 子代理不問使用者：它是模型自己叫出來的，不該替使用者製造打斷
+            ask=None,
         )
 
         def sub_emit(kind: str, payload) -> None:
@@ -323,6 +329,30 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             return ("探索子代理沒有查到可以回報的東西。"
                     "請換一個更具體的問題，或自己用 search_text 查。")
         return limits.clip(text, limits.EXPLORE_RESULT_MAX_CHARS)
+
+    def run_ask(question: str, options: str) -> str:
+        """問使用者並**擋住**直到有答案（R-H25）。
+
+        沒有這條路的時候，模型缺一個只有使用者知道的資訊也只能先亂做一通、
+        回合結束才在結論裡問——實際發生過：12 輪 PIL 實驗之後才問「要改成哪個字」。
+        """
+        nonlocal ask_calls
+        if config.ask is None:
+            return ("錯誤：這個回合沒辦法問使用者。請用現有資訊做判斷，"
+                    "並在回答裡說明你假設了什麼。")
+        if ask_calls >= limits.ASK_MAX_PER_TURN:
+            return (f"錯誤：這個回合已經問過 {ask_calls} 次了。"
+                    f"剩下的請自己判斷，並在回答裡說明你的假設。")
+        ask_calls += 1
+        picks = [o.strip() for o in (options or "").split("|") if o.strip()]
+        note(f"等使用者回答：{question}")
+        try:
+            answer = config.ask(question, picks[:limits.ASK_MAX_OPTIONS],
+                                config.ask_timeout)
+        except Exception as exc:            # noqa: BLE001 —— 前端出事不該拖垮回合
+            return f"錯誤：問不到使用者（{exc}）。請自己判斷並說明假設。"
+        note(f"使用者回答：{limits.clip(str(answer), 80)}")
+        return f"使用者回答：{answer}"
 
     def run_image(prompt: str, text_mode: str) -> str:
         """本機生圖（R-I2）。生完直接發 image 事件，UI 就會把圖顯示出來。
@@ -350,6 +380,8 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         ctx.explore = run_explore
     if config.image_config:
         ctx.image = run_image
+    if config.ask is not None:
+        ctx.ask = run_ask
 
     def summarise_cleared(chunks: list[str]) -> str:
         """把要被清掉的工具結果濃縮成一段筆記（R-H21）。

@@ -867,6 +867,17 @@ class _View:
                     self.open_settings()
                 else:
                     self._open_overlay(str(payload))
+            elif kind == "ask":
+                # 模型在問問題：把選項擺成浮層。不想選就直接打字——
+                # controller.handle_input() 會把那一行當成答案（R-H25）。
+                data = payload if isinstance(payload, dict) else {}
+                options = [str(o) for o in (data.get("options") or [])]
+                self.overlay = {"kind": "ask", "sel": 0, "scroll": 0,
+                                "question": str(data.get("question") or ""),
+                                "items": options + ["（自己打字回答）"]}
+            elif kind == "ask_done":
+                if self.overlay and self.overlay.get("kind") == "ask":
+                    self.overlay = None
             elif kind == "input":
                 self.inp.clear()
                 for ch in str(payload):
@@ -945,6 +956,13 @@ class _View:
         ov = self.overlay
         item = ov["items"][ov["sel"]]
         kind = ov["kind"]
+        if kind == "ask":
+            self.overlay = None
+            # 最後一項是「自己打字」——關掉浮層就好，下一行輸入就是答案
+            if ov["sel"] < len(ov["items"]) - 1:
+                self.ctl.answer_question(str(item))
+            self.dirty.set()
+            return
         if kind == "settings":
             # 不關閉：調設定通常要連調好幾項，每次都重開很煩
             self.ctl.cycle_setting(item["key"])

@@ -122,6 +122,10 @@ class TuiController:
         self.busy = False
         self.busy_lock = threading.Lock()
         self.control = TurnControl()
+        self.control.ask = self.ask_user
+        # 進行中的提問（R-H25）：{question, options, event, answer}
+        self._ask = None
+        self._ask_lock = threading.Lock()
 
         self.conv = self._load_latest_or_new()
         self.mode, self.model = self.conv.recall_ui(default_mode=self.mode)
@@ -162,6 +166,10 @@ class TuiController:
         """一行輸入：斜線指令或送出訊息。"""
         line = line.strip()
         if not line:
+            return
+        # 模型正在等答案時，**你打的任何一行就是答案**（R-H25）。浮層只是選項的
+        # 快捷方式；不想選就直接打字，不必先關掉它。
+        if self.answer_question(line):
             return
         if self._looks_like_command(line):
             self._handle_command(line)
@@ -564,6 +572,50 @@ class TuiController:
         self.conv.save()
         self._touch()
 
+    # ------------------------------------------------------------ 問使用者
+
+    def ask_user(self, question: str, options, timeout: float) -> str:
+        """工具層要問使用者：擺出浮層並**擋住**，直到有答案、停止或逾時。
+
+        逾時一定要能自己走下去——把回合永遠掛在那裡比猜錯還糟。
+        """
+        event = threading.Event()
+        with self._ask_lock:
+            self._ask = {"question": question, "options": list(options or []),
+                         "event": event, "answer": None}
+        self.request_view("ask", {"question": question,
+                                  "options": list(options or [])})
+        self._touch()
+        answered = event.wait(max(1.0, float(timeout)))
+        with self._ask_lock:
+            answer = (self._ask or {}).get("answer")
+            self._ask = None
+        self.request_view("ask_done", None)
+        self._touch()
+        if self.control.stop_requested:
+            return "（使用者停止了這個回合）"
+        if not answered or not answer:
+            return ("（使用者沒有回答，逾時了）請用你現有的資訊繼續，"
+                    "並在最後說明你做了什麼假設。")
+        return str(answer)
+
+    def answer_question(self, text: str) -> bool:
+        """把一行輸入當成提問的答案。有在等答案才回 True。"""
+        with self._ask_lock:
+            pending = self._ask
+            if not pending:
+                return False
+            pending["answer"] = text
+            pending["event"].set()
+        self.notify(f"已回答：{text[:40]}")
+        self._touch()
+        return True
+
+    @property
+    def pending_question(self):
+        with self._ask_lock:
+            return dict(self._ask) if self._ask else None
+
     def unload_qwen(self) -> None:
         """卸載本機模型，把記憶體還給別的 MLX 工作（例如生圖）。"""
         from .backends import unload_qwen
@@ -881,6 +933,7 @@ class TuiController:
                 return
             self.busy = True
             self.control = TurnControl()
+        self.control.ask = self.ask_user
         self.status = status
         self._touch()
 
@@ -917,6 +970,7 @@ class TuiController:
                 return False
             self.busy = True
             self.control = TurnControl()
+        self.control.ask = self.ask_user
         self.pending_user = text
         # 本回合開始的時刻。本機模型一輪可能要好幾分鐘，畫面上不顯示已經跑多久，
         # 使用者無從判斷是還在跑還是卡死了（實際問過「這是還有在跑嗎」）。
@@ -1017,6 +1071,10 @@ class TuiController:
     def stop(self) -> None:
         if self.busy:
             self.control.stop()
+            # 正在等使用者回答時也要醒過來，不然要一直卡到逾時才停得掉
+            with self._ask_lock:
+                if self._ask:
+                    self._ask["event"].set()
             self.status = "停止中…"
             self.notices.append("已要求停止")
             self._touch()

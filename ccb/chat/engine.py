@@ -28,6 +28,8 @@ class TurnControl:
     def __init__(self):
         self.stop_requested = False
         self.active_backend = None
+        # 前端提供的「問使用者」入口（R-H25）；None = 這個回合問不了
+        self.ask = None
 
     def stop(self) -> None:
         self.stop_requested = True
@@ -162,7 +164,7 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
                 "qwen_turn_timeout", "qwen_tool_output_chars",
                 "qwen_tool_budget_chars", "qwen_bash_timeout",
                 "qwen_context_chars", "qwen_compact_notes",
-                "qwen_explore", "qwen_explore_iterations",
+                "qwen_explore", "qwen_explore_iterations", "qwen_ask_timeout",
                 "qwen_enable_thinking",
                 "qwen_reasoning_effort", "qwen_show_thinking",
             )
@@ -194,6 +196,7 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
                 profile + ("\n\n" + inline if inline else ""))
         # 讓 `<對話 id>/<檔名>.png`（ccb 自己印給使用者的那種路徑）解得回實體檔案
         backend_options["qwen"]["images_dir"] = str(images_dir)
+        backend_options["qwen"]["ask"] = control.ask
         backend_options["qwen"]["history"] = qwen_history
         backend_options["qwen"]["history_has_other_ai"] = qwen_mixed
     result = backend.run(

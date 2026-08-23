@@ -2,6 +2,7 @@
 
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -255,6 +256,63 @@ class ThinkingBlockTest(unittest.TestCase):
         self.ctl.toggle_thinking_block("p#0")
         self.ctl._promote_thinking_keys()
         self.assertEqual(self.ctl.expanded_thinking, set())
+
+
+class AskUserTest(unittest.TestCase):
+    """問使用者會擋住回合，所以「一定要能自己走下去」比什麼都重要（R-H25）。"""
+
+    def setUp(self):
+        self.ctl = make_controller({})
+
+    def _ask_in_background(self, timeout=5.0, options=("甲", "乙")):
+        box = {}
+        thread = threading.Thread(
+            target=lambda: box.update(
+                answer=self.ctl.ask_user("要哪一個？", list(options), timeout)),
+            daemon=True)
+        thread.start()
+        deadline = time.time() + 3
+        while time.time() < deadline and not self.ctl.pending_question:
+            time.sleep(0.01)
+        return box, thread
+
+    def test_an_answer_unblocks_the_turn(self):
+        box, thread = self._ask_in_background()
+        self.assertTrue(self.ctl.answer_question("乙"))
+        thread.join(timeout=3)
+        self.assertEqual(box["answer"], "乙")
+        self.assertIsNone(self.ctl.pending_question, "答完就不該還在等")
+
+    def test_typing_anything_counts_as_the_answer(self):
+        """浮層只是快捷方式；不想選就直接打字，不必先關掉它。"""
+        box, thread = self._ask_in_background()
+        self.ctl.handle_input("我要打別的字")
+        thread.join(timeout=3)
+        self.assertEqual(box["answer"], "我要打別的字")
+
+    def test_a_slash_command_while_asking_is_still_the_answer(self):
+        """等答案時連 /help 都是答案——不然使用者會以為指令壞了。"""
+        box, thread = self._ask_in_background()
+        self.ctl.handle_input("/help")
+        thread.join(timeout=3)
+        self.assertEqual(box["answer"], "/help")
+
+    def test_timeout_lets_the_turn_continue(self):
+        """把回合永遠掛在那裡比猜錯還糟。"""
+        answer = self.ctl.ask_user("沒人會回答", [], 1.0)
+        self.assertIn("逾時", answer)
+        self.assertIn("假設", answer, "要告訴模型接下來怎麼辦")
+
+    def test_no_answer_pending_means_input_flows_normally(self):
+        self.assertFalse(self.ctl.answer_question("一般訊息"))
+
+    def test_the_view_is_told_to_open_and_close(self):
+        box, thread = self._ask_in_background()
+        kinds = [k for k, _ in self.ctl.take_view_requests()]
+        self.assertIn("ask", kinds)
+        self.ctl.answer_question("甲")
+        thread.join(timeout=3)
+        self.assertIn("ask_done", [k for k, _ in self.ctl.take_view_requests()])
 
 
 if __name__ == "__main__":

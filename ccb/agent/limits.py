@@ -94,6 +94,11 @@ EXPLORE_CONTEXT_BUDGET_CHARS = 40_000
 EXPLORE_RESULT_MAX_CHARS = 6_000  # 回給上層的筆記上限
 EXPLORE_MAX_CALLS = 3            # 一個回合最多派幾次；派太多就失去省上下文的意義
 
+# ---- 問使用者（R-H25）--------------------------------------------------
+ASK_MAX_OPTIONS = 4          # 選項多到要捲動就不是「快速選一個」了
+ASK_MAX_PER_TURN = 3         # 一個回合問到第幾次就該自己判斷了
+DEFAULT_ASK_TIMEOUT = 300    # 沒人回答時要能自己走下去，不能把回合掛在那裡
+
 # ---- 待辦清單（R-H24）--------------------------------------------------
 TODO_MAX_ITEMS = 12          # 超過就不是計畫，是流水帳
 TODO_MAX_ITEM_CHARS = 120

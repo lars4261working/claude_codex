@@ -1,4 +1,4 @@
-"""工具層測試：Workspace 沙箱（路徑邊界／權限／指令攔截）與 10 個工具。
+"""工具層測試：Workspace 沙箱（路徑邊界／權限／指令攔截）與 11 個工具。
 
 涵蓋 ccb/agent/sandbox.py、ccb/agent/tools.py、ccb/agent/limits.py。
 一律用 tempfile 建暫存工作區，絕不碰使用者的真實檔案；不執行任何網路或
@@ -139,13 +139,13 @@ class PermissionLevelTest(_TmpDirMixin, unittest.TestCase):
         ws = self.ws(permission="read-only")
         names = {spec.name for spec in available_tools(ws)}
         self.assertEqual(names, {"read_file", "list_dir", "glob_files",
-                                 "search_text", "explore", "todo"})
+                                 "search_text", "explore", "todo", "ask_user"})
 
     def test_workspace_write_exposes_every_tool(self):
         ws = self.ws(permission="workspace-write")
         names = {spec.name for spec in available_tools(ws)}
         self.assertEqual(names, set(TOOLS.keys()))
-        self.assertEqual(len(names), 10)
+        self.assertEqual(len(names), 11)
 
     def test_read_only_execute_rejects_write_file(self):
         ctx = self.ctx(permission="read-only")
@@ -695,6 +695,39 @@ class TodoToolTest(_TmpDirMixin, unittest.TestCase):
         self.assertFalse(failed)
         self.assertIn("1/2 完成", out)
         self.assertIn("進行中", out)
+
+
+class AskUserToolTest(_TmpDirMixin, unittest.TestCase):
+    """缺一個只有使用者知道的資訊時，要能停下來問（R-H25）。"""
+
+    def test_schema_stays_within_the_string_only_rule(self):
+        """claurst 的 questions 是 array of object——照抄會被靜默丟掉。"""
+        props = TOOLS["ask_user"].parameters["properties"]
+        self.assertEqual({p["type"] for p in props.values()}, {"string"})
+
+    def test_question_is_required(self):
+        ctx = self.ctx()
+        ctx.ask = lambda q, o: "不該被呼叫"
+        out, failed = execute(ctx, "ask_user", {"question": "  "})
+        self.assertTrue(failed)
+        self.assertIn("question", out)
+
+    def test_without_a_front_end_it_tells_the_model_to_decide(self):
+        """問不了就要它自己判斷並講出假設，不是硬失敗。"""
+        out, failed = execute(self.ctx(), "ask_user", {"question": "要哪個字？"})
+        self.assertTrue(failed)
+        self.assertIn("假設", out)
+
+    def test_question_and_options_are_passed_through(self):
+        seen = {}
+        ctx = self.ctx()
+        ctx.ask = lambda q, o: seen.update(q=q, o=o) or "Studio"
+        out, failed = execute(ctx, "ask_user",
+                              {"question": "改成哪個字？",
+                               "options": "Studio|Channel|Anime"})
+        self.assertFalse(failed)
+        self.assertEqual(out, "Studio")
+        self.assertEqual(seen, {"q": "改成哪個字？", "o": "Studio|Channel|Anime"})
 
 
 if __name__ == "__main__":

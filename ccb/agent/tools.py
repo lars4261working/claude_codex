@@ -65,6 +65,8 @@ class ToolContext:
     image: Callable[[str, str], str] | None = None
     # 這個回合的待辦清單（R-H24）。放在 ctx 而不是全域：一個回合就是一份計畫。
     todos: list[dict] = field(default_factory=list)
+    # 問使用者（R-H25）。由 loop 注入，會**擋住**直到有答案或逾時。
+    ask: Callable[[str, str], str] | None = None
 
 
 @dataclass(frozen=True)
@@ -483,6 +485,16 @@ def render_todos(todos: list[dict]) -> str:
     return "\n".join(f"{_TODO_SHOW[t['status']]} {t['content']}" for t in todos)
 
 
+def _do_ask_user(ctx: ToolContext, args: dict) -> str:
+    question = _arg(args, "question").strip()
+    if not question:
+        raise ToolError("ask_user 需要 question：你想問使用者什麼")
+    if ctx.ask is None:
+        raise ToolError("這個回合沒辦法問使用者。請用你現有的資訊做判斷，"
+                        "並在回答裡說明你假設了什麼")
+    return ctx.ask(question, _arg(args, "options"))
+
+
 def _do_todo(ctx: ToolContext, args: dict) -> str:
     todos = parse_todos(_arg(args, "list"))
     if not todos:
@@ -650,6 +662,30 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         },
         need=NEED_READ, handler=_do_explore,
         summary=lambda a: f"explore {_full(a.get('task', ''))}",
+    ),
+    ToolSpec(
+        name="ask_user",
+        description=(
+            "**停下來問使用者一個問題，等他回答**。缺一個只有他知道的關鍵資訊時就用它"
+            "——例如要用哪個檔案、要改成什麼字、兩種做法選哪一種。"
+            "問完會擋住直到他回答，答案會回給你。"
+            "**不要為了確認你已經知道的事而問**；也不要一次問一堆，一次問一件。"
+            "如果只是你自己查得到的事（檔案內容、目錄結構），去查，不要問。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "question": {"type": "string",
+                             "description": "要問的問題，一句話講完"},
+                "options": {"type": "string",
+                            "description": "建議選項，用 | 分隔，最多 4 個，"
+                                           "例如「Studio|Channel|Anime」。"
+                                           "沒有明確選項就留空，讓他自由回答"},
+            },
+            "required": ["question"],
+        },
+        need=NEED_READ, handler=_do_ask_user,
+        summary=lambda a: f"ask_user {_short(a.get('question', ''), 70)}",
     ),
     ToolSpec(
         name="todo",

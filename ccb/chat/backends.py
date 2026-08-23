@@ -798,6 +798,9 @@ class QwenBackend:
             specs = [spec for spec in specs if spec.name != "explore"]
         # 沒設定、或環境根本不在了，就不要把工具端出去——端一個一定失敗的工具
         # 給模型，它會花好幾輪去試，然後才發現做不到。
+        if cfg.get("ask") is None:
+            # 問不了就不要把工具端出去，不然它會問了以後拿到一句錯誤
+            specs = [spec for spec in specs if spec.name != "ask_user"]
         if not imagegen.find_runner(image_cfg.get("image_root") or ""):
             specs = [spec for spec in specs if spec.name != "generate_image"]
             image_cfg = {}
@@ -902,6 +905,9 @@ class QwenBackend:
             explore_iterations=_cfg_int(cfg.get("qwen_explore_iterations"),
                                         agent_limits.EXPLORE_MAX_ITERATIONS, 1, 20),
             image_config=dict(image_cfg),
+            ask=cfg.get("ask"),
+            ask_timeout=_cfg_int(cfg.get("qwen_ask_timeout"),
+                                 agent_limits.DEFAULT_ASK_TIMEOUT, 10, 3600),
         )
 
         # ---------------------------------------------------- 跑迴圈
