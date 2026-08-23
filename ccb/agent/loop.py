@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import time
+import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -191,6 +192,13 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                    messages: list[dict], specs: list[ToolSpec],
                    config: LoopConfig, emit, is_stopped) -> LoopResult:
     """跑完一個回合。emit(kind, payload)：kind = delta / activity。"""
+    # 有工具卻只給一輪 = 第一輪就是「最後一輪」，工具全程關閉、模型一次都碰不到。
+    # 這幾乎一定是設定被夾壞了（舊版 ccb 的 `_cfg_int` 下限是 1，會把「0 = 不限」
+    # 夾成 1），而症狀非常糟：模型**宣稱自己做了事，其實什麼都沒做**。
+    # 寧可吵一句，也不要安靜地跑出一個假的成功。
+    clamped = bool(specs) and config.max_iterations == 1
+    if clamped:
+        config = dataclasses.replace(config, max_iterations=2)
     result = LoopResult(messages=list(messages))
     # 濃縮筆記要知道這回合在問什麼——同一批工具輸出，為了不同的問題該留的重點不一樣
     question = next((content_text(m.get("content")) for m in reversed(messages)
@@ -450,6 +458,10 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         except ClientError:
             return ""
         return limits.clip(out.text.strip(), limits.NOTE_MAX_CHARS)
+
+    if clamped:
+        note("輪數上限被設成 1，模型連一次工具都用不了——已當成 2 處理。"
+             "要不限輪數請設 0，並確認 ccb 是重開過的（舊版會把 0 夾成 1）")
 
     def compact_if_needed() -> None:
         dropped = microcompact(result.messages, config.context_budget_chars,

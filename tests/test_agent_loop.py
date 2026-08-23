@@ -347,6 +347,25 @@ class UncappedRoundsTest(LoopTestBase):
         self.assertTrue(any("已達時間上限，關閉工具" in a for a in self.activities()),
                         self.activities())
 
+    def test_one_round_with_tools_is_treated_as_a_misconfiguration(self):
+        """有工具卻只給一輪，模型一次都碰不到工具——症狀是它「宣稱做過」。
+
+        實際發生過：使用者的設定寫 0（不限），但當時跑的是舊版 ccb，_cfg_int
+        的下限是 1，於是 0 被夾成 1。每個回合都變成「第 1 輪上限，關閉工具要求
+        給出結論」，模型什麼都沒做卻回「手勢改好了」。
+        """
+        result = self.run_loop([turn(tool_calls=[("list_dir", {"path": "."})]),
+                                turn(text="真的做完了")], max_iterations=1)
+        self.assertEqual(result.text, "真的做完了")
+        self.assertGreaterEqual(result.tool_calls, 1, "至少要能用一次工具")
+        self.assertTrue(any("連一次工具都用不了" in a for a in self.activities()),
+                        self.activities())
+
+    def test_one_round_without_tools_is_left_alone(self):
+        """純聊天模式（沒有工具）設 1 輪是合理的，不要雞婆。"""
+        self.run_loop([turn(text="好")], max_iterations=1, tools=False)
+        self.assertFalse([a for a in self.activities() if "用不了" in a])
+
     def test_a_number_still_caps(self):
         script = [turn(tool_calls=[("list_dir", {"path": "."})])] * 5
         script.append(turn(text="收尾"))
