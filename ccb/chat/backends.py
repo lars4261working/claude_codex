@@ -421,6 +421,30 @@ def build_user_message(prompt: str, images: list[Path]) -> dict:
     return {"role": "user", "content": content}
 
 
+def release_qwen_weights(cfg: dict) -> bool:
+    """請 MLX server 放掉權重，但**不關掉 server**。放掉了回 True。
+
+    這是「回合中途也能做」的騰記憶體方式：mlx_vlm 有 `/unload` 端點，權重放掉
+    之後 server 還活著，下一次對話請求會自己重新載入。跟 `/unload` 指令那條路
+    （直接殺掉行程）不同，這個是可逆的，所以工具跑到一半也能用。
+
+    mlx_lm 沒有這個端點，回 False 讓呼叫端知道沒騰到。
+    """
+    if _server_flavor(cfg) != "mlx_vlm":
+        return False
+    try:
+        host, port, prefix = _qwen_endpoint(str(cfg.get("qwen_base_url") or ""))
+        conn = http.client.HTTPConnection(host, port, timeout=30)
+        conn.request("POST", f"{prefix}/unload", body=b"",
+                     headers={"Content-Length": "0"})
+        response = conn.getresponse()
+        body = response.read(512)
+        conn.close()
+        return response.status == 200 and b'"success"' in body
+    except (BackendError, OSError, http.client.HTTPException, TimeoutError):
+        return False
+
+
 def _server_flavor(cfg: dict) -> str:
     """Qwen 用哪個推論後端跑。
 
@@ -908,6 +932,9 @@ class QwenBackend:
                                         agent_limits.EXPLORE_MAX_ITERATIONS, 1, 20),
             image_config=dict(image_cfg),
             ask=cfg.get("ask"),
+            # 算圖前把 LLM 權重放掉；mlx_vlm 的 /unload 是可逆的，所以回合中途
+            # 也能用（mlx_lm 沒有這個端點，release_qwen_weights 會回 False）
+            free_memory=(lambda: release_qwen_weights(cfg)),
             ask_timeout=_cfg_int(cfg.get("qwen_ask_timeout"),
                                  agent_limits.DEFAULT_ASK_TIMEOUT, 10, 3600),
         )

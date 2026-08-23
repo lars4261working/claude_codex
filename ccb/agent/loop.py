@@ -137,6 +137,8 @@ class LoopConfig:
     # 問使用者的入口（由前端提供）；None = 這個回合問不了。子代理永遠是 None
     ask: object = None
     ask_timeout: float = limits.DEFAULT_ASK_TIMEOUT
+    # 算圖前先放掉 LLM 權重的入口（可逆，見 run_image）；None = 不放
+    free_memory: object = None
 
 
 @dataclass
@@ -396,9 +398,12 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
     def run_image(prompt: str, text_mode: str, edit_source: str) -> str:
         """本機生圖／改圖。生完直接發 image 事件，UI 就會把圖顯示出來。
 
-        **這裡不自動卸載 LLM**——`/image` 那條路會（`controller._image_turn`），
-        但這裡是模型在回合中途自己叫的，把正在跑這個回合的模型卸掉，
-        回合當場就死了。兩顆一起跑只是慢，不是壞。
+        **回合中途也會先放掉 LLM 的權重**（`config.free_memory`）。以前這裡不敢
+        動，因為當時的做法是殺掉整個 server，回合當場就死。改用 mlx_vlm 的
+        `/unload` 之後就安全了：server 還活著，下一次對話請求自己重載。
+
+        非做不可的理由是實測：改圖時兩顆 MLX 疊在一起，機器吃掉 8.8/10 GB swap，
+        **1791 秒還沒跑完**（正常約 90 秒）。那不是「只是慢」，是做不完。
         """
         if not config.image_config:
             return ("錯誤：這個專案沒有設定本機生圖。請告訴使用者去設定 "
@@ -414,13 +419,15 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             note("本機改圖中——會把原圖交給 Qwen-Image-Edit，期間不會有別的動作")
             path, error = imagegen.edit(
                 config.image_config, prompt, source_images,
-                on_activity=note, should_stop=is_stopped)
+                on_activity=note, should_stop=is_stopped,
+                free_memory=config.free_memory)
             verb = "編輯"
         else:
             note("本機生圖中——約兩分鐘，期間不會有別的動作")
             path, error = imagegen.generate(
                 config.image_config, prompt, text_mode=mode,
-                on_activity=note, should_stop=is_stopped)
+                on_activity=note, should_stop=is_stopped,
+                free_memory=config.free_memory)
             verb = "生成"
         if error or path is None:
             return f"錯誤：{error or '生圖沒有產生檔案'}"

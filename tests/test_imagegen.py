@@ -224,5 +224,63 @@ class GenerateTest(unittest.TestCase):
         self.assertIn("找不到原圖", error)
 
 
+class ProgressAndMemoryTest(unittest.TestCase):
+    """1791 秒沒跑完那次，畫面上只有「已經 N 秒」——看不出卡在哪（R-I5b）。"""
+
+    def _root(self, script):
+        return _fake_root(script)
+
+    def test_step_progress_is_reported(self):
+        """mflux 的進度條用 \r 蓋回去，逐行讀抓不到；要逐塊讀。"""
+        root = _fake_root("""
+            while [[ $# -gt 0 ]]; do
+              [[ "$1" == "--output" ]] && OUT="$2"
+              shift
+            done
+            printf '  7%%|##   | 2/30 [00:30<07:00]\r' >&2
+            printf ' 40%%|####  | 12/30 [03:00<04:30]\r' >&2
+            sleep 1.2
+            printf 'fake' > "$OUT"
+        """)
+        acts = []
+        beat = imagegen.HEARTBEAT_SECONDS
+        imagegen.HEARTBEAT_SECONDS = 0.3      # 不然要等 15 秒才發一次心跳
+        try:
+            path, error = imagegen.generate(_cfg(root, image_timeout=30),
+                                            "一隻貓", on_activity=acts.append)
+        finally:
+            imagegen.HEARTBEAT_SECONDS = beat
+        self.assertIsNone(error)
+        self.assertTrue(any("第 12/30 步" in a for a in acts), acts)
+
+    def test_memory_is_released_before_the_run(self):
+        """兩顆 MLX 疊在一起會把機器推進 swap，實測 1791 秒還沒跑完。"""
+        root = _fake_root('while [[ $# -gt 0 ]]; do [[ "$1" == "--output" ]] '
+                          '&& OUT="$2"; shift; done; printf x > "$OUT"')
+        acts, calls = [], []
+        imagegen.generate(_cfg(root), "一隻貓", on_activity=acts.append,
+                          free_memory=lambda: calls.append(1) or True)
+        self.assertEqual(len(calls), 1, "算圖前要先放掉權重")
+        self.assertTrue(any("放掉 LLM" in a for a in acts), acts)
+
+    def test_a_failure_to_release_never_blocks_the_run(self):
+        """放不掉就照跑——騰記憶體是加分，不是前提。"""
+        root = _fake_root('while [[ $# -gt 0 ]]; do [[ "$1" == "--output" ]] '
+                          '&& OUT="$2"; shift; done; printf x > "$OUT"')
+        def boom():
+            raise RuntimeError("server 沒回應")
+        path, error = imagegen.generate(_cfg(root), "一隻貓", free_memory=boom)
+        self.assertIsNone(error)
+        self.assertTrue(path.is_file())
+
+    def test_nothing_to_release_says_nothing(self):
+        root = _fake_root('while [[ $# -gt 0 ]]; do [[ "$1" == "--output" ]] '
+                          '&& OUT="$2"; shift; done; printf x > "$OUT"')
+        acts = []
+        imagegen.generate(_cfg(root), "一隻貓", on_activity=acts.append,
+                          free_memory=lambda: False)
+        self.assertFalse([a for a in acts if "放掉 LLM" in a])
+
+
 if __name__ == "__main__":
     unittest.main()

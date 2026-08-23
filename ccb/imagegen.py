@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import threading
@@ -34,6 +35,8 @@ DEFAULT_EDIT_STEPS = 30
 DEFAULT_EDIT_GUIDANCE = 2.5
 # 進度心跳的間隔：一張圖兩分鐘起跳，太久不吭聲會讓人以為當掉了
 HEARTBEAT_SECONDS = 15
+# tqdm 的「第幾步」：`12/30` 這種。抓最後一個就是當下進度。
+_STEP = re.compile(rb"(\d{1,4})/(\d{1,4})")
 # 失敗時回報多少行輸出（mflux 的 traceback 重點在最後面）
 ERROR_TAIL_LINES = 12
 
@@ -131,6 +134,7 @@ def output_path(out_dir, stamp: str | None = None) -> Path:
 
 
 def generate(cfg: dict, prompt: str, *, text_mode: bool | None = None,
+             free_memory=None,
              on_activity=None, should_stop=None) -> tuple[Path | None, str | None]:
     """跑一次生圖。回傳 (圖片路徑, 錯誤訊息)，兩者必有一個是 None。
 
@@ -158,10 +162,11 @@ def generate(cfg: dict, prompt: str, *, text_mode: bool | None = None,
     return _run_command(
         cfg, root, cmd, out, started_message=started_message,
         progress_label="生圖", timeout_key="image_timeout",
-        on_activity=on_activity, should_stop=should_stop)
+        on_activity=on_activity, should_stop=should_stop,
+        free_memory=free_memory)
 
 
-def edit(cfg: dict, prompt: str, source_paths, *,
+def edit(cfg: dict, prompt: str, source_paths, *, free_memory=None,
          on_activity=None, should_stop=None) -> tuple[Path | None, str | None]:
     """用 Qwen Image Edit 修改原圖，保留未要求變更的內容。"""
     prompt = (prompt or "").strip()
@@ -194,12 +199,14 @@ def edit(cfg: dict, prompt: str, source_paths, *,
         started_message=(f"本機改圖：{steps} 步（Qwen-Image-Edit，"
                          f"原圖 {len(sources)} 張）"),
         progress_label="改圖", timeout_key="image_edit_timeout",
-        on_activity=on_activity, should_stop=should_stop)
+        on_activity=on_activity, should_stop=should_stop,
+        free_memory=free_memory)
 
 
 def _run_command(cfg: dict, root: Path, cmd: list[str], out: Path, *,
                  started_message: str, progress_label: str, timeout_key: str,
-                 on_activity=None, should_stop=None) -> tuple[Path | None, str | None]:
+                 on_activity=None, should_stop=None,
+                 free_memory=None) -> tuple[Path | None, str | None]:
     """執行一個 mflux 命令；生圖與改圖共用停止、逾時、心跳與錯誤處理。"""
     def say(text: str) -> None:
         if on_activity:
@@ -210,22 +217,46 @@ def _run_command(cfg: dict, root: Path, cmd: list[str], out: Path, *,
 
     say(started_message)
 
+    # 先把 LLM 的權重放掉再開跑。兩顆 MLX 疊在一起會把機器推進 swap——實測改圖
+    # 卡了 1791 秒沒跑完（swap 用掉 8.8/10 GB），而權重都在本機、沒有下載問題。
+    # 這是可逆的：server 還活著，下一次對話請求會自己重載（見 R-I4）。
+    if free_memory is not None:
+        try:
+            if free_memory():
+                say("已先放掉 LLM 的權重，把記憶體讓給這次算圖（等一下會自己重載）")
+        except Exception:                # noqa: BLE001 —— 放不掉就照跑，不要卡住
+            pass
+
     try:
+        # 不要 text=True：底下要用 os.read() 逐塊讀原始位元組
         proc = subprocess.Popen(cmd, cwd=str(root), stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True,
-                                errors="replace")
+                                stderr=subprocess.STDOUT)
     except OSError as exc:
         return None, f"啟動生圖失敗：{exc}"
 
     collected: list[str] = []
+    progress = {"step": ""}
 
     def drain() -> None:
         # **關管線的事只能由這個執行緒做。** 它會阻塞在 read() 上並握著緩衝區的
         # 鎖；別的執行緒呼叫 close() 會去搶那把鎖，於是一路卡到子行程放開管線為止
         # ——被 kill 掉的 bash 還有孫行程（sleep）握著它，實測卡了快一分鐘。
+        # **逐塊讀，不是逐行**：mflux 的進度條用 `\r` 蓋回去，整段推論可能一個
+        # 換行都沒有——逐行讀會一路卡到結束，也就抓不到「現在第幾步」。
+        buffer = b""
         try:
-            for line in proc.stdout:          # type: ignore[union-attr]
-                collected.append(line.rstrip())
+            while True:
+                chunk = os.read(proc.stdout.fileno(), 4096)   # type: ignore[union-attr]
+                if not chunk:
+                    break
+                buffer += chunk
+                found = _STEP.findall(buffer)
+                if found:
+                    progress["step"] = (found[-1][0] + b"/" + found[-1][1]).decode()
+                pieces = buffer.replace(b"\r", b"\n").split(b"\n")
+                buffer = pieces.pop()
+                collected.extend(piece.decode("utf-8", "replace")
+                                 for piece in pieces if piece.strip())
                 del collected[:-200]          # 只留尾巴，進度條會刷出上萬行
         except (OSError, ValueError):
             pass
@@ -251,7 +282,9 @@ def _run_command(cfg: dict, root: Path, cmd: list[str], out: Path, *,
             return None, f"{progress_label}超過 {timeout} 秒仍未完成，已中止"
         if now - beat >= HEARTBEAT_SECONDS:
             beat = now
-            say(f"{progress_label}中… 已經 {int(now - started)} 秒")
+            step = progress["step"]
+            say(f"{progress_label}中…" + (f" 第 {step} 步" if step else "")
+                + f"（已 {int(now - started)} 秒）")
 
     if proc.returncode != 0:
         tail = "\n".join(collected[-ERROR_TAIL_LINES:]) or "（沒有輸出）"
