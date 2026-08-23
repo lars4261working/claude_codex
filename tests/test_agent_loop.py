@@ -1009,6 +1009,43 @@ class BackendIntegrationTest(unittest.TestCase):
         self.assertEqual(result["text"], "純聊天回覆")
         self.assertNotIn("tools", _ScriptedHandler.requests[0])
 
+    def test_a_message_with_a_real_image_path_goes_all_the_way_through(self):
+        """訊息裡有真的圖片路徑時才會走到附圖那條分支。
+
+        這條測試是補一個實際炸掉的洞：`if images and flavor == …` 會短路，
+        所有既有測試的訊息都沒有真的圖片路徑，於是 `images` 是空的、
+        `flavor` 那一半永遠沒被求值——`flavor` 忘了定義也全綠。
+        使用者一貼圖片路徑就 UnboundLocalError，畫面上什麼都沒有。
+        """
+        from ccb.chat.backends import QwenBackend
+        picture = self.root / "shot.png"
+        picture.write_bytes(b"x")
+        _ScriptedHandler.script = [turn(text="我看到一隻貓")]
+        result = QwenBackend().run(
+            f"{picture} 這張圖在說什麼？", None, None, self.root,
+            self._options(qwen_server="mlx_vlm", qwen_tools=False),
+            lambda *_: None)
+        self.assertTrue(result["ok"], result.get("error"))
+        content = _ScriptedHandler.requests[0]["messages"][-1]["content"]
+        self.assertIsInstance(content, list, "有圖時要組成 parts 陣列")
+        self.assertEqual(content[-1]["image_url"]["url"], str(picture))
+        self.assertTrue(any("附上圖片" in a for a in result["activities"]))
+
+    def test_an_image_on_the_text_only_backend_says_why(self):
+        from ccb.chat.backends import QwenBackend
+        picture = self.root / "shot2.png"
+        picture.write_bytes(b"x")
+        _ScriptedHandler.script = [turn(text="好")]
+        result = QwenBackend().run(
+            f"{picture} 這張圖在說什麼？", None, None, self.root,
+            self._options(qwen_server="mlx_lm", qwen_tools=False),
+            lambda *_: None)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertIsInstance(
+            _ScriptedHandler.requests[0]["messages"][-1]["content"], str,
+            "看不了圖就不要把圖送出去")
+        self.assertTrue(any("看不了圖" in a for a in result["activities"]))
+
     def test_stop_during_stream_fails_cleanly(self):
         from ccb.chat.backends import QwenBackend
         _ScriptedHandler.script = [turn(text="慢慢講")]

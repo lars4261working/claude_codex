@@ -749,6 +749,8 @@ class QwenBackend:
             cwd, options: dict, on_event) -> dict:
         cfg = options.get("qwen") or {}
         image_cfg = options.get("image") or {}
+        # 一開頭就決定用哪個推論後端：底下組訊息、挑 model 欄位都要看它
+        flavor = _server_flavor(cfg)
         activities: list[str] = []
 
         def emit(kind: str, payload: str) -> None:
@@ -878,7 +880,6 @@ class QwenBackend:
 
         # ---------------------------------------------------- 跑迴圈
         try:
-            flavor = _server_flavor(cfg)
             client = MlxClient(
                 base_url, flavor=flavor,
                 # mlx_vlm 是拿 model 欄位去載模型的，要送真正的權重路徑
