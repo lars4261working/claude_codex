@@ -224,6 +224,7 @@ class Conversation:
             content = self._as_message_content(backend, msg)
             if not content:
                 continue
+            content = _neutralise_unbacked_claim(msg, content)
             if total + len(content) > limit and kept:
                 dropped = index + 1
                 break
@@ -330,3 +331,23 @@ def _make_title(text: str) -> str:
         if line:
             return line[:40]
     return "（空白對話）"
+
+
+def _neutralise_unbacked_claim(msg: dict, content: str) -> str:
+    """把「宣稱做過某件事、當時卻一次工具都沒呼叫」的舊回覆換成一句說明。
+
+    **理由是實測出來的**：歷史裡累積三句一模一樣的「改好了」之後，模型就不再
+    呼叫工具了——它直接把那句話抄一遍。R-H26 的事實查核擋得住當下那一次，
+    但擋不住「上一輪的謊被當成範本」。
+
+    判斷依據是存在對話裡的事實：活動列有沒有「本回合共呼叫工具」那一行
+    （只有 tool_calls > 0 才會寫進去），不是猜語氣。
+    """
+    from ..agent.limits import claims_action
+    if msg.get("role") != "assistant" or not claims_action(content):
+        return content
+    activities = msg.get("activities") or []
+    if any("本回合共呼叫工具" in str(a) for a in activities):
+        return content          # 真的做過，原樣保留
+    return ("（這則先前的回覆宣稱做過某件事，但當時一次工具都沒有呼叫，"
+            "實際上什麼都沒發生。不要照抄它的說法。）")

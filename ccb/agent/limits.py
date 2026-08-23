@@ -108,6 +108,21 @@ MEMORY_MAX_FILE_CHARS = 4_000
 MEMORY_MAX_TOTAL_CHARS = 12_000
 
 
+# 「我做完了」的說法。只收**動作完成**的講法，不收「我看過了」「我知道了」——
+# 誤判會變成無謂的多跑一輪。
+_CLAIMS = (
+    "改好了", "改好囉", "已修改", "已經改", "已更新", "已經更新", "已生成",
+    "已經生成", "生好了", "生成好了", "已產生", "已寫入", "已存檔", "已儲存",
+    "已完成", "做好了", "弄好了", "處理好了", "已建立", "已刪除",
+)
+
+
+def claims_action(text: str) -> bool:
+    """這段回答有沒有宣稱「我做了某件事」。"""
+    body = (text or "").replace(" ", "")
+    return any(word in body for word in _CLAIMS)
+
+
 def clip(text: str, limit: int, unit: str = "字元") -> str:
     """超過 limit 就取頭尾各半，中間插入明確的省略說明。
 

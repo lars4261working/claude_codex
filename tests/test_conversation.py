@@ -157,5 +157,49 @@ class MarkersTest(unittest.TestCase):
         self.assertEqual(extract_chat_user_text(prompt), tricky)
 
 
+class UnbackedClaimInHistoryTest(unittest.TestCase):
+    """歷史裡的謊會變成範本——重播時要把它中和掉（R-H26b）。
+
+    實測：ccb 的真實提示詞＋11 個工具，歷史裡累積**三句**一模一樣的
+    「改好了」之後，模型就不再呼叫工具，直接把那句話抄一遍。
+    R-H26 的事實查核擋得住當下那一次，擋不住「上一輪的謊被當成範本」。
+    """
+
+    def _conv(self):
+        import tempfile
+        return Conversation.new(Path(tempfile.mkdtemp()))
+
+    def test_a_claim_without_tool_activity_is_replaced(self):
+        conv = self._conv()
+        conv.add_user("讓他的手比出大拇指")
+        conv.add_assistant("qwen", "Q", "改好了——右手現在是大拇指手勢", True)
+        texts = [m["content"] for m in conv.build_messages("qwen")]
+        self.assertFalse(any("改好了" in t for t in texts), texts)
+        self.assertTrue(any("一次工具都沒有呼叫" in t for t in texts), texts)
+
+    def test_a_claim_backed_by_real_work_is_kept(self):
+        """判斷依據是存在對話裡的事實，不是語氣。"""
+        conv = self._conv()
+        conv.add_user("改圖")
+        conv.add_assistant("qwen", "Q", "改好了", True,
+                           activities=["generate_image 大拇指",
+                                       "本回合共呼叫工具 1 次、模型 2 輪"])
+        texts = [m["content"] for m in conv.build_messages("qwen")]
+        self.assertTrue(any("改好了" in t for t in texts))
+
+    def test_ordinary_replies_are_untouched(self):
+        conv = self._conv()
+        conv.add_user("這張圖裡有什麼")
+        conv.add_assistant("qwen", "Q", "是一隻橘貓坐在窗台上", True)
+        texts = [m["content"] for m in conv.build_messages("qwen")]
+        self.assertTrue(any("橘貓" in t for t in texts))
+
+    def test_user_messages_are_never_touched(self):
+        conv = self._conv()
+        conv.add_user("我已經改好了，你看一下")
+        texts = [m["content"] for m in conv.build_messages("qwen")]
+        self.assertTrue(any("我已經改好了" in t for t in texts))
+
+
 if __name__ == "__main__":
     unittest.main()
