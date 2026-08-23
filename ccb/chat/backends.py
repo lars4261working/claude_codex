@@ -823,13 +823,8 @@ class QwenBackend:
         except OSError as exc:
             return _fail(f"Qwen 無法組系統提示詞：{exc}", activities=activities)
 
-        messages: list[dict] = [{"role": "system", "content": system}]
-        for item in (cfg.get("history") or []):
-            if (isinstance(item, dict) and item.get("role") in ("user", "assistant")
-                    and item.get("content")):
-                messages.append({"role": item["role"],
-                                 "content": str(item["content"])})
-        images = find_message_images(prompt, images_dir=cfg.get("images_dir"))
+        images_dir = cfg.get("images_dir")
+        images = find_message_images(prompt, images_dir=images_dir)
         if images and flavor == "mlx_vlm":
             activity("附上圖片給模型看：" + "、".join(p.name for p in images))
         elif images:
@@ -837,6 +832,37 @@ class QwenBackend:
             activity(f"訊息裡有 {len(images)} 張圖，但目前的推論後端（mlx_lm）"
                      f"不載視覺塔、看不了圖——把 qwen_server 設成 mlx_vlm 才行")
             images = []
+
+        history = [item for item in (cfg.get("history") or [])
+                   if isinstance(item, dict)
+                   and item.get("role") in ("user", "assistant")
+                   and item.get("content")]
+        # 這一則沒帶圖時，把「最近一則帶圖的歷史訊息」的圖重新附上。
+        #
+        # 不這樣做的話，追問（「繼續」「再改一下」）等於把圖收走了：模型手上只剩
+        # 一個檔案路徑，只好用 run_bash 去 file / ls / 讀像素——實際發生過，
+        # 12 輪全花在這上面。
+        #
+        # **只補最近一則、而且只在這一則沒帶圖時補**：每則都補會讓同一張圖被重送
+        # 很多次（prefill 很貴）；這一則自己帶了圖，就是使用者換了要談的東西。
+        carry = -1
+        if flavor == "mlx_vlm" and not images:
+            for index in range(len(history) - 1, -1, -1):
+                if history[index]["role"] == "user" and find_message_images(
+                        str(history[index]["content"]), images_dir=images_dir):
+                    carry = index
+                    break
+
+        messages: list[dict] = [{"role": "system", "content": system}]
+        for index, item in enumerate(history):
+            text = str(item["content"])
+            if index == carry:
+                older = find_message_images(text, images_dir=images_dir)
+                activity("沿用先前訊息裡的圖片："
+                         + "、".join(path.name for path in older))
+                messages.append(build_user_message(text, older))
+            else:
+                messages.append({"role": item["role"], "content": text})
         messages.append(build_user_message(prompt, images))
         # 送出的字元數：拿來跟回報的 prompt_tokens 對照，校準字元→token 比例。
         # ccb 跑在系統 python、mlx_lm 在另一個 venv，載不進真正的 tokenizer，

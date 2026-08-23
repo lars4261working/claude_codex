@@ -1031,6 +1031,63 @@ class BackendIntegrationTest(unittest.TestCase):
         self.assertEqual(content[-1]["image_url"]["url"], str(picture))
         self.assertTrue(any("附上圖片" in a for a in result["activities"]))
 
+    def test_a_follow_up_keeps_the_earlier_image(self):
+        """「繼續」這種追問不該把圖收走。
+
+        實際發生過：使用者貼了圖問一次，接著只打「繼續」——歷史重播只帶文字，
+        模型手上只剩一個路徑，於是 12 輪全花在用 run_bash 讀像素上。
+        """
+        from ccb.chat.backends import QwenBackend
+        picture = self.root / "shot3.png"
+        picture.write_bytes(b"x")
+        _ScriptedHandler.script = [turn(text="好的")]
+        result = QwenBackend().run(
+            "繼續", None, None, self.root,
+            self._options(qwen_server="mlx_vlm", qwen_tools=False,
+                          history=[{"role": "user",
+                                    "content": f"{picture} 這張在說什麼"},
+                                   {"role": "assistant", "content": "是一隻貓"}]),
+            lambda *_: None)
+        self.assertTrue(result["ok"], result.get("error"))
+        messages = _ScriptedHandler.requests[0]["messages"]
+        replayed = messages[1]["content"]
+        self.assertIsInstance(replayed, list, "先前那則要重新帶上圖")
+        self.assertEqual(replayed[-1]["image_url"]["url"], str(picture))
+        self.assertEqual(messages[-1]["content"], "繼續", "這一則本身沒有圖")
+        self.assertTrue(any("沿用先前" in a for a in result["activities"]))
+
+    def test_a_new_image_replaces_the_carried_one(self):
+        """這一則自己帶了圖，就是使用者換了要談的東西——不要再補舊的。"""
+        from ccb.chat.backends import QwenBackend
+        old_pic, new_pic = self.root / "old.png", self.root / "new.png"
+        old_pic.write_bytes(b"x")
+        new_pic.write_bytes(b"x")
+        _ScriptedHandler.script = [turn(text="好的")]
+        QwenBackend().run(
+            f"{new_pic} 換這張", None, None, self.root,
+            self._options(qwen_server="mlx_vlm", qwen_tools=False,
+                          history=[{"role": "user",
+                                    "content": f"{old_pic} 這張在說什麼"}]),
+            lambda *_: None)
+        messages = _ScriptedHandler.requests[0]["messages"]
+        self.assertIsInstance(messages[1]["content"], str, "舊的不要再重送一次")
+        self.assertEqual(messages[-1]["content"][-1]["image_url"]["url"],
+                         str(new_pic))
+
+    def test_the_text_only_backend_never_carries_images(self):
+        from ccb.chat.backends import QwenBackend
+        picture = self.root / "shot4.png"
+        picture.write_bytes(b"x")
+        _ScriptedHandler.script = [turn(text="好的")]
+        QwenBackend().run(
+            "繼續", None, None, self.root,
+            self._options(qwen_server="mlx_lm", qwen_tools=False,
+                          history=[{"role": "user",
+                                    "content": f"{picture} 這張在說什麼"}]),
+            lambda *_: None)
+        for message in _ScriptedHandler.requests[0]["messages"]:
+            self.assertIsInstance(message["content"], str)
+
     def test_an_image_on_the_text_only_backend_says_why(self):
         from ccb.chat.backends import QwenBackend
         picture = self.root / "shot2.png"
