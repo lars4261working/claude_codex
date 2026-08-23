@@ -933,7 +933,16 @@ iTerm2 是 `Option`、macOS 內建終端機是 `Fn`、多數 Linux 終端機是 
 > 「未知指令」就結束，訊息連後端都沒送到，看起來就像三個 AI 都不理人。
 > 現在含斜線或點的第一個 token 一律視為訊息，不會再被當成指令。
 
-本機 Qwen 是文字模型，看不了圖；要分析圖片請用 `/claude` 或 `/codex`。
+**要 Qwen「看」圖目前還不行**，但原因不是模型不會——Qwen3.8-27B 的權重
+本來就是多模態的（`config.json` 的 `architectures` 是
+`Qwen3_5ForConditionalGeneration`，帶 27 層 vision tower 與 `image_token_id`）。
+是我們跑它的方式看不到：**mlx_lm 0.31.3 載入時會把視覺部分整個丟掉**
+（`models/qwen3_5.py` 的 `sanitize()` 明確跳過所有 `vision_tower` /
+`model.visual` 權重，只用 `text_config` 建純文字模型），它的 server 也沒有
+處理 `image_url` 那種訊息內容。所以常駐的那 54 GB 裡根本沒有視覺塔。
+
+要開起來得換一套推論層（`mlx-vlm`，目前沒安裝）並改掉 ccb 送訊息的格式。
+在那之前，要分析圖片請用 `/claude` 或 `/codex`。
 
 **Q：我明明切到 `/qwen`，怎麼下一句又變成 Claude 回話？**
 這是**已經修正的 bug**：舊版每次啟動 `ccb tui` 都會把後端重設回「自動路由」，
