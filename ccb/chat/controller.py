@@ -1221,6 +1221,7 @@ class TuiController:
             "qwen_permission": self.qwen_permission,
             "expand_thinking": self.expand_thinking,
             "expanded_thinking": set(self.expanded_thinking),
+            "asking": self.pending_question is not None,
             "context": compact_mod.auto_compact_state(self.project, self.conv),
             "mouse": self.mouse_enabled,
         }

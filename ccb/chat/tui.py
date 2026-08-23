@@ -415,6 +415,13 @@ class _View:
                     f"  沒有以 {prefix} 開頭的指令（/help 看全部）".ljust(cols),
                     _STYLE_ATTR.get("err"), cols)
             return
+        if snap.get("asking"):
+            # 等答案是「現在輪到你」的狀態，提示列要蓋掉平常那串快捷鍵，
+            # 不然使用者根本看不出來系統在等他（實際回報：「提示太不明顯了啦」）
+            _addstr(self.stdscr, y, 0,
+                    "  ▶ 模型在等你回答：↑↓ 選項 · Enter 送出 · 直接打字也可以"
+                    .ljust(cols), _STYLE_ATTR.get("user") or curses.A_BOLD, cols)
+            return
         hint = ("Enter送出 · Tab補全 · ↑↓/PgUp/PgDn捲動 · "
                 "Ctrl+P模型 · Ctrl+L對話 · /help")
         # 滾輪關著時要讓人知道「可以框選」也知道「滾輪去哪了」——
@@ -606,6 +613,10 @@ class _View:
     def loop(self) -> None:
         self.stdscr.timeout(60)
         while not self.ctl.should_quit:
+            # 每一圈都要消化。**背景執行緒排的請求（例如模型在問問題）不會等到
+            # 使用者按鍵**——原本只在 _submit() 之後消化，於是提問卡片要等到
+            # 使用者自己送出點什麼才會冒出來，看起來就像根本沒有卡片。
+            self._apply_view_requests()
             if self.dirty.is_set() or self.ctl.busy:
                 self.dirty.clear()
                 if self.ctl.busy:
@@ -851,8 +862,10 @@ class _View:
         text = self.inp.text.strip()
         if not text:
             return
-        # 回覆進行中且這是一般訊息（非指令）：保留輸入、不清空，提示使用者
-        if self.ctl.busy and not text.startswith("/"):
+        # 模型正在等答案時，這一行就是答案——不能被「回覆進行中」擋下來。
+        # 擋掉的話使用者根本沒辦法用打字回答（實際踩過）。
+        if (self.ctl.busy and not text.startswith("/")
+                and not self.ctl.pending_question):
             self.ctl.notices.append("回覆進行中，訊息已保留；請 /stop 或待完成後再送")
             self.dirty.set()
             return

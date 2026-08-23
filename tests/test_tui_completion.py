@@ -556,5 +556,58 @@ class AskOverlayTest(unittest.TestCase):
         self.assertTrue(any("打字" in n for n in self.view.ctl.notices))
 
 
+class AskDeliveryTest(unittest.TestCase):
+    """卡片要自己冒出來，而且打字要送得出去（R-H25）。
+
+    第一版兩件都壞：檢視請求只在 `_submit()` 之後消化，所以背景執行緒排的
+    提問卡片要等使用者先送出點什麼才會出現；而 `_submit()` 又會因為
+    「回覆進行中」把一般訊息擋下來——等於用打字回答這條路根本走不通。
+    """
+
+    def setUp(self):
+        self.view = _make_view()
+        self.view.dirty = threading.Event()
+        self.view.inp = InputBuffer()
+        self.view.overlay = None
+        self.view.pasting = False
+        self.view.from_startup = False
+        self.view.scroll_off = 0
+
+    def test_a_queued_question_opens_the_card(self):
+        self.view.ctl.request_view("ask", {"question": "要哪一個？",
+                                           "options": ["甲", "乙"]})
+        self.view._apply_view_requests()
+        self.assertIsNotNone(self.view.overlay, "卡片要自己冒出來")
+        self.assertEqual(self.view.overlay["kind"], "ask")
+        self.assertEqual(self.view.overlay["question"], "要哪一個？")
+        self.assertEqual(self.view.overlay["items"][-1], "（自己打字回答）")
+
+    def test_ask_done_closes_the_card(self):
+        self.view.ctl.request_view("ask", {"question": "q", "options": []})
+        self.view._apply_view_requests()
+        self.view.ctl.request_view("ask_done", None)
+        self.view._apply_view_requests()
+        self.assertIsNone(self.view.overlay)
+
+    def test_typing_an_answer_is_not_blocked_by_busy(self):
+        sent = []
+        self.view.ctl.busy = True
+        self.view.ctl.handle_input = sent.append
+        self.view.ctl._ask = {"question": "q", "options": [],
+                              "event": threading.Event(), "answer": None}
+        self.view.inp.set("我的答案")
+        self.view._submit()
+        self.assertEqual(sent, ["我的答案"])
+
+    def test_a_normal_message_is_still_blocked_while_busy(self):
+        sent = []
+        self.view.ctl.busy = True
+        self.view.ctl.handle_input = sent.append
+        self.view.inp.set("一般訊息")
+        self.view._submit()
+        self.assertEqual(sent, [], "沒有人在等答案時，回覆進行中照樣擋下來")
+        self.assertEqual(self.view.inp.text, "一般訊息", "輸入要保留")
+
+
 if __name__ == "__main__":
     unittest.main()
