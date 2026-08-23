@@ -17,11 +17,17 @@ from ccb.chat.backends import (_server_flavor, build_user_message,
 
 
 class ServerFlavorTest(unittest.TestCase):
-    def test_defaults_to_text_only(self):
+    def test_project_default_is_the_vision_capable_one(self):
+        """真權重驗過七項全通、記憶體還比較小，沒有理由預設用看不了圖的那個。"""
+        from ccb.config import DEFAULTS
+        self.assertEqual(DEFAULTS["qwen_server"], "mlx_vlm")
+
+    def test_missing_setting_falls_back_to_text_only(self):
+        """沒設定時退回 mlx_lm——舊專案的 config.json 不會突然換一個推論層。"""
         self.assertEqual(_server_flavor({}), "mlx_lm")
         self.assertEqual(_server_flavor({"qwen_server": None}), "mlx_lm")
 
-    def test_vlm_is_opt_in_and_case_insensitive(self):
+    def test_flavor_is_case_insensitive(self):
         self.assertEqual(_server_flavor({"qwen_server": "MLX_VLM"}), "mlx_vlm")
         self.assertEqual(_server_flavor({"qwen_server": " mlx_vlm "}), "mlx_vlm")
 
@@ -134,6 +140,28 @@ class BuildUserMessageTest(unittest.TestCase):
         """server 跟 ccb 在同一台機器，沒必要把幾 MB 的 base64 塞進每次請求。"""
         msg = build_user_message("看", [Path("/tmp/a.png")])
         self.assertNotIn("base64", str(msg))
+
+
+class ModelFieldTest(unittest.TestCase):
+    """`model` 欄位在兩個後端的意思不一樣，送錯直接 400。"""
+
+    def test_mlx_lm_keeps_the_sentinel(self):
+        from ccb.agent.client import MlxClient
+        c = MlxClient("http://127.0.0.1:8766", flavor="mlx_lm")
+        self.assertEqual(c.model, "default_model")
+
+    def test_mlx_vlm_needs_a_real_path(self):
+        """實測：送 default_model 會得到
+        「Repository Not Found for url: …/models/default_model」。"""
+        from ccb.agent.client import MlxClient
+        c = MlxClient("http://127.0.0.1:8766", flavor="mlx_vlm",
+                      model="/x/Qwen3.8-27B")
+        self.assertEqual(c.model, "/x/Qwen3.8-27B")
+
+    def test_empty_model_never_becomes_blank(self):
+        from ccb.agent.client import MlxClient
+        self.assertEqual(MlxClient("http://127.0.0.1:8766", model="").model,
+                         "default_model")
 
 
 if __name__ == "__main__":

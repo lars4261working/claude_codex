@@ -834,7 +834,12 @@ class QwenBackend:
 
         # ---------------------------------------------------- 跑迴圈
         try:
-            client = MlxClient(base_url, flavor=_server_flavor(cfg))
+            flavor = _server_flavor(cfg)
+            client = MlxClient(
+                base_url, flavor=flavor,
+                # mlx_vlm 是拿 model 欄位去載模型的，要送真正的權重路徑
+                model=(str(Path(str(cfg.get("qwen_model_path") or "")).expanduser())
+                       if flavor == "mlx_vlm" else "default_model"))
         except ClientError as exc:
             return _fail(f"Qwen {exc}", activities=activities)
         with self._lock:

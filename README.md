@@ -28,7 +28,11 @@
 - Claude/Codex 底層走 `claude -p --resume` 與 `codex exec resume`——
   **還是你的 Max Plan 登入，不用 API key**；兩者各有原生 session，
   介面只補「它沒看過的部分」。
-- **Qwen 本機模式**：第一次使用時自動啟動 `mlx_lm server`，載入
+- **Qwen 看得了圖**：把圖拖進終端機、路徑跟問題寫在同一則訊息就行
+  （`這張圖在說什麼 /path/to/a.png`）。走 `mlx_vlm` 推論後端載完整權重
+  （含 27 層 vision tower），實測 51.4 GB —— 比只載語言部分還小一點。
+  `qwen_server` 可切回 `mlx_lm` 退成純文字。
+- **Qwen 本機模式**：第一次使用時自動啟動 MLX server，載入
   `/Users/lars/Desktop/LLM類/LLM/Qwen3.8-27B`。模型在 ccb 開啟期間常駐，
   不會每句重新載入；預設關閉 thinking，單次模型呼叫上限 2048 tokens
   （工具層開啟後一回合會呼叫模型多次，這不是整回合輸出上限）。

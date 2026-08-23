@@ -137,6 +137,7 @@ def summarize(project, messages: list[dict], *, backend: str, model: str = "",
         options["qwen"] = {
             key: cfg.get(key) for key in (
                 "qwen_model_path", "qwen_python", "qwen_base_url",
+                "qwen_server", "qwen_vlm_python",
                 "qwen_auto_start", "qwen_start_timeout", "qwen_enable_thinking",
                 "qwen_temperature", "qwen_top_p", "qwen_top_k",
             )

@@ -179,11 +179,13 @@ class MlxClient:
     """對 mlx_lm server 的 /v1/chat/completions 做串流呼叫。執行緒安全的 close()。"""
 
     def __init__(self, base_url: str, timeout: float = 600.0,
-                 flavor: str = "mlx_lm"):
+                 flavor: str = "mlx_lm", model: str = "default_model"):
         self.host, self.port, self.prefix = parse_endpoint(base_url)
         self.timeout = timeout
         # 兩個推論後端的 OpenAI 端點幾乎一樣，差在思考開關放哪裡（見 to_vlm_sampling）
         self.flavor = flavor if flavor in ("mlx_lm", "mlx_vlm") else "mlx_lm"
+        # 請求裡的 model 欄位兩邊意思不同，見 stream() 的說明
+        self.model = model or "default_model"
         self._lock = threading.Lock()
         self._connection = None
         self._response = None
@@ -215,9 +217,13 @@ class MlxClient:
             raise ClientError("已由使用者停止")
 
         payload = {
-            # mlx_lm server 用 default_model 對應啟動時的本機權重路徑；
-            # 傳 UI 顯示名稱會被誤當成另一個 Hugging Face repo。
-            "model": "default_model",
+            # `model` 欄位在兩個後端的意思不一樣：
+            #   mlx_lm  ——「default_model」對應它啟動時載入的本機權重；傳別的
+            #              名字會被誤當成另一個 Hugging Face repo。
+            #   mlx_vlm ——**它就是拿這個欄位去載模型**，所以要送真正的本機路徑。
+            #              送「default_model」會得到 HTTP 400 加一句
+            #              「Repository Not Found for url: …/models/default_model」。
+            "model": self.model,
             "messages": messages,
             "stream": True,
             "stream_options": {"include_usage": True},

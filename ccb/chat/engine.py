@@ -149,6 +149,7 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
         backend_options["qwen"] = {
             key: cfg.get(key) for key in (
                 "qwen_model_path", "qwen_python", "qwen_base_url",
+                "qwen_server", "qwen_vlm_python",
                 "qwen_auto_start", "qwen_start_timeout",
                 "qwen_enable_thinking", "qwen_max_tokens",
                 "qwen_final_max_tokens",

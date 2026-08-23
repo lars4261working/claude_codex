@@ -1,0 +1,114 @@
+# 規格：讓本機 Qwen 看得了圖（`qwen_server` 與圖片附加）
+
+---
+
+## R-V1 · 看不了圖的是推論層，不是模型
+
+Qwen3.8-27B 的權重**本來就是多模態的**：
+
+```
+architectures       = ['Qwen3_5ForConditionalGeneration']   ← 不是 ForCausalLM
+vision_config       = { depth: 27, hidden_size: 1152, … }
+image_token_id      = 248056
+video_token_id      = 248057
+language_model_only = False
+```
+資料夾裡還有 `preprocessor_config.json` 與 `video_preprocessor_config.json`，
+模型卡的 `pipeline_tag` 是 `image-text-to-text`。
+
+**mlx_lm 0.31.3 載入時把視覺塔整個丟掉**——`models/qwen3_5.py` 的 `sanitize()`：
+
+```python
+if key.startswith("vision_tower") or key.startswith("model.visual"):
+    continue
+```
+
+然後只用 `text_config` 建 `TextModel`。它的 `server.py` 也完全沒有 `image_url`
+的處理。所以常駐的那 50 幾 GB 裡根本沒有視覺塔。
+
+> 文件曾經寫「本機 Qwen 是文字模型」——那是**錯的**，而且會讓人放棄一條走得通的路。
+> 講能力邊界時要分清楚「模型不會」與「我們沒接」。
+
+## R-V2 · `qwen_server`：兩個推論後端，一套設定
+
+| | `mlx_lm` | `mlx_vlm`（預設） |
+|---|---|---|
+| 看圖 | ✗（視覺塔被丟掉） | ✓ |
+| Python | `qwen_python` | `qwen_vlm_python` |
+| 啟動 | `-m mlx_lm server` | `-m mlx_vlm.server` |
+| 取樣旗標 | `--temp/--top-p/--top-k` | 沒有，一律逐次請求帶 |
+| 思考開關 | `--chat-template-args` | `--enable-thinking` |
+| 實測記憶體 | 約 54 GB | **51.4 GB**（含視覺塔，反而小一點） |
+
+設定寫錯（例如 `"vllm"`）要退回 `mlx_lm`，不能讓工具層起不來。
+**沒有這個鍵時也退回 `mlx_lm`**——舊專案的 `config.json` 不該因為升級就換掉推論層。
+
+`mlx_vlm` 的 venv 需要額外裝 `jinja2`（它沒把它列為相依）。少了它每一次請求都回
+HTTP 500 `apply_chat_template requires jinja2 to be installed`。
+
+`mlx_vlm` 是**開機就把權重預載完**才開 `/health`（實測第一次請求 0 秒、第二次
+0.4 秒），所以 `qwen_start_timeout` 要比 mlx_lm 寬（預設調到 600 秒）。
+
+## R-V3 · 兩個會安靜壞掉的協定差異
+
+**A. 思考開關的位置**：mlx_lm 吃 `chat_template_kwargs`，mlx_vlm 吃頂層的
+`enable_thinking` / `reasoning_effort`。而 mlx_vlm 的請求模型是
+`extra="allow"`（`server/schemas.py`）——送 `chat_template_kwargs`
+**不會報錯，只會被安靜忽略**。於是「關閉思考」失效、每次呼叫都在想事情，
+而且沒有任何錯誤訊息。`client.to_vlm_sampling()` 負責翻譯。
+
+**B. `model` 欄位的意思**：
+- mlx_lm：`"default_model"` 對應它啟動時載入的權重
+- mlx_vlm：**它就是拿這個欄位去載模型**，要送真正的本機路徑
+
+送錯得到 HTTP 400 加一句
+`Repository Not Found for url: …/api/models/default_model/revision/main`——
+它跑去 Hugging Face 找一個叫 `default_model` 的 repo 了。
+
+## R-V4 · 圖片路徑用「掃」的，不是「切詞」的
+
+**中文句子沒有空白**：`看看'/a/cat.png'，還有…` 會整段黏成一個 token，
+末尾修標點怎麼修都修不乾淨。所以 `find_message_images()` 直接掃
+「以圖片副檔名結尾的路徑」，遇到空白、引號或中文標點就停。
+
+- 要求至少一個 `/`：拖進終端機的一定是絕對路徑；句子裡的「logo.png」多半只是在講事情
+- 允許 `\ `（拖曳會把空白跳脫）
+- **只收真的存在的檔案**：不存在就不是要看的圖，送過去只會讓推論層拋例外
+- 一則訊息最多附 4 張
+
+這條規則的前提是 R-U19（`/` 開頭的訊息要送得到後端）——不然使用者連把路徑貼進來
+都會被當成打錯的指令。
+
+## R-V5 · 路徑直送，不轉 base64
+
+`mlx_vlm.utils.load_image()` 收得下本機路徑、`data:` URI 與 http(s)。
+server 跟 ccb 在同一台機器上，沒有必要把幾 MB 的 base64 塞進每一次請求。
+（兩種都實測可用，選路徑。）
+
+看圖的訊息 `content` 會變成 parts 陣列，所以**凡是拿內容當字串用的地方**
+（估算長度、抓這回合的問題）都要走 `client.content_text()`——
+`len(list)` 回的是元素個數，不是字數。
+
+## R-V6 · 附了圖卻看不了，要講清楚為什麼
+
+後端是 `mlx_lm` 而訊息裡有圖時，活動列要明說「這個後端不載視覺塔、看不了圖，
+把 `qwen_server` 設成 `mlx_vlm` 才行」，並且**不要把圖送出去**。
+
+不講的話模型會照著檔名瞎掰一張它沒看過的圖，而使用者完全不知道發生了什麼事。
+
+## R-V7 · 真權重驗證紀錄（2026-08-23）
+
+mlx-vlm 0.6.15 + Qwen3.8-27B，直接打 HTTP 進入點（不驗中間層）：
+
+| 測項 | 結果 |
+|---|---|
+| 純文字、`enable_thinking=false` | ✓ `finish=stop`，usage 正常 |
+| 思考模式 + `reasoning_effort=low` | ✓ `reasoning` 欄位有內容（簡體，符合舊紀錄） |
+| 工具呼叫 | ✓ `finish=tool_calls`，`arguments` 是 **JSON 字串**（同 mlx_lm） |
+| 工具結果回填（`arguments` 送字串） | ✓ 200，模型接著把檔案內容講出來 |
+| 看圖（`image_url` = 本機路徑） | ✓「這張圖裡有一隻橘色的貓。」 |
+| 看圖（`image_url` = data URI） | ✓「這張圖是一隻橘色的貓。」 |
+| 送 mlx_lm 的 `chat_template_kwargs` | 不報錯（`extra="allow"`）——所以要靠 R-V3 翻譯 |
+
+**最要緊的一項是工具結果回填**：`arguments` 的型別是這個專案燒過一次的地方
+（R-H5），兩個後端在這裡的行為一致，所以換過去不必改回填格式。

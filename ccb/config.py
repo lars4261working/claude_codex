@@ -38,13 +38,15 @@ DEFAULTS = {
     # 帶 27 層 vision tower），能不能看圖取決於這裡：
     #   "mlx_lm"   文字專用。載入時把視覺塔整個丟掉（models/qwen3_5.py 的
     #              sanitize() 跳過所有 vision_tower / model.visual 權重）。
-    #   "mlx_vlm"  文字＋看圖，載完整權重。OpenAI 端點相容、工具呼叫走同一顆
-    #              qwen3_coder parser，但**思考開關的位置不一樣**（見 client.py）。
-    "qwen_server": "mlx_lm",
+    #   "mlx_vlm"  文字＋看圖，載完整權重（預設）。OpenAI 端點相容、工具呼叫走
+    #              同一顆 qwen3_coder parser，但**思考開關與 model 欄位的意思
+    #              不一樣**（見 client.py）。實測 51.4 GB，比 mlx_lm 還小一點。
+    "qwen_server": "mlx_vlm",
     "qwen_vlm_python": str(HOME / "Desktop" / "LLM類" / "mlx-vlm" / "bin" / "python"),
     "qwen_base_url": "http://127.0.0.1:8766",
     "qwen_auto_start": True,
-    "qwen_start_timeout": 180,
+    # mlx_vlm 是開機就把權重預載完才開 /health，所以要給它比 mlx_lm 更長的時間
+    "qwen_start_timeout": 600,
     # 防止長時間不停生成：預設關閉 thinking。max_tokens 是「單次模型呼叫」
     # 的上限——開了工具層之後一個回合會呼叫模型很多次，所以這裡放到 2048
     # 才夠寫完一段有內容的回答或一個完整的 write_file 內容。

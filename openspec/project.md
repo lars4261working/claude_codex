@@ -23,7 +23,8 @@ Qwen 拿到的是**真正的 role 訊息陣列**，由 `conversation.build_messa
 - 程式：`ccb/`（橋接核心）＋ `ccb/chat/`（統一對話）＋ `ccb/agent/`（本機 Qwen 代理層）
   ＋ `ccb/imagegen.py`（本機生圖）
 - 規格：`openspec/specs/qwen-agent-tools.md`（工具層）、`qwen-agent-harness.md`（迴圈與收斂）、
-  `qwen-agent-context.md`（上下文與提示詞）、`local-imagegen.md`（本機生圖）
+  `qwen-agent-context.md`（上下文與提示詞）、`local-imagegen.md`（本機生圖）、
+  `qwen-vision.md`（讓本機 Qwen 看得了圖）
 - 文件：`README.md`、`docs/ARCHITECTURE.md`、`docs/USAGE.md`
 - 測試：`tests/`（unittest，零模型呼叫、零真實資料）
 

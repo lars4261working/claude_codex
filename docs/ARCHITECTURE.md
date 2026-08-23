@@ -147,6 +147,10 @@ TUI 切換流的交接單位是「整個 session」；統一對話介面把交�
   補救、續寫）走獨立的 `qwen_final_max_tokens`（預設 8192）並強制關閉思考**
   ——思考跟答案共用同一個 `max_tokens`，收尾時開著會把答案腰斬；
   萬一還是被砍斷，迴圈會自動接續最多 2 次（規格 R-H18 / R-H19）。
+- **Qwen 的推論後端**（`qwen_server`）：`mlx_lm` 只載語言部分（看不了圖），
+  `mlx_vlm` 載完整權重（看得了圖，實測 51.4 GB）。兩者的 OpenAI 端點幾乎相容，
+  差異集中在 `client.to_vlm_sampling()`（思考開關的位置）與 `model` 欄位的意思
+  ——兩個都是**送錯不會報錯**的那種差異，細節見規格 `qwen-vision.md`。
 - **本機生圖**（`imagegen.py`）：mflux + MLX 跑 Qwen-Image-2512。三個入口
   （`/image` 指令、Qwen 的 `generate_image` 工具、自動路由的 image 類）共用同一套
   頂層 `image_*` 設定與同一個 runner；生成的檔案走既有的圖片管道（`image` 事件 →
