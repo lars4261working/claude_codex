@@ -29,6 +29,7 @@ import atexit
 import http.client
 import json
 import os
+import re
 import signal
 import subprocess
 import tempfile
@@ -39,7 +40,7 @@ from urllib.parse import urlsplit
 
 from ..agent import limits as agent_limits
 from ..agent import prompt as prompt_mod
-from ..agent.client import ClientError, MlxClient
+from ..agent.client import ClientError, MlxClient, content_text
 from ..agent.loop import LoopConfig, run_agent_loop
 from ..agent.sandbox import Workspace
 from ..agent.tools import available_tools
@@ -346,6 +347,65 @@ class CodexBackend(_CLIBackend):
 
 # ---------------------------------------------------------------- 本機 Qwen / MLX
 
+# 訊息裡的圖片路徑。
+#
+# **不能用「切詞再看每個 token」**：中文句子沒有空白，`看看'/a/cat.png'，還有…`
+# 會整段黏成一個 token，末尾修掉標點也修不乾淨。所以直接掃「以圖片副檔名結尾的
+# 路徑」，遇到空白、引號或中文標點就停。
+#
+# 要求至少有一個 `/`：把檔案拖進終端機貼出來的一定是絕對路徑，而句子裡出現的
+# 「logo.png」這種字樣多半只是在講事情，不是要你去看那個檔。
+_IMAGE_PATH = re.compile(
+    r"(?:~|\.{1,2})?/(?:\\ |[^\s'\"`<>|「」『』（）()，,。；;：:])+"
+    r"\.(?:png|jpe?g|webp|gif|bmp)", re.IGNORECASE)
+
+
+def find_message_images(text: str, limit: int = 4) -> list[Path]:
+    """從訊息裡撈出**真的存在**的圖片路徑。
+
+    使用者要 Qwen 看圖的方式就是把圖拖進終端機——貼進來的是一個路徑
+    （R-U19 已經確保這種訊息送得到後端，這裡才輪得到把它變成圖）。
+
+    只收存在的檔案：不存在就不是要看的圖，硬送過去只會讓推論層拋例外。
+    """
+    found: list[Path] = []
+    for match in _IMAGE_PATH.finditer(text or ""):
+        token = match.group(0).replace("\\ ", " ")
+        try:
+            path = Path(token).expanduser()
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if path.is_file() and path not in found:
+            found.append(path)
+            if len(found) >= limit:
+                break
+    return found
+
+
+def build_user_message(prompt: str, images: list[Path]) -> dict:
+    """有圖就組成 parts 陣列；沒有就維持單純的字串。
+
+    路徑直接送——mlx_vlm 的 `load_image()` 收得下本機路徑、data URI 與 http(s)。
+    server 跟 ccb 在同一台機器上，沒有必要把幾 MB 的 base64 塞進每一次請求。
+    """
+    if not images:
+        return {"role": "user", "content": prompt}
+    content: list[dict] = [{"type": "text", "text": prompt}]
+    content += [{"type": "image_url", "image_url": {"url": str(path)}}
+                for path in images]
+    return {"role": "user", "content": content}
+
+
+def _server_flavor(cfg: dict) -> str:
+    """Qwen 用哪個推論後端跑。
+
+    `mlx_lm` 只載語言部分（看不了圖），`mlx_vlm` 載完整權重（看得了圖）。
+    兩者的 OpenAI 端點幾乎相容，差異集中在 `client.to_vlm_sampling()`。
+    """
+    value = str(cfg.get("qwen_server") or "mlx_lm").strip().lower()
+    return "mlx_vlm" if value == "mlx_vlm" else "mlx_lm"
+
+
 def _cfg_int(value, default: int, minimum: int = 1, maximum: int | None = None) -> int:
     try:
         out = int(value)
@@ -420,11 +480,16 @@ class _QwenServerManager:
             raise BackendError(f"連不上 Qwen MLX 服務：{base_url}")
 
         model_path = Path(str(cfg.get("qwen_model_path") or "")).expanduser()
-        python_path = Path(str(cfg.get("qwen_python") or "")).expanduser()
+        flavor = _server_flavor(cfg)
+        key_name = "qwen_vlm_python" if flavor == "mlx_vlm" else "qwen_python"
+        python_path = Path(str(cfg.get(key_name) or "")).expanduser()
         if not model_path.is_dir():
             raise BackendError(f"找不到 Qwen 模型目錄：{model_path}")
         if not python_path.is_file():
-            raise BackendError(f"找不到 MLX Python：{python_path}")
+            raise BackendError(
+                f"找不到 {flavor} 的 Python：{python_path}"
+                + ("（設定 qwen_vlm_python，或把 qwen_server 改回 mlx_lm）"
+                   if flavor == "mlx_vlm" else ""))
 
         key = (base_url, str(model_path.resolve()), str(python_path.resolve()))
         with self._lock:
@@ -444,19 +509,35 @@ class _QwenServerManager:
             top_p = _cfg_float(cfg.get("qwen_top_p"), 0.95, 0.0, 1.0)
             top_k = _cfg_int(cfg.get("qwen_top_k"), 20, 0, 1000)
             thinking = _cfg_bool(cfg.get("qwen_enable_thinking"), False)
-            chat_args = json.dumps({"enable_thinking": thinking})
-            cmd = [
-                str(python_path), "-m", "mlx_lm", "server",
-                "--model", str(model_path),
-                "--host", "127.0.0.1" if host == "localhost" else host,
-                "--port", str(port),
-                "--max-tokens", str(max_tokens),
-                "--temp", str(temperature),
-                "--top-p", str(top_p),
-                "--top-k", str(top_k),
-                "--chat-template-args", chat_args,
-                "--log-level", "WARNING",
-            ]
+            bind = "127.0.0.1" if host == "localhost" else host
+            if _server_flavor(cfg) == "mlx_vlm":
+                # mlx_vlm 載完整權重（含視覺塔），所以看得了圖。它沒有
+                # --temp/--top-p/--top-k/--chat-template-args——取樣一律逐次請求帶，
+                # 思考開關也是頂層欄位（見 client.to_vlm_sampling）。
+                cmd = [
+                    str(python_path), "-m", "mlx_vlm.server",
+                    "--model", str(model_path),
+                    "--host", bind,
+                    "--port", str(port),
+                    "--max-tokens", str(max_tokens),
+                    "--log-level", "WARNING",
+                ]
+                if thinking:
+                    cmd.append("--enable-thinking")
+            else:
+                chat_args = json.dumps({"enable_thinking": thinking})
+                cmd = [
+                    str(python_path), "-m", "mlx_lm", "server",
+                    "--model", str(model_path),
+                    "--host", bind,
+                    "--port", str(port),
+                    "--max-tokens", str(max_tokens),
+                    "--temp", str(temperature),
+                    "--top-p", str(top_p),
+                    "--top-k", str(top_k),
+                    "--chat-template-args", chat_args,
+                    "--log-level", "WARNING",
+                ]
 
             self._log_path = Path(tempfile.gettempdir()) / f"ccb-qwen-{port}.log"
             try:
@@ -702,11 +783,19 @@ class QwenBackend:
                     and item.get("content")):
                 messages.append({"role": item["role"],
                                  "content": str(item["content"])})
-        messages.append({"role": "user", "content": prompt})
+        images = find_message_images(prompt)
+        if images and flavor == "mlx_vlm":
+            activity("附上圖片給模型看：" + "、".join(p.name for p in images))
+        elif images:
+            # 有圖卻看不了，要講清楚為什麼，不然使用者只會覺得它在瞎掰
+            activity(f"訊息裡有 {len(images)} 張圖，但目前的推論後端（mlx_lm）"
+                     f"不載視覺塔、看不了圖——把 qwen_server 設成 mlx_vlm 才行")
+            images = []
+        messages.append(build_user_message(prompt, images))
         # 送出的字元數：拿來跟回報的 prompt_tokens 對照，校準字元→token 比例。
         # ccb 跑在系統 python、mlx_lm 在另一個 venv，載不進真正的 tokenizer，
         # 所以用「真實用量反推」是唯一不必多裝東西的準確做法。
-        sent_chars = sum(len(m.get("content") or "") for m in messages)
+        sent_chars = sum(len(content_text(m.get("content"))) for m in messages)
 
         # ---------------------------------------------------- 取樣與迴圈設定
         max_tokens = _cfg_int(cfg.get("qwen_max_tokens"), 2048, 1, 32768)
@@ -745,7 +834,7 @@ class QwenBackend:
 
         # ---------------------------------------------------- 跑迴圈
         try:
-            client = MlxClient(base_url)
+            client = MlxClient(base_url, flavor=_server_flavor(cfg))
         except ClientError as exc:
             return _fail(f"Qwen {exc}", activities=activities)
         with self._lock:

@@ -35,6 +35,42 @@ class ClientError(Exception):
     """連線層級的錯誤（連不上、HTTP 非 200、串流中斷）。"""
 
 
+def content_text(content) -> str:
+    """訊息內容轉成純文字。
+
+    看圖的訊息 `content` 是 parts 陣列不是字串，凡是「拿內容當字串用」的地方
+    （估算長度、抓這回合的問題）都要走這裡，否則 `len(list)` 會回元素個數。
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            part.get("text") or ""
+            for part in content
+            if isinstance(part, dict) and part.get("type") in ("text", "input_text"))
+    return ""
+
+
+def to_vlm_sampling(sampling: dict) -> dict:
+    """把 ccb 內部的取樣參數翻成 mlx_vlm 的寫法。
+
+    **思考開關的位置不一樣**：mlx_lm 吃 `chat_template_kwargs`，
+    mlx_vlm 吃頂層的 `enable_thinking` / `reasoning_effort`。
+
+    而 mlx_vlm 的請求模型是 `extra="allow"`（`server/schemas.py`）——送
+    `chat_template_kwargs` **不會報錯，只會被安靜忽略**。於是「關閉思考」失效、
+    每一次呼叫都在想事情，而且沒有任何錯誤訊息。這正是這個專案踩過的坑型
+    （見 openspec/project.md 實測 5：驗協定要驗進入點）。
+    """
+    out = dict(sampling)
+    kwargs = out.pop("chat_template_kwargs", None) or {}
+    if "enable_thinking" in kwargs:
+        out["enable_thinking"] = bool(kwargs["enable_thinking"])
+    if kwargs.get("reasoning_effort"):
+        out["reasoning_effort"] = str(kwargs["reasoning_effort"])
+    return out
+
+
 @dataclass
 class ToolCall:
     id: str
@@ -142,9 +178,12 @@ def _normalise_native_call(raw: dict) -> ToolCall | None:
 class MlxClient:
     """對 mlx_lm server 的 /v1/chat/completions 做串流呼叫。執行緒安全的 close()。"""
 
-    def __init__(self, base_url: str, timeout: float = 600.0):
+    def __init__(self, base_url: str, timeout: float = 600.0,
+                 flavor: str = "mlx_lm"):
         self.host, self.port, self.prefix = parse_endpoint(base_url)
         self.timeout = timeout
+        # 兩個推論後端的 OpenAI 端點幾乎一樣，差在思考開關放哪裡（見 to_vlm_sampling）
+        self.flavor = flavor if flavor in ("mlx_lm", "mlx_vlm") else "mlx_lm"
         self._lock = threading.Lock()
         self._connection = None
         self._response = None
@@ -183,7 +222,8 @@ class MlxClient:
             "stream": True,
             "stream_options": {"include_usage": True},
         }
-        payload.update(sampling or {})
+        payload.update(to_vlm_sampling(sampling or {})
+                       if self.flavor == "mlx_vlm" else (sampling or {}))
         if tools:
             payload["tools"] = tools
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -244,7 +284,7 @@ class MlxClient:
                     chunks.append(content)
                     if on_delta:
                         on_delta(content)
-                think = delta.get("reasoning")
+                think = delta.get("reasoning") or delta.get("reasoning_content")
                 if think:
                     reasoning.append(think)
                     if on_reasoning:

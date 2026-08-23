@@ -1,0 +1,140 @@
+"""Qwen 看圖：推論後端切換與圖片附加。不啟動任何模型。
+
+權重本身是多模態的（`Qwen3_5ForConditionalGeneration`，帶 27 層 vision tower），
+看不看得了圖取決於用哪個推論層跑：mlx_lm 載入時把視覺塔整個丟掉，mlx_vlm 不會。
+"""
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from ccb.agent.client import content_text, to_vlm_sampling
+from ccb.chat.backends import (_server_flavor, build_user_message,
+                               find_message_images)
+
+
+class ServerFlavorTest(unittest.TestCase):
+    def test_defaults_to_text_only(self):
+        self.assertEqual(_server_flavor({}), "mlx_lm")
+        self.assertEqual(_server_flavor({"qwen_server": None}), "mlx_lm")
+
+    def test_vlm_is_opt_in_and_case_insensitive(self):
+        self.assertEqual(_server_flavor({"qwen_server": "MLX_VLM"}), "mlx_vlm")
+        self.assertEqual(_server_flavor({"qwen_server": " mlx_vlm "}), "mlx_vlm")
+
+    def test_anything_unrecognised_falls_back(self):
+        """設定寫錯不該讓工具層起不來，退回文字模式就好。"""
+        self.assertEqual(_server_flavor({"qwen_server": "vllm"}), "mlx_lm")
+
+
+class SamplingTranslationTest(unittest.TestCase):
+    """思考開關的位置在兩個後端不一樣，而且送錯**不會報錯**。"""
+
+    def test_thinking_moves_to_the_top_level(self):
+        out = to_vlm_sampling({"max_tokens": 2048, "temperature": 0.7,
+                               "chat_template_kwargs": {"enable_thinking": True,
+                                                        "reasoning_effort": "low"}})
+        self.assertEqual(out["enable_thinking"], True)
+        self.assertEqual(out["reasoning_effort"], "low")
+        self.assertNotIn("chat_template_kwargs", out,
+                         "mlx_vlm 是 extra=allow，留著只會被安靜忽略")
+        self.assertEqual(out["max_tokens"], 2048)
+        self.assertEqual(out["temperature"], 0.7)
+
+    def test_thinking_off_is_carried_over(self):
+        """這條最要緊：翻譯漏掉的話會變成「關不掉的思考」，而且沒有錯誤訊息。"""
+        out = to_vlm_sampling({"chat_template_kwargs": {"enable_thinking": False}})
+        self.assertIs(out["enable_thinking"], False)
+
+    def test_reasoning_effort_only_travels_when_set(self):
+        out = to_vlm_sampling({"chat_template_kwargs": {"enable_thinking": False}})
+        self.assertNotIn("reasoning_effort", out)
+
+    def test_plain_sampling_is_untouched(self):
+        self.assertEqual(to_vlm_sampling({"max_tokens": 8}), {"max_tokens": 8})
+
+
+class ContentTextTest(unittest.TestCase):
+    """看圖的訊息 content 是陣列，凡是拿它當字串用的地方都要先轉。"""
+
+    def test_string_passes_through(self):
+        self.assertEqual(content_text("你好"), "你好")
+
+    def test_parts_are_joined(self):
+        self.assertEqual(content_text([
+            {"type": "text", "text": "這張"},
+            {"type": "image_url", "image_url": {"url": "/a.png"}},
+            {"type": "text", "text": "在說什麼"}]), "這張在說什麼")
+
+    def test_junk_never_raises(self):
+        for value in (None, 42, [], [None, "x"], {"a": 1}):
+            self.assertIsInstance(content_text(value), str)
+
+
+class FindImagesTest(unittest.TestCase):
+    """把圖拖進終端機貼出來的是一個路徑——要撈得出來才有圖可看。"""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="ccb-img-"))
+        for name in ("cat.png", "my pic.jpg", "貓咪.png"):
+            (self.dir / name).write_bytes(b"x")
+
+    def test_plain_absolute_path(self):
+        found = find_message_images(f"這張圖在說什麼 {self.dir}/cat.png")
+        self.assertEqual([p.name for p in found], ["cat.png"])
+
+    def test_escaped_space_from_drag_and_drop(self):
+        found = find_message_images(f"{self.dir}/my\\ pic.jpg 這張呢")
+        self.assertEqual([p.name for p in found], ["my pic.jpg"])
+
+    def test_chinese_punctuation_does_not_glue_onto_the_path(self):
+        """中文沒有空白，切詞會整段黏在一起——所以是掃路徑不是切詞。"""
+        found = find_message_images(f"看看'{self.dir}/cat.png'，還有別的")
+        self.assertEqual([p.name for p in found], ["cat.png"])
+        found = find_message_images(f"「{self.dir}/貓咪.png」這張")
+        self.assertEqual([p.name for p in found], ["貓咪.png"])
+
+    def test_several_images_in_one_message(self):
+        found = find_message_images(
+            f"比較 {self.dir}/cat.png 跟 {self.dir}/貓咪.png 有什麼不同？")
+        self.assertEqual(len(found), 2)
+
+    def test_missing_files_are_skipped(self):
+        """不存在就不是要看的圖，送過去只會讓推論層拋例外。"""
+        self.assertEqual(find_message_images(f"{self.dir}/nope.png"), [])
+
+    def test_a_filename_mentioned_in_prose_is_not_an_image(self):
+        self.assertEqual(find_message_images("logo.png 這個檔名只是在講事情"), [])
+
+    def test_limit_is_respected(self):
+        for i in range(6):
+            (self.dir / f"x{i}.png").write_bytes(b"x")
+        text = " ".join(f"{self.dir}/x{i}.png" for i in range(6))
+        self.assertEqual(len(find_message_images(text, limit=3)), 3)
+
+
+class BuildUserMessageTest(unittest.TestCase):
+    def test_without_images_it_stays_a_plain_string(self):
+        """沒有圖就不要動訊息形狀——所有既有的路徑都預期它是字串。"""
+        self.assertEqual(build_user_message("你好", []),
+                         {"role": "user", "content": "你好"})
+
+    def test_with_images_it_becomes_parts(self):
+        msg = build_user_message("這張在說什麼", [Path("/tmp/a.png")])
+        self.assertEqual(msg["content"][0], {"type": "text",
+                                             "text": "這張在說什麼"})
+        self.assertEqual(msg["content"][1],
+                         {"type": "image_url",
+                          "image_url": {"url": "/tmp/a.png"}})
+
+    def test_paths_are_sent_as_paths_not_base64(self):
+        """server 跟 ccb 在同一台機器，沒必要把幾 MB 的 base64 塞進每次請求。"""
+        msg = build_user_message("看", [Path("/tmp/a.png")])
+        self.assertNotIn("base64", str(msg))
+
+
+if __name__ == "__main__":
+    unittest.main()

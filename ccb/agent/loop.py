@@ -20,7 +20,8 @@ from dataclasses import dataclass, field
 
 from .. import imagegen
 from . import limits, prompt as prompt_mod
-from .client import ClientError, MlxClient, StreamResult, ToolCall
+from .client import (ClientError, MlxClient, StreamResult, ToolCall,
+                     content_text)
 from .sandbox import Workspace
 from .tools import (ToolContext, ToolSpec, available_tools, execute,
                     openai_schema)
@@ -30,7 +31,8 @@ MAX_CALLS_PER_ITERATION = 4
 
 
 def estimate_chars(messages: list[dict]) -> int:
-    return sum(len(m.get("content") or "") for m in messages)
+    # 看圖的訊息 content 是陣列，len() 會回元素個數——一定要先轉成文字
+    return sum(len(content_text(m.get("content"))) for m in messages)
 
 
 def _clear_oldest(messages: list[dict], budget: int, keep_recent: int,
@@ -163,7 +165,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
     """跑完一個回合。emit(kind, payload)：kind = delta / activity。"""
     result = LoopResult(messages=list(messages))
     # 濃縮筆記要知道這回合在問什麼——同一批工具輸出，為了不同的問題該留的重點不一樣
-    question = next((m.get("content") or "" for m in reversed(messages)
+    question = next((content_text(m.get("content")) for m in reversed(messages)
                      if m.get("role") == "user"), "")
     schema = openai_schema(specs) if specs else None
     ctx = ToolContext(workspace=workspace, bash_timeout=config.bash_timeout,

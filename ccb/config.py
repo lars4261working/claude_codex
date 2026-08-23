@@ -34,6 +34,14 @@ DEFAULTS = {
     # .ai-shared/config.json 覆寫，預設值對應本機常用的 LLM 目錄。
     "qwen_model_path": str(HOME / "Desktop" / "LLM類" / "LLM" / "Qwen3.8-27B"),
     "qwen_python": str(HOME / "Desktop" / "LLM類" / "mlx-lm" / "bin" / "python"),
+    # Qwen 的推論後端。權重本身是多模態的（Qwen3_5ForConditionalGeneration，
+    # 帶 27 層 vision tower），能不能看圖取決於這裡：
+    #   "mlx_lm"   文字專用。載入時把視覺塔整個丟掉（models/qwen3_5.py 的
+    #              sanitize() 跳過所有 vision_tower / model.visual 權重）。
+    #   "mlx_vlm"  文字＋看圖，載完整權重。OpenAI 端點相容、工具呼叫走同一顆
+    #              qwen3_coder parser，但**思考開關的位置不一樣**（見 client.py）。
+    "qwen_server": "mlx_lm",
+    "qwen_vlm_python": str(HOME / "Desktop" / "LLM類" / "mlx-vlm" / "bin" / "python"),
     "qwen_base_url": "http://127.0.0.1:8766",
     "qwen_auto_start": True,
     "qwen_start_timeout": 180,
