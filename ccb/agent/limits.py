@@ -83,6 +83,17 @@ LOOP_MIN_CHARS = 40        # 重複區段總長至少這麼多字才動手
 OVERLAP_MIN = 12           # 續寫重打前一段結尾時，重疊多少字才算數
 OVERLAP_MAX = 400
 
+# ---- 探索子代理（R-H22）------------------------------------------------
+# 「去把 X 讀清楚」交給一個獨立的子代理跑：它燒自己的上下文，回來的只有一段
+# 筆記。主迴圈的上下文就不會被原始檔案內容塞爆。角色與工具集取自 claw-code
+# 的 `allowed_tools_for_subagent("Explore")`（read_file / glob / grep）。
+EXPLORE_TOOLS = ("read_file", "list_dir", "glob_files", "search_text")
+EXPLORE_MAX_ITERATIONS = 6       # 比主迴圈短：它只負責查一件事
+EXPLORE_TOOL_BUDGET_CHARS = 60_000
+EXPLORE_CONTEXT_BUDGET_CHARS = 40_000
+EXPLORE_RESULT_MAX_CHARS = 6_000  # 回給上層的筆記上限
+EXPLORE_MAX_CALLS = 3            # 一個回合最多派幾次；派太多就失去省上下文的意義
+
 # ---- 專案記憶（CLAUDE.md / AGENTS.md）-----------------------------------
 MEMORY_MAX_FILE_CHARS = 4_000
 MEMORY_MAX_TOTAL_CHARS = 12_000

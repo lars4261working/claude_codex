@@ -1,4 +1,4 @@
-"""工具層測試：Workspace 沙箱（路徑邊界／權限／指令攔截）與 7 個工具。
+"""工具層測試：Workspace 沙箱（路徑邊界／權限／指令攔截）與 8 個工具。
 
 涵蓋 ccb/agent/sandbox.py、ccb/agent/tools.py、ccb/agent/limits.py。
 一律用 tempfile 建暫存工作區，絕不碰使用者的真實檔案；不執行任何網路或
@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ccb.agent import limits
-from ccb.agent.sandbox import ToolError, Workspace
+from ccb.agent.sandbox import NEED_READ, ToolError, Workspace
 from ccb.agent.tools import (
     TOOL_SPECS,
     TOOLS,
@@ -138,13 +138,14 @@ class PermissionLevelTest(_TmpDirMixin, unittest.TestCase):
     def test_read_only_filters_write_and_exec_tools(self):
         ws = self.ws(permission="read-only")
         names = {spec.name for spec in available_tools(ws)}
-        self.assertEqual(names, {"read_file", "list_dir", "glob_files", "search_text"})
+        self.assertEqual(names, {"read_file", "list_dir", "glob_files",
+                                 "search_text", "explore"})
 
-    def test_workspace_write_exposes_all_seven_tools(self):
+    def test_workspace_write_exposes_every_tool(self):
         ws = self.ws(permission="workspace-write")
         names = {spec.name for spec in available_tools(ws)}
         self.assertEqual(names, set(TOOLS.keys()))
-        self.assertEqual(len(names), 7)
+        self.assertEqual(len(names), 8)
 
     def test_read_only_execute_rejects_write_file(self):
         ctx = self.ctx(permission="read-only")
@@ -611,6 +612,46 @@ class RepetitionHelpersTest(unittest.TestCase):
 
     def test_strip_overlap_keeps_genuinely_new_text(self):
         self.assertEqual(limits.strip_overlap("完全不同", "另起一段"), "另起一段")
+
+class ExploreToolTest(_TmpDirMixin, unittest.TestCase):
+    """`explore` 只是工具層的一個入口；真正的子代理在 loop 裡（R-H22）。
+
+    工具層刻意**不知道**迴圈長什麼樣子——入口由 loop 注入 `ctx.explore`，
+    子代理自己的 ctx 一定是 None，不然它會再派一個子代理，無限往下。
+    """
+
+    def test_explore_is_read_only(self):
+        self.assertEqual(TOOLS["explore"].need, NEED_READ)
+
+    def test_without_an_injected_runner_it_fails_helpfully(self):
+        ctx = self.ctx()
+        out, failed = execute(ctx, "explore", {"task": "看看 x"})
+        self.assertTrue(failed)
+        self.assertIn("search_text", out, "要告訴它可以怎麼自己查")
+
+    def test_task_is_required(self):
+        ctx = self.ctx()
+        ctx.explore = lambda task, focus: "不該被呼叫"
+        out, failed = execute(ctx, "explore", {"task": "   "})
+        self.assertTrue(failed)
+        self.assertIn("task", out)
+
+    def test_task_and_focus_are_passed_through(self):
+        seen = {}
+        ctx = self.ctx()
+        ctx.explore = lambda task, focus: seen.update(task=task, focus=focus) or "筆記"
+        out, failed = execute(ctx, "explore", {"task": "查 session id",
+                                               "focus": "ccb/chat/"})
+        self.assertFalse(failed)
+        self.assertEqual(out, "筆記")
+        self.assertEqual(seen, {"task": "查 session id", "focus": "ccb/chat/"})
+
+    def test_the_subagent_tool_set_excludes_explore_itself(self):
+        """子代理看不到 explore——遞迴的第一道門就是不給它這個工具。"""
+        self.assertNotIn("explore", limits.EXPLORE_TOOLS)
+        for name in limits.EXPLORE_TOOLS:
+            self.assertEqual(TOOLS[name].need, NEED_READ, name)
+
 
 if __name__ == "__main__":
     unittest.main()

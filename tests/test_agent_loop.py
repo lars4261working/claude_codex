@@ -404,6 +404,79 @@ class MicrocompactTest(unittest.TestCase):
             base.tearDown()
 
 
+class ExploreAgentTest(LoopTestBase):
+    """把「去把 X 讀清楚」交給唯讀子代理，回來的只有筆記（R-H22）。
+
+    這是「問題太大」的解法：子代理讀了幾萬字，主迴圈的上下文只多一段。
+    角色與工具集取自 claw-code 的 `allowed_tools_for_subagent("Explore")`。
+    """
+
+    NOTE = "筆記：a.txt 有兩行，第一行是「第一行」"
+
+    def _script(self):
+        return [
+            turn(tool_calls=[("explore", {"task": "a.txt 寫了什麼"})]),   # 主
+            turn(tool_calls=[("read_file", {"path": "a.txt"})]),          # 子
+            turn(text=self.NOTE),                                         # 子收尾
+            turn(text="根據筆記，a.txt 有兩行。"),                          # 主收尾
+        ]
+
+    def test_only_the_note_comes_back_not_the_file(self):
+        result = self.run_loop(self._script())
+        self.assertEqual(result.text, "根據筆記，a.txt 有兩行。")
+        tool_results = [m.get("content") or "" for m in result.messages
+                        if m.get("role") == "tool"]
+        self.assertTrue(any(self.NOTE in c for c in tool_results))
+        # 主迴圈的訊息裡不可以出現檔案原文——那正是子代理要擋掉的東西
+        self.assertFalse(any("第二行" in c for c in tool_results),
+                         "子代理讀到的原文不該進到上層的上下文")
+
+    def test_the_subagent_only_gets_read_only_tools(self):
+        self.run_loop(self._script())
+        names = {t["function"]["name"] for t in self.request(1)["tools"]}
+        self.assertEqual(names, {"read_file", "list_dir", "glob_files",
+                                 "search_text"})
+        self.assertNotIn("explore", names, "給了它就會無限往下派")
+        self.assertNotIn("run_bash", names)
+        self.assertNotIn("write_file", names)
+
+    def test_subagent_activities_are_labelled(self):
+        self.run_loop(self._script())
+        self.assertTrue(any(a.startswith("探索：") for a in self.activities()),
+                        self.activities())
+
+    def test_subagent_text_never_leaks_into_the_answer(self):
+        """子代理的草稿不是給使用者看的答案，混進去會憑空多出一段別人的話。"""
+        result = self.run_loop(self._script())
+        self.assertNotIn(self.NOTE, result.text)
+        self.assertNotIn(self.NOTE, "".join(p for k, p in self.events
+                                            if k == "delta"))
+
+    def test_subagent_usage_is_counted(self):
+        result = self.run_loop(self._script())
+        self.assertGreaterEqual(result.usage.get("output", 0), 4 * 5)
+
+    def test_dispatch_is_capped_per_turn(self):
+        """派太多次就失去省上下文的意義了，而且每次都是一整個子迴圈。"""
+        # 每次問不同的事，免得先撞到「同參數重複呼叫」那道防線（R-H3）
+        script = []
+        for i in range(5):
+            script.append(turn(tool_calls=[("explore", {"task": f"查第 {i} 件事"})]))
+            script.append(turn(text=f"筆記 {i}"))
+        result = self.run_loop(script + [turn(text="收尾")], max_iterations=12)
+        refusals = [m.get("content") or "" for m in result.messages
+                    if m.get("role") == "tool" and "已經派過" in (m.get("content") or "")]
+        self.assertTrue(refusals, "超過上限要擋下來並說清楚")
+
+    def test_disabled_explore_fails_with_advice(self):
+        result = self.run_loop([turn(tool_calls=[("explore", {"task": "查"})]),
+                                turn(text="好，我自己查。")],
+                               allow_explore=False)
+        tool_results = [m.get("content") or "" for m in result.messages
+                        if m.get("role") == "tool"]
+        self.assertTrue(any("search_text" in c for c in tool_results))
+
+
 class CompactNotesTest(LoopTestBase):
     """清掉工具結果之前先濃縮成筆記（R-H21）。
 

@@ -665,6 +665,8 @@ class QwenBackend:
                                  [str(n) for n in names] if isinstance(names, list) and names
                                  else None)
                  if tools_on else [])
+        if not _cfg_bool(cfg.get("qwen_explore"), True):
+            specs = [spec for spec in specs if spec.name != "explore"]
         if specs:
             activity(f"工具層啟用（{workspace.permission}）："
                      + "、".join(spec.name for spec in specs))
@@ -729,6 +731,8 @@ class QwenBackend:
                                           agent_limits.CONTEXT_BUDGET_CHARS, 8000),
             final_max_tokens=final_max_tokens,
             compact_notes=_cfg_bool(cfg.get("qwen_compact_notes"), True),
+            explore_iterations=_cfg_int(cfg.get("qwen_explore_iterations"),
+                                        agent_limits.EXPLORE_MAX_ITERATIONS, 1, 20),
         )
 
         # ---------------------------------------------------- 跑迴圈

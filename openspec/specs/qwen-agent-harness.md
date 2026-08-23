@@ -399,3 +399,51 @@ ccb 只抄到前者。R-H21 補上後者，但放在**回合之內**（ccb 的 `
 
 設定 `qwen_compact_notes`（預設 `true`）。關掉會快一點，但回合尾巴很可能
 手上已經沒有材料了。
+
+
+## R-H22 · 要看很多檔案的問題交給唯讀子代理
+
+R-H21 的筆記是**止血**：材料至少不會憑空消失。但一個回合讀八個檔案，本來就會把
+上下文塞爆，只是塞爆之後被濃縮而已。真正的解法是**那些原文一開始就不要進主迴圈**。
+
+**參考來源**：兩份參考實作都有子代理。
+claw-code 的 `rust/crates/tools/src/lib.rs:1665` `allowed_tools_for_subagent()`
+有現成的角色預設，`Explore` 那組是 `read_file` / `glob_search` / `grep_search`；
+claurst 是 `AgentTool`（別名 `Task`，`spec/03_tools.md` §7.1），子代理有自己的
+context 與 token 預算，回來的只有一個結果字串。
+
+ccb 取 `Explore` 這一組，因為它跟現有的唯讀工具幾乎一對一。
+
+`explore(task, focus?)` 工具：
+
+| | 子代理 | 為什麼 |
+|---|---|---|
+| 工具 | `EXPLORE_TOOLS`（read_file / list_dir / glob_files / search_text） | 它只負責找事實 |
+| 權限 | **一律降到 `read-only`**，網路一律關 | 子代理是模型自己叫出來的，不該比叫它的人權力大 |
+| 輪數 | `qwen_explore_iterations`（6） | 比主迴圈短，它只查一件事 |
+| 上下文 | 自己的 40K 字元預算 | 燒自己的，不燒主迴圈的 |
+| 回傳 | 只有最終文字，clip 到 6000 字 | **這就是重點** |
+| 派遣次數 | 一個回合最多 `EXPLORE_MAX_CALLS`（3） | 派太多就失去省上下文的意義 |
+
+**三道防遞迴**（少一道都會無限往下派）：
+
+1. 子代理的工具清單裡沒有 `explore`
+2. `LoopConfig.allow_explore=False` → 子代理的 `ctx.explore` 是 `None`
+3. `_do_explore` 看到 `ctx.explore is None` 就回一個**有建議的錯誤**
+   （「請直接用 read_file / search_text 自己查」），不是硬失敗
+
+第 2 道是真正的門：`execute()` 只檢查權限，不檢查「這個工具在不在這次的清單裡」，
+所以模型亂猜一個工具名還是叫得到。
+
+**只轉發 activity，不轉發 delta。** 子代理的草稿不是給使用者看的答案，
+混進去會讓主回覆裡憑空多出一段別人的話。活動加 `探索：` 前綴，使用者才分得出
+是誰在動檔案。子代理的思考直接關掉（`show_thinking=False`）——它一輪就幾十段，
+會把主回覆整個淹掉。
+
+**子代理不可以活得比上層久**：`turn_timeout` 取「上層 deadline 還剩多少」。
+
+**它回報的對象是另一個 AI，不是人。** 所以 `EXPLORE_ROLE` 要明講：條列、帶路徑
+與行號、沒查到就寫沒查到、**不要猜**。人可以忍受「我大概看了一下，應該是…」，
+上層代理不行——它會把猜測當事實接著推下去，錯誤會傳染成整個回答都錯。
+
+設定 `qwen_explore`（預設 `true`）、`qwen_explore_iterations`（預設 6）。

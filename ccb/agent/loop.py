@@ -21,7 +21,8 @@ from dataclasses import dataclass, field
 from . import limits, prompt as prompt_mod
 from .client import ClientError, MlxClient, StreamResult, ToolCall
 from .sandbox import Workspace
-from .tools import ToolContext, ToolSpec, execute, openai_schema
+from .tools import (ToolContext, ToolSpec, available_tools, execute,
+                    openai_schema)
 
 # 一輪裡最多接受幾個工具呼叫（Qwen3 偶爾會一口氣噴一串，全跑完會失控）
 MAX_CALLS_PER_ITERATION = 4
@@ -98,6 +99,9 @@ class LoopConfig:
     context_budget_chars: int = limits.CONTEXT_BUDGET_CHARS
     final_max_tokens: int = limits.FINAL_MAX_TOKENS
     compact_notes: bool = True
+    # 子代理自己一定要是 False，不然它會再派一個子代理，無限往下（R-H22）
+    allow_explore: bool = True
+    explore_iterations: int = limits.EXPLORE_MAX_ITERATIONS
 
 
 @dataclass
@@ -162,6 +166,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
     ctx = ToolContext(workspace=workspace, bash_timeout=config.bash_timeout,
                       result_max_chars=config.result_max_chars)
     deadline = time.time() + config.turn_timeout
+    explore_calls = 0
     used_chars = 0
     consecutive_errors = 0
     repeat_counter: dict[str, int] = {}
@@ -245,6 +250,77 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             note(f"回答結尾一直重複同一段話（{repeats} 次），已截掉重複的部分並停止接續")
             result.text = cleaned
             truncated = False
+
+    def run_explore(task: str, focus: str) -> str:
+        """派一個唯讀子代理去查一件事，只把它的筆記帶回來（R-H22）。
+
+        重點在「只有筆記回來」：子代理讀了幾萬字，主迴圈的上下文只多一段。
+        角色與工具集取自 claw-code 的 `allowed_tools_for_subagent("Explore")`
+        （read_file / glob / grep），權限一律降到 read-only、網路一律關掉——
+        子代理是上層模型自己叫出來的，不該比叫它的人有更大的權力。
+        """
+        nonlocal explore_calls, total_in, total_out
+        if explore_calls >= limits.EXPLORE_MAX_CALLS:
+            return (f"錯誤：這個回合已經派過 {explore_calls} 次探索子代理，"
+                    f"請用手上的筆記回答，或用 read_file / search_text 自己查。")
+        explore_calls += 1
+        sub_workspace = Workspace(workspace.root, permission="read-only",
+                                  allow_network=False,
+                                  extra_roots=list(workspace.extra_roots))
+        sub_specs = available_tools(sub_workspace, list(limits.EXPLORE_TOOLS))
+        try:
+            system = prompt_mod.build_system_prompt(
+                sub_workspace.root, permission=sub_workspace.permission,
+                allow_network=False,
+                tool_names=[spec.name for spec in sub_specs],
+                extra=prompt_mod.EXPLORE_ROLE,
+                # 子代理只負責找事實，專案記憶對它多半是雜訊，卻要佔掉上下文
+                include_memory=False,
+                extra_roots=sub_workspace.extra_roots)
+        except OSError as exc:
+            return f"錯誤：無法啟動探索子代理（{exc}）。請自己用 search_text 查。"
+        question = task + (f"\n\n（從這裡開始找：{focus}）" if focus else "")
+        sub_config = LoopConfig(
+            max_iterations=config.explore_iterations,
+            # 子代理不可以活得比上層久，但至少給它一點時間別一開始就逾時
+            turn_timeout=max(10.0, deadline - time.time()),
+            tool_budget_chars=limits.EXPLORE_TOOL_BUDGET_CHARS,
+            result_max_chars=config.result_max_chars,
+            bash_timeout=config.bash_timeout,
+            sampling=dict(config.sampling),
+            # 子代理的思考不轉發：它一輪就幾十段，會把主回覆整個淹掉
+            show_thinking=False,
+            context_budget_chars=limits.EXPLORE_CONTEXT_BUDGET_CHARS,
+            final_max_tokens=config.final_max_tokens,
+            compact_notes=config.compact_notes,
+            allow_explore=False,
+            explore_iterations=config.explore_iterations,
+        )
+
+        def sub_emit(kind: str, payload) -> None:
+            # 只轉發活動，**不轉發 delta**——子代理的草稿不是給使用者看的答案，
+            # 混進去會變成主回覆裡憑空多出一段別人的話。
+            if kind == "activity":
+                emit("activity", f"探索：{payload}")
+
+        outcome = run_agent_loop(
+            client, sub_workspace,
+            [{"role": "system", "content": system},
+             {"role": "user", "content": question}],
+            sub_specs, sub_config, sub_emit, is_stopped)
+        total_in += int(outcome.usage.get("input", 0) or 0)
+        total_out += int(outcome.usage.get("output", 0) or 0)
+        if not outcome.ok:
+            return (f"探索子代理沒有完成：{outcome.error}。"
+                    f"請改用 read_file / search_text 自己查。")
+        text = outcome.text.strip()
+        if not text:
+            return ("探索子代理沒有查到可以回報的東西。"
+                    "請換一個更具體的問題，或自己用 search_text 查。")
+        return limits.clip(text, limits.EXPLORE_RESULT_MAX_CHARS)
+
+    if config.allow_explore:
+        ctx.explore = run_explore
 
     def summarise_cleared(chunks: list[str]) -> str:
         """把要被清掉的工具結果濃縮成一段筆記（R-H21）。

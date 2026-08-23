@@ -57,6 +57,9 @@ class ToolContext:
     read_files: dict[str, float] = field(default_factory=dict)
     bash_timeout: int = limits.BASH_DEFAULT_TIMEOUT
     result_max_chars: int = limits.TOOL_RESULT_MAX_CHARS
+    # 探索子代理的入口，由 loop 注入（工具層不該知道迴圈長什麼樣子）。
+    # 子代理自己的 ctx 一定要是 None——不然它會再派一個子代理，無限往下。
+    explore: Callable[[str, str], str] | None = None
 
 
 @dataclass(frozen=True)
@@ -414,6 +417,16 @@ def _short(text: str, n: int = 60) -> str:
 
 # --------------------------------------------------------------- 工具表
 
+def _do_explore(ctx: ToolContext, args: dict) -> str:
+    task = _arg(args, "task").strip()
+    if not task:
+        raise ToolError("explore 需要 task：要查清楚的那件事")
+    if ctx.explore is None:
+        raise ToolError("這個回合沒有探索子代理可用，請直接用 read_file / "
+                        "search_text 自己查")
+    return ctx.explore(task, _arg(args, "focus").strip())
+
+
 TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="read_file",
@@ -538,6 +551,29 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         },
         need=NEED_READ, handler=_do_search_text,
         summary=lambda a: f"search_text {_short(a.get('pattern', ''))}",
+    ),
+    ToolSpec(
+        name="explore",
+        description=(
+            "把一件「去查清楚某件事」的工作交給探索子代理。"
+            "它會自己讀檔、搜尋（唯讀，不會改任何東西），回來的是一段筆記。"
+            "**要看很多檔案才答得出來的問題就用它**——那些檔案內容不會進到你的"
+            "上下文，只有筆記會，所以你不會讀到一半就把前面的忘光。"
+            "已經知道要看哪一個檔案時直接用 read_file 更快。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "task": {"type": "string",
+                         "description": "要查清楚的事，寫成一個具體問題，"
+                                        "例如「codex 的 session id 是怎麼解析出來的」"},
+                "focus": {"type": "string",
+                          "description": "從哪裡開始找的提示，例如 ccb/chat/，選填"},
+            },
+            "required": ["task"],
+        },
+        need=NEED_READ, handler=_do_explore,
+        summary=lambda a: f"explore {_short(a.get('task', ''), 60)}",
     ),
     ToolSpec(
         name="run_bash",

@@ -86,6 +86,11 @@ DEFAULTS = {
     "qwen_extra_roots": [],
     # 是否把專案根的 CLAUDE.md / AGENTS.md / QWEN.md 載入系統提示詞
     "qwen_project_memory": True,
+    # 探索子代理：模型可以把「去把 X 讀清楚」交給一個唯讀子代理，它燒自己的
+    # 上下文，回來的只有一段筆記。要看很多檔案才答得出來的問題靠它，主迴圈的
+    # 上下文才不會被原始檔案內容塞爆。
+    "qwen_explore": True,
+    "qwen_explore_iterations": 6,
     # 上下文超標要清掉較早的工具結果時，先叫模型把它們濃縮成一段筆記再清。
     # 關掉就退回「直接清掉」——比較快，但回合尾巴很可能手上已經沒有材料了。
     "qwen_compact_notes": True,
