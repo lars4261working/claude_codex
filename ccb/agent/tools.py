@@ -413,9 +413,20 @@ def _do_run_bash(ctx: ToolContext, args: dict) -> str:
 
 # --------------------------------------------------------------- 摘要（給 UI）
 
+# 活動列的摘要「不在這裡截斷」的幾個：指令與 prompt 是使用者最想看全文的東西
+# （實際要求：「要讓我能點開看內容」）。截斷是**顯示層**的事——渲染層收合成
+# 一行、點一下展開（R-U20b）。這裡只把換行壓成空白，讓它排得成一行。
+SUMMARY_MAX_CHARS = 4_000
+
+
 def _short(text: str, n: int = 60) -> str:
     text = " ".join(str(text).split())
     return text if len(text) <= n else text[:n] + "…"
+
+
+def _full(text: str) -> str:
+    """壓成單行但不截斷（上限只是防呆）。"""
+    return _short(text, SUMMARY_MAX_CHARS)
 
 
 # --------------------------------------------------------------- 工具表
@@ -563,7 +574,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
             "required": ["pattern"],
         },
         need=NEED_READ, handler=_do_search_text,
-        summary=lambda a: f"search_text {_short(a.get('pattern', ''))}",
+        summary=lambda a: f"search_text {_full(a.get('pattern', ''))}",
     ),
     ToolSpec(
         name="explore",
@@ -586,7 +597,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
             "required": ["task"],
         },
         need=NEED_READ, handler=_do_explore,
-        summary=lambda a: f"explore {_short(a.get('task', ''), 60)}",
+        summary=lambda a: f"explore {_full(a.get('task', ''))}",
     ),
     ToolSpec(
         name="generate_image",
@@ -613,7 +624,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         # 用 NEED_WRITE 當閘門：它會落檔、吃掉 39 GB、跑兩分鐘。read-only
         # 的意思是「你只能看」，那就不該包含這種有實體代價的動作。
         need=NEED_WRITE, handler=_do_generate_image,
-        summary=lambda a: f"generate_image {_short(a.get('prompt', ''), 60)}",
+        summary=lambda a: f"generate_image {_full(a.get('prompt', ''))}",
     ),
     ToolSpec(
         name="run_bash",
@@ -634,7 +645,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
             "required": ["command"],
         },
         need=NEED_EXEC, handler=_do_run_bash,
-        summary=lambda a: f"run_bash {_short(a.get('command', ''), 80)}",
+        summary=lambda a: f"run_bash {_full(a.get('command', ''))}",
     ),
 )
 

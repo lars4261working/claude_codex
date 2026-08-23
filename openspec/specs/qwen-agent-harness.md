@@ -447,3 +447,21 @@ ccb 取 `Explore` 這一組，因為它跟現有的唯讀工具幾乎一對一�
 上層代理不行——它會把猜測當事實接著推下去，錯誤會傳染成整個回答都錯。
 
 設定 `qwen_explore`（預設 `true`）、`qwen_explore_iterations`（預設 6）。
+
+
+## R-H23 · 半截的工具語法不可以變成「回答」
+
+`client.parse_tool_calls_from_text()` 只認完整的 `<tool_call>…</tool_call>`。
+生成被 `max_tokens` 砍在半路時結尾標記不會出現，於是那段 XML **既沒被解析成工具
+呼叫、也沒被清掉**，原封不動變成畫面上的回答——使用者看到的是半段
+`<parameter=command>` 加一截 Python 程式碼（實際回報：「又壞掉了」）。
+
+兩個地方都要擋：
+
+1. **最終文字**：`strip_unfinished_tool_syntax()` 從第一個 `<tool_call>` /
+   `<function=` 標記整段切掉。
+2. **串流當下**：清乾淨最終文字是不夠的，畫面早就一個字一個字把 XML 印出去了。
+   `client.stream()` 看到開頭標記就停止往前端送 delta；尾巴那個還沒長全的 `<`
+   也要先扣住（可能正是標記的開頭）。
+
+那是機器語法，不是答案。

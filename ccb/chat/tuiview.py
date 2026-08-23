@@ -110,6 +110,9 @@ def _is_thinking(value: str) -> bool:
 
 # 點擊目標的命名空間：思考區塊用 `ts#序號`，圖片用這個前綴加相對路徑。
 IMAGE_HIT_PREFIX = "img:"
+# 長活動（例如 run_bash 的整段 heredoc）收合成一行時，尾巴要講怎麼看全文
+_MORE_CLICK = "…（點一下展開）"
+_MORE_PLAIN = "…"
 
 
 def image_line(rel: str, clickable: bool) -> str:
@@ -120,6 +123,12 @@ def image_line(rel: str, clickable: bool) -> str:
     """
     how = "點一下開啟" if clickable else "Ctrl+O 開最新一張"
     return f"🖼 圖片：{rel}（{how}）"
+
+
+def activity_key(msg: dict, ordinal: int) -> str:
+    """一則活動的識別鍵。跟思考共用同一個「已展開」集合，用 `a` 區隔序號。"""
+    ts = msg.get("ts")
+    return f"{ts:.6f}#a{ordinal}" if isinstance(ts, (int, float)) else f"p#a{ordinal}"
 
 
 def thinking_key(msg: dict, ordinal: int) -> str:
@@ -150,6 +159,19 @@ def _render_body(add, msg: dict, expand_thinking: bool = False,
     /think 是整場對話的總開關，想看的往往只是眼前這一段。
     """
     ordinal = 0
+    act_ordinal = 0
+
+    def draw_act(value: str) -> None:
+        """一則活動。太長就收合成一行，點一下看全文（R-U20b）。
+
+        指令與 prompt 是使用者最想看全文的東西，但攤開來會把對話推出畫面——
+        跟思考同一個取捨，所以用同一套機制。
+        """
+        nonlocal act_ordinal
+        line, style = _activity_line(value)
+        key = activity_key(msg, act_ordinal)
+        act_ordinal += 1
+        add(line, style, indent="  ", hit=key, collapse=key not in expanded)
 
     def draw_block(block: list[str]) -> None:
         nonlocal ordinal
@@ -174,8 +196,7 @@ def _render_body(add, msg: dict, expand_thinking: bool = False,
                 draw_block(block)
                 continue
             if kind == "act":
-                line, style = _activity_line(value)
-                add(line, style, indent="  ")
+                draw_act(value)
             elif kind == "img":
                 add(image_line(value, clickable), "img", indent="  ",
                     hit=IMAGE_HIT_PREFIX + value)
@@ -189,8 +210,7 @@ def _render_body(add, msg: dict, expand_thinking: bool = False,
     for act in msg.get("activities", []):
         if _is_thinking(act):
             continue
-        line, style = _activity_line(act)
-        add(line, style, indent="  ")
+        draw_act(act)
     if (msg.get("text") or "").strip():
         add(_tidy(msg["text"]), "text", indent="  ")
     for rel in msg.get("images", []):
@@ -255,8 +275,22 @@ def build_lines_with_hits(
     expanded = frozenset(snapshot.get("expanded_thinking") or ())
     clickable = bool(snapshot.get("mouse"))
 
-    def add(text: str, style: str, indent: str = "", hit: str | None = None):
-        for ln in wrap_text(text, max(1, width - len(indent))):
+    def add(text: str, style: str, indent: str = "", hit: str | None = None,
+            collapse: bool = False):
+        avail = max(1, width - len(indent))
+        if collapse:
+            if display_width(text) > avail:
+                tail = _MORE_CLICK if clickable else _MORE_PLAIN
+                body, _ = col_slice(text, 0,
+                                    max(1, avail - display_width(tail)))
+                # col_slice 不切半個寬字元，所以可能多出一欄——多的話再削回來，
+                # 不然「收合成一行」會變成兩行，而且 `…` 孤零零掉在第二行
+                while body and display_width(body) + display_width(tail) > avail:
+                    body = body[:-1]
+                text = body + tail
+            else:
+                hit = None      # 沒有東西可展開，就不要讓它看起來可點
+        for ln in wrap_text(text, avail):
             out.append((indent + ln, style))
             hits.append(hit)
 

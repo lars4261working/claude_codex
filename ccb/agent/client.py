@@ -110,6 +110,25 @@ _XML_FUNC_RE = re.compile(r"<function=([^>]*)>(.*)", re.DOTALL)
 _XML_PARAM_RE = re.compile(r"<parameter=([^>]*)>(.*?)</parameter>", re.DOTALL)
 
 
+# 沒有結尾的工具語法：`<tool_call>` / `<function=…>` 開了頭卻沒收尾。
+# 生成被 max_tokens 砍在半路時就長這樣。
+_TOOL_START = re.compile(r"<tool_call>|<function=")
+
+
+def strip_unfinished_tool_syntax(text: str) -> str:
+    """把「開了頭卻沒收尾」的工具語法從**要給人看的文字**裡切掉。
+
+    `parse_tool_calls_from_text()` 只認完整的 `<tool_call>…</tool_call>`。
+    生成被長度上限砍在半路時結尾標記不會出現，於是那段 XML 既沒被解析成工具
+    呼叫、也沒被清掉，**原封不動變成畫面上的「回答」**——使用者看到的是
+    半段 `<parameter=command>` 加一截 Python 程式碼（實際回報：「又壞掉了」）。
+
+    那是機器語法不是答案，一律從第一個開頭標記切掉。
+    """
+    match = _TOOL_START.search(text or "")
+    return (text[:match.start()] if match else text).rstrip()
+
+
 def parse_tool_calls_from_text(text: str) -> tuple[str, list[ToolCall]]:
     """從純文字裡撈出 tool call；回傳 (清掉標記後的文字, 呼叫清單)。"""
     calls: list[ToolCall] = []
@@ -118,7 +137,8 @@ def parse_tool_calls_from_text(text: str) -> tuple[str, list[ToolCall]]:
         if parsed:
             calls.append(parsed)
     cleaned = _XML_CALL_RE.sub("", text or "").strip()
-    return cleaned, calls
+    # 完整的都拆掉之後，再把殘留的半截標記也切乾淨
+    return strip_unfinished_tool_syntax(cleaned), calls
 
 
 def _parse_one_block(block: str) -> ToolCall | None:
@@ -244,6 +264,30 @@ class MlxClient:
         chunks: list[str] = []
         reasoning: list[str] = []
         native_calls: list[ToolCall] = []
+        # 串流時就要擋住工具語法：清乾淨最終文字是不夠的，畫面早就一個字一個字
+        # 把 `<parameter=command>` 印出去了。看到開頭標記就不再往前端送。
+        seen = ""          # 目前為止的文字
+        emitted = 0        # 已經送給前端到哪裡
+        suppressed = False
+
+        def push_text(piece: str) -> None:
+            nonlocal seen, emitted, suppressed
+            seen += piece
+            chunks.append(piece)
+            if on_delta is None or suppressed:
+                return
+            match = _TOOL_START.search(seen, max(0, emitted - 12))
+            if match:
+                if match.start() > emitted:
+                    on_delta(seen[emitted:match.start()])
+                emitted, suppressed = match.start(), True
+                return
+            # 尾巴那個還沒長全的 `<` 可能正是標記的開頭，先扣住不送
+            angle = seen.rfind("<", max(emitted, len(seen) - 12))
+            end = angle if angle != -1 else len(seen)
+            if end > emitted:
+                on_delta(seen[emitted:end])
+                emitted = end
         try:
             connection.request(
                 "POST", f"{self.prefix}/v1/chat/completions", body=body,
@@ -287,9 +331,7 @@ class MlxClient:
                     continue
                 content = delta.get("content")
                 if content:
-                    chunks.append(content)
-                    if on_delta:
-                        on_delta(content)
+                    push_text(content)
                 think = delta.get("reasoning") or delta.get("reasoning_content")
                 if think:
                     reasoning.append(think)
@@ -326,7 +368,7 @@ class MlxClient:
             result.tool_calls = parsed
             return result
 
-        result.text = text
+        result.text = strip_unfinished_tool_syntax(text)
         # mlx 說有 tool call、卻一個都沒送出來 → 是它解析失敗丟掉了
         result.dropped_tool_calls = (result.finish_reason == "tool_calls")
         return result

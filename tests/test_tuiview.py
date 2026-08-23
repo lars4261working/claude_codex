@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ccb.chat.tuiview import (IMAGE_HIT_PREFIX, build_lines,
+from ccb.chat.tuiview import (IMAGE_HIT_PREFIX, activity_key, build_lines,
                              build_lines_with_hits, char_width, col_slice,
                              display_width, thinking_key, wrap_text)
 
@@ -326,6 +326,67 @@ class ImageLineTest(unittest.TestCase):
         lines, hits = build_lines_with_hits(snap, 80)
         found = [h for (t, _), h in zip(lines, hits) if "🖼" in t]
         self.assertEqual(found, [IMAGE_HIT_PREFIX + "abc/cat.png"])
+
+
+class LongActivityTest(unittest.TestCase):
+    """`run_bash` 的整段 heredoc 要看得到全文，但不能一攤開就把對話推出畫面。
+
+    實際要求：「要讓我能點開看內容」。截斷是顯示層的事——工具層送全文，
+    渲染層收合成一行、點一下展開。
+    """
+
+    LONG = "run_bash " + "python3 -c \"很長的指令\" " * 8
+
+    def _msg(self, *acts):
+        return {"role": "assistant", "backend": "qwen", "ts": 5.0, "text": "好",
+                "parts": [{"t": "act", "v": a} for a in acts]}
+
+    def _lines(self, msg, expanded=(), mouse=True):
+        snap = {"messages": [msg], "expand_thinking": False, "mouse": mouse,
+                "expanded_thinking": set(expanded)}
+        return build_lines_with_hits(snap, 60)
+
+    def test_long_activity_collapses_to_one_clickable_line(self):
+        msg = self._msg(self.LONG)
+        lines, hits = self._lines(msg)
+        rows = [(t, h) for (t, _), h in zip(lines, hits) if "run_bash" in t]
+        self.assertEqual(len(rows), 1, "收合後只能佔一行")
+        self.assertIn("點一下展開", rows[0][0])
+        self.assertEqual(rows[0][1], activity_key(msg, 0))
+
+    def test_short_activity_is_not_clickable(self):
+        """沒有東西可展開就不該看起來可點。"""
+        lines, hits = self._lines(self._msg("list_dir ."))
+        rows = [h for (t, _), h in zip(lines, hits) if "list_dir" in t]
+        self.assertEqual(rows, [None])
+
+    def test_expanding_shows_every_character(self):
+        msg = self._msg(self.LONG)
+        lines, hits = self._lines(msg, expanded={activity_key(msg, 0)})
+        joined = "".join(t.strip() for (t, _), h in zip(lines, hits)
+                         if h == activity_key(msg, 0))
+        self.assertNotIn("點一下展開", joined)
+        self.assertEqual(joined.count("很長的指令"), 8)
+
+    def test_expanded_lines_stay_clickable_to_collapse(self):
+        msg = self._msg(self.LONG)
+        lines, hits = self._lines(msg, expanded={activity_key(msg, 0)})
+        marked = [h for (t, _), h in zip(lines, hits) if "指令" in t]
+        self.assertTrue(marked and all(h == activity_key(msg, 0) for h in marked))
+
+    def test_without_a_mouse_it_just_says_truncated(self):
+        """提示永遠要是當下真的做得到的那一個。"""
+        lines, _ = self._lines(self._msg(self.LONG), mouse=False)
+        row = next(t for t, _ in lines if "run_bash" in t)
+        self.assertNotIn("點一下", row)
+        self.assertIn("…", row)
+
+    def test_activity_keys_never_collide_with_thinking_keys(self):
+        msg = self._msg("a")
+        self.assertNotEqual(activity_key(msg, 0), thinking_key(msg, 0))
+
+    def test_live_message_gets_a_placeholder_key(self):
+        self.assertEqual(activity_key({"backend": "qwen"}, 2), "p#a2")
 
 
 if __name__ == "__main__":
