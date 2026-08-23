@@ -42,6 +42,7 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
     script: list = []
     requests: list = []       # mlx_lm 轉換後的樣子（tool_calls.arguments 已成 dict）
     raw_requests: list = []   # 實際送上線的樣子（tool_calls.arguments 仍是字串）
+    script_pos: int = 0       # 走到腳本第幾則（濃縮筆記那種旁支呼叫不算）
 
     def log_message(self, *args):
         pass
@@ -72,8 +73,15 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
                     call["function"]["arguments"] = json.loads(args)
         cls = type(self)
         cls.requests.append(body)
-        index = len(cls.requests) - 1
-        spec = cls.script[index] if index < len(cls.script) else cls.script[-1]
+        # 濃縮筆記（R-H21）是回合中的旁支呼叫，不是腳本裡的一輪——讓它消耗腳本
+        # 會把後面每一輪都往後推一格，其他測試的 request(N) 全部對不上。
+        first = ((body.get("messages") or [{}])[0].get("content") or "")
+        if first.startswith("你正在把一批工具輸出"):
+            spec = turn(text="筆記：big.txt 全是重複的 y")
+        else:
+            index = cls.script_pos
+            cls.script_pos += 1
+            spec = cls.script[index] if index < len(cls.script) else cls.script[-1]
 
         if spec.get("delay"):
             time.sleep(spec["delay"])
@@ -122,6 +130,7 @@ class _RawHandler(_ScriptedHandler):
 class LoopTestBase(unittest.TestCase):
     def setUp(self):
         _ScriptedHandler.requests = []
+        _ScriptedHandler.script_pos = 0
         _ScriptedHandler.raw_requests = []
         _ScriptedHandler.script = [turn(text="好的")]
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), _ScriptedHandler)
@@ -224,6 +233,7 @@ class ToolRoundTripTest(LoopTestBase):
         self.assertIn("run_bash", names)
 
         _ScriptedHandler.requests = []
+        _ScriptedHandler.script_pos = 0
         _ScriptedHandler.raw_requests = []
         self.run_loop([turn(text="嗨")], tools=False)
         self.assertNotIn("tools", self.request(0))
@@ -386,11 +396,66 @@ class MicrocompactTest(unittest.TestCase):
         base.setUp()
         try:
             (base.root / "big.txt").write_text("y" * 9000, encoding="utf-8")
-            base.run_loop(script, max_iterations=6, context_budget_chars=4000)
+            base.run_loop(script, max_iterations=6, context_budget_chars=4000,
+                          compact_notes=False)
             self.assertTrue(any("已清除" in a for a in base.activities()),
                             base.activities())
         finally:
             base.tearDown()
+
+
+class CompactNotesTest(LoopTestBase):
+    """清掉工具結果之前先濃縮成筆記（R-H21）。
+
+    只清不留的代價是「材料在半路消失」：使用者跑了 23 次工具、被清掉 9 則之後，
+    回合尾巴要作答時手上什麼都沒有，只好湊字數——R-H20 那次鬼打牆就是這樣來的。
+    做法取自 claurst 的 autoCompact（micro 只清、auto 才摘要，ccb 原本只有前者）。
+    """
+
+    def _run(self, **kw):
+        (self.root / "big.txt").write_text("y" * 9000, encoding="utf-8")
+        script = [turn(tool_calls=[("read_file", {"path": "big.txt"})])] * 3
+        script.append(turn(text="筆記：big.txt 全是 y"))
+        return self.run_loop(script, max_iterations=6,
+                             context_budget_chars=4000, **kw)
+
+    def _summary_requests(self):
+        return [r for r in _ScriptedHandler.requests
+                if r["messages"][0]["content"].startswith("你正在把一批工具輸出")]
+
+    def test_cleared_results_are_replaced_by_a_note(self):
+        result = self._run()
+        notes = [m for m in result.messages
+                 if (m.get("content") or "").startswith("【先前工具結果的重點筆記】")]
+        self.assertTrue(notes, "被清掉的位置應該留下筆記")
+        self.assertTrue(any("濃縮成筆記" in a for a in self.activities()))
+
+    def test_the_summary_call_carries_no_tools(self):
+        """摘要那一次呼叫絕對不能帶工具，否則它會開始重新讀檔。"""
+        self._run()
+        for request in self._summary_requests():
+            self.assertNotIn("tools", request)
+            self.assertFalse(request["chat_template_kwargs"]["enable_thinking"])
+
+    def test_the_summary_prompt_forbids_tool_syntax(self):
+        """沒帶 tools 也可能吐 <tool_call> 文字，保底解析會把它剝成空字串。"""
+        self._run()
+        system = self._summary_requests()[0]["messages"][0]["content"]
+        self.assertIn("不要呼叫任何工具", system)
+        self.assertIn("<tool_call>", system)
+
+    def test_the_summary_sees_the_original_question(self):
+        """同一批工具輸出，為了不同的問題該留的重點不一樣。"""
+        self._run()
+        asked = self._summary_requests()[0]["messages"][-1]["content"]
+        self.assertIn("使用者問題", asked)
+
+    def test_disabled_falls_back_to_plain_clearing(self):
+        result = self._run(compact_notes=False)
+        self.assertEqual(self._summary_requests(), [])
+        self.assertTrue(any("已清除" in a for a in self.activities()))
+        self.assertTrue(any((m.get("content") or "").startswith("（較早的工具結果已清除")
+                            for m in result.messages))
 
 
 class ThinkingTest(LoopTestBase):
@@ -744,6 +809,7 @@ class BackendIntegrationTest(unittest.TestCase):
 
     def setUp(self):
         _ScriptedHandler.requests = []
+        _ScriptedHandler.script_pos = 0
         _ScriptedHandler.raw_requests = []
         _ScriptedHandler.script = [
             turn(tool_calls=[("read_file", {"path": "note.md"})]),

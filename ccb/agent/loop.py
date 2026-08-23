@@ -31,28 +31,45 @@ def estimate_chars(messages: list[dict]) -> int:
     return sum(len(m.get("content") or "") for m in messages)
 
 
-def _clear_oldest(messages: list[dict], budget: int, keep_recent: int) -> int:
+def _clear_oldest(messages: list[dict], budget: int, keep_recent: int,
+                  summarize=None) -> int:
+    """把較早的工具結果換成短標記；有 summarize 就先濃縮成筆記再換。
+
+    筆記寫進**第一則**被清掉的位置（時序不變），其餘寫短標記。上一輪留下的筆記
+    本身也會被當成素材再餵一次——所以筆記會自己越滾越濃，不會一份一份疊上去。
+    """
     total = estimate_chars(messages)
     if total <= budget:
         return 0
     indexes = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
     if keep_recent > 0:
         indexes = indexes[:-keep_recent]
-    cleared = 0
+    victims = []
     for index in indexes:
         content = messages[index].get("content") or ""
         if content.startswith(limits.CLEARED_TOOL_RESULT):
             continue
-        messages[index]["content"] = limits.CLEARED_TOOL_RESULT
+        victims.append(index)
         total += len(limits.CLEARED_TOOL_RESULT) - len(content)
-        cleared += 1
         if total <= budget:
             break
-    return cleared
+    if not victims:
+        return 0
+    note = ""
+    if summarize is not None:
+        # 摘要失敗（連線斷、模型只吐工具語法）就回空字串，退回原本的直接清掉——
+        # 保留材料是加分項，不能因為它失敗就讓整個回合掛掉。
+        note = summarize([messages[i].get("content") or "" for i in victims])
+    for order, index in enumerate(victims):
+        messages[index]["content"] = (
+            limits.NOTE_PREFIX + note if (order == 0 and note)
+            else limits.CLEARED_TOOL_RESULT)
+    return len(victims)
 
 
 def microcompact(messages: list[dict], budget: int,
-                 keep_recent: int = limits.KEEP_RECENT_TOOL_RESULTS) -> int:
+                 keep_recent: int = limits.KEEP_RECENT_TOOL_RESULTS,
+                 summarize=None) -> int:
     """把較早的工具結果內容清掉，直到總量回到預算內。回傳清了幾則。
 
     只動 `role="tool"` 的內容——使用者的問題與模型的說明是推理的骨架，
@@ -63,9 +80,9 @@ def microcompact(messages: list[dict], budget: int,
     （例如只跑了三輪但每次都讀了一個大檔），就退讓到只保護最後一則。
     只保護「最後一則」是底線——模型正在用它推理，清掉它等於白跑那一輪。
     """
-    cleared = _clear_oldest(messages, budget, keep_recent)
+    cleared = _clear_oldest(messages, budget, keep_recent, summarize)
     if estimate_chars(messages) > budget and keep_recent > 1:
-        cleared += _clear_oldest(messages, budget, 1)
+        cleared += _clear_oldest(messages, budget, 1, summarize)
     return cleared
 
 
@@ -80,6 +97,7 @@ class LoopConfig:
     show_thinking: bool = True
     context_budget_chars: int = limits.CONTEXT_BUDGET_CHARS
     final_max_tokens: int = limits.FINAL_MAX_TOKENS
+    compact_notes: bool = True
 
 
 @dataclass
@@ -137,6 +155,9 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                    config: LoopConfig, emit, is_stopped) -> LoopResult:
     """跑完一個回合。emit(kind, payload)：kind = delta / activity。"""
     result = LoopResult(messages=list(messages))
+    # 濃縮筆記要知道這回合在問什麼——同一批工具輸出，為了不同的問題該留的重點不一樣
+    question = next((m.get("content") or "" for m in reversed(messages)
+                     if m.get("role") == "user"), "")
     schema = openai_schema(specs) if specs else None
     ctx = ToolContext(workspace=workspace, bash_timeout=config.bash_timeout,
                       result_max_chars=config.result_max_chars)
@@ -225,11 +246,40 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             result.text = cleaned
             truncated = False
 
+    def summarise_cleared(chunks: list[str]) -> str:
+        """把要被清掉的工具結果濃縮成一段筆記（R-H21）。
+
+        只清不留的代價是「材料在半路消失」——回合尾巴要作答時它手上什麼都沒有，
+        只好湊字數。做法取自 claurst 的 autoCompact：用一次**不帶工具**的呼叫
+        把內容換成摘要，而不是直接丟掉。
+        """
+        material = limits.clip("\n\n---\n\n".join(c for c in chunks if c),
+                               limits.SUMMARY_INPUT_MAX_CHARS)
+        if not material.strip():
+            return ""
+        sampling = dict(config.sampling)
+        sampling.update({"max_tokens": limits.SUMMARY_MAX_TOKENS,
+                         "temperature": 0.3,
+                         "chat_template_kwargs": {"enable_thinking": False}})
+        try:
+            out = client.stream(
+                [{"role": "system", "content": prompt_mod.COMPACT_PREAMBLE},
+                 {"role": "user", "content": prompt_mod.build_compact_request(
+                     question, material, limits.NOTE_MAX_CHARS)}],
+                tools=None, sampling=sampling)
+        except ClientError:
+            return ""
+        return limits.clip(out.text.strip(), limits.NOTE_MAX_CHARS)
+
     def compact_if_needed() -> None:
-        dropped = microcompact(result.messages, config.context_budget_chars)
+        dropped = microcompact(result.messages, config.context_budget_chars,
+                               summarize=summarise_cleared if config.compact_notes
+                               else None)
         if dropped:
             note(f"上下文超過 {config.context_budget_chars // 1000}K 字元，"
-                 f"已清除 {dropped} 則較早的工具結果內容")
+                 + (f"已把 {dropped} 則較早的工具結果濃縮成筆記"
+                    if config.compact_notes else
+                    f"已清除 {dropped} 則較早的工具結果內容"))
 
     iteration = 0
     while True:

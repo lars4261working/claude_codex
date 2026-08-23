@@ -728,6 +728,7 @@ class QwenBackend:
             context_budget_chars=_cfg_int(cfg.get("qwen_context_chars"),
                                           agent_limits.CONTEXT_BUDGET_CHARS, 8000),
             final_max_tokens=final_max_tokens,
+            compact_notes=_cfg_bool(cfg.get("qwen_compact_notes"), True),
         )
 
         # ---------------------------------------------------- 跑迴圈

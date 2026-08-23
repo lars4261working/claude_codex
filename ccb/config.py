@@ -86,6 +86,9 @@ DEFAULTS = {
     "qwen_extra_roots": [],
     # 是否把專案根的 CLAUDE.md / AGENTS.md / QWEN.md 載入系統提示詞
     "qwen_project_memory": True,
+    # 上下文超標要清掉較早的工具結果時，先叫模型把它們濃縮成一段筆記再清。
+    # 關掉就退回「直接清掉」——比較快，但回合尾巴很可能手上已經沒有材料了。
+    "qwen_compact_notes": True,
     # 一個回合最多幾輪「模型→工具→模型」；最後一輪會關掉工具逼出最終答案
     "qwen_max_iterations": 12,
     # 一個回合的牆鐘上限（秒）

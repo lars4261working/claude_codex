@@ -63,6 +63,34 @@ _SAFETY_RULES = """## 安全界線
 - 這個模式預設離線，網路指令會被擋下——這是為了保證對話不離開這台電腦。"""
 
 
+# 濃縮筆記那一次呼叫的系統提示詞。
+#
+# **一定要明講「不要呼叫工具」**：這一次沒有帶 tools，但模型還是可能吐
+# `<tool_call>` 文字，而 client 的保底解析會把標記剝掉——剝完常常只剩空字串，
+# 於是筆記變成空的，材料照樣消失。做法取自 claurst 的 `NO_TOOLS_PREAMBLE`
+# （`spec/06_services_context_state.md`：compaction 模型不可以在摘要時叫工具）。
+COMPACT_PREAMBLE = """你正在把一批工具輸出濃縮成筆記，給**同一個回合稍後作答**時看。
+
+**只輸出筆記本身。不要呼叫任何工具**，不要寫 <tool_call> 或 <function=…>，
+不要問問題，也不要寫「我來…」「接下來…」這種開場白。
+
+保留：檔案路徑與行號、函式與類別名稱、關鍵常數與數值、看到的錯誤訊息、
+以及這些東西之間的關聯。
+丟掉：完整程式碼、重複的內容、跟目前問題無關的部分。
+
+用繁體中文，條列式，越具體越好。"""
+
+
+def build_compact_request(question: str, material: str, limit: int) -> str:
+    """組濃縮筆記那一次的使用者訊息。
+
+    把原始問題也帶上——同一批工具輸出，為了不同的問題該留的重點不一樣。
+    """
+    return (f"這個回合要回答的問題是：{question}\n\n"
+            f"以下是已經跑過的工具輸出，請濃縮成 {limit} 字以內的筆記：\n\n"
+            f"{material}")
+
+
 def load_project_memory(root: Path) -> str:
     """讀取專案根目錄的 CLAUDE.md / AGENTS.md / QWEN.md，濾掉 ccb 注入的區塊。
 

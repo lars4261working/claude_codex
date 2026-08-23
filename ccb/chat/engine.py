@@ -160,7 +160,8 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
                 "qwen_project_memory", "qwen_max_iterations",
                 "qwen_turn_timeout", "qwen_tool_output_chars",
                 "qwen_tool_budget_chars", "qwen_bash_timeout",
-                "qwen_context_chars", "qwen_enable_thinking",
+                "qwen_context_chars", "qwen_compact_notes",
+                "qwen_enable_thinking",
                 "qwen_reasoning_effort", "qwen_show_thinking",
             )
         }
