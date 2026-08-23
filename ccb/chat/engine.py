@@ -166,6 +166,15 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
                 "qwen_reasoning_effort", "qwen_show_thinking",
             )
         }
+        # 生圖的設定放在專案設定的頂層（不是 qwen_* 底下）——`/image` 指令與
+        # Qwen 的 generate_image 工具是同一套設定，不該只屬於其中一邊。
+        backend_options["image"] = {
+            key: cfg.get(key) for key in (
+                "image_root", "image_model", "image_lora", "image_steps",
+                "image_text_steps", "image_width", "image_height",
+                "image_timeout",
+            )
+        }
         # 前端（/qperm）可以就這一回合覆寫權限，不必去改 config.json
         override = options.get("qwen_permission")
         if override:

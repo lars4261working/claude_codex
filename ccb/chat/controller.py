@@ -19,7 +19,8 @@ from . import commands as commands_mod
 from . import compact as compact_mod
 from . import skills as skills_mod
 from .conversation import BACKENDS, Conversation
-from .engine import TurnControl, run_turn
+from ..imagegen import generate as generate_image_file
+from .engine import TurnControl, run_turn, store_image
 
 _MODES = ("auto", *BACKENDS)   # auto / claude / codex / qwen
 
@@ -505,6 +506,63 @@ class TuiController:
         if self.qwen_permission == "full-access":
             note += "（⚠ 路徑邊界與危險指令攔截全部解除）"
         self.notify(note)
+
+    # ------------------------------------------------------------ 本機生圖
+
+    def generate_image(self, prompt: str) -> None:
+        """`/image`：用本機 Qwen-Image 生一張圖。
+
+        走 `_run_background` 而不是一般回合：它會跑兩分鐘，要能被 /stop 打斷，
+        也要跟送訊息共用同一把 busy 鎖（不然會跟 LLM 搶記憶體頻寬）。
+        """
+        prompt = (prompt or "").strip()
+        if not prompt:
+            self.notify("用法：/image 一隻貓坐在窗台上，逆光，淺景深")
+            return
+        self._run_background("生圖中…", lambda: self._image_turn(prompt))
+
+    def _image_turn(self, prompt: str) -> None:
+        cfg = self.project.config
+        self.conv.add_user(f"/image {prompt}")
+        # 借用「進行中的回覆」那條路：活動列才會即時跑出來。生一張圖兩分鐘，
+        # 全程不吭聲跟當機沒兩樣。
+        self.pending = {"backend": "qwen", "model": "Qwen-Image-2512",
+                        "text": "", "activities": [], "images": [], "parts": []}
+        self._touch()
+
+        def say(text: str) -> None:
+            if self.pending is not None:
+                self.pending["activities"].append(text)
+                self._add_part("act", text)
+            self._touch()
+
+        if cfg.get("image_unload_qwen", True):
+            from .backends import qwen_status, unload_qwen
+            if qwen_status()["running"]:
+                freed = unload_qwen()["rss"] / 1024 ** 3
+                say(f"已卸載本機 LLM，釋放約 {freed:.1f} GB"
+                    f"（兩顆 MLX 一起跑會互搶記憶體頻寬，實測慢 61%）")
+
+        path, error = generate_image_file(
+            cfg, prompt, on_activity=say,
+            should_stop=lambda: self.control.stop_requested)
+
+        acts = list(self.pending["activities"]) if self.pending else []
+        parts = list(self.pending.get("parts") or []) if self.pending else []
+        self.pending = None
+        if error or path is None:
+            self.conv.add_assistant("qwen", "Qwen-Image-2512", "", False,
+                                    error=error or "生圖沒有產生檔案",
+                                    activities=acts, parts=parts)
+        else:
+            rel = store_image(self.images_dir, self.conv.id, str(path))
+            if rel:
+                parts.append({"t": "img", "v": rel})
+            self.conv.add_assistant(
+                "qwen", "Qwen-Image-2512", f"已生成：{prompt}", True,
+                activities=acts, images=[rel] if rel else None, parts=parts)
+        self.conv.save()
+        self._touch()
 
     def unload_qwen(self) -> None:
         """卸載本機模型，把記憶體還給別的 MLX 工作（例如生圖）。"""

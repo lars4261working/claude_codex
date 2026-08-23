@@ -1,4 +1,4 @@
-"""工具層測試：Workspace 沙箱（路徑邊界／權限／指令攔截）與 8 個工具。
+"""工具層測試：Workspace 沙箱（路徑邊界／權限／指令攔截）與 9 個工具。
 
 涵蓋 ccb/agent/sandbox.py、ccb/agent/tools.py、ccb/agent/limits.py。
 一律用 tempfile 建暫存工作區，絕不碰使用者的真實檔案；不執行任何網路或
@@ -145,7 +145,7 @@ class PermissionLevelTest(_TmpDirMixin, unittest.TestCase):
         ws = self.ws(permission="workspace-write")
         names = {spec.name for spec in available_tools(ws)}
         self.assertEqual(names, set(TOOLS.keys()))
-        self.assertEqual(len(names), 8)
+        self.assertEqual(len(names), 9)
 
     def test_read_only_execute_rejects_write_file(self):
         ctx = self.ctx(permission="read-only")

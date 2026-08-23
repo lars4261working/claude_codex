@@ -404,6 +404,61 @@ class MicrocompactTest(unittest.TestCase):
             base.tearDown()
 
 
+class ImageToolTest(LoopTestBase):
+    """Qwen 自己叫本機生圖（R-I2）。用假的 mflux 執行檔，不畫任何圖。"""
+
+    def _fake_env(self):
+        import textwrap
+        root = Path(self.tmp.name) / "imgenv"
+        binary = root / ".venv" / "bin" / "mflux-generate-qwen"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/bash\n" + textwrap.dedent("""
+            while [[ $# -gt 0 ]]; do
+              [[ "$1" == "--output" ]] && OUT="$2"
+              shift
+            done
+            printf 'fake' > "$OUT"
+        """), encoding="utf-8")
+        binary.chmod(0o755)
+        return {"image_root": str(root), "image_model": "m",
+                "image_lora": "l", "image_steps": 8, "image_text_steps": 16,
+                "image_width": 64, "image_height": 64, "image_timeout": 60}
+
+    SCRIPT = [turn(tool_calls=[("generate_image", {"prompt": "一隻橘貓"})]),
+              turn(text="畫好了，要調整嗎？")]
+
+    def test_generated_file_is_emitted_as_an_image_event(self):
+        result = self.run_loop(self.SCRIPT, image_config=self._fake_env())
+        images = [payload for kind, payload in self.events if kind == "image"]
+        self.assertEqual(len(images), 1, self.events)
+        self.assertTrue(Path(images[0]).is_file())
+        self.assertEqual(result.text, "畫好了，要調整嗎？")
+
+    def test_the_model_is_told_not_to_describe_the_picture_again(self):
+        """使用者已經看到圖了，再用文字描述一次是廢話。"""
+        result = self.run_loop(self.SCRIPT, image_config=self._fake_env())
+        results = [m.get("content") or "" for m in result.messages
+                   if m.get("role") == "tool"]
+        self.assertTrue(any("已經看到這張圖" in c for c in results), results)
+
+    def test_without_configuration_it_says_what_to_do_instead(self):
+        result = self.run_loop(self.SCRIPT)      # image_config 預設是空的
+        results = [m.get("content") or "" for m in result.messages
+                   if m.get("role") == "tool"]
+        self.assertTrue(any("/image" in c or "codex" in c for c in results), results)
+        images = [payload for kind, payload in self.events if kind == "image"]
+        self.assertEqual(images, [])
+
+    def test_the_subagent_never_gets_the_image_tool(self):
+        """子代理只該找事實，不該花兩分鐘畫圖。"""
+        script = [turn(tool_calls=[("explore", {"task": "查一下"})]),
+                  turn(text="筆記"),
+                  turn(text="收尾")]
+        self.run_loop(script, image_config=self._fake_env())
+        names = {t["function"]["name"] for t in self.request(1)["tools"]}
+        self.assertNotIn("generate_image", names)
+
+
 class ExploreAgentTest(LoopTestBase):
     """把「去把 X 讀清楚」交給唯讀子代理，回來的只有筆記（R-H22）。
 

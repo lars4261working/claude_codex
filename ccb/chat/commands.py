@@ -283,6 +283,11 @@ def _cmd_tools(ctl, arg):
     ctl.notify_many(ctl.tool_layer_lines())
 
 
+def _cmd_image(ctl, arg):
+    """本機生圖。文字／海報類會自動換成 16 步不掛 LoRA（見 imagegen 模組說明）。"""
+    ctl.generate_image(arg.strip())
+
+
 def _cmd_unload(ctl, arg):
     """卸載本機模型釋放記憶體。要跑別的 MLX 工作（生圖等）時用。"""
     ctl.unload_qwen()
@@ -353,6 +358,8 @@ COMMANDS: tuple[Command, ...] = (
             ("/retry",)),
     Command("/rewind", "做事", "撤回上一輪，問題放回輸入框", _cmd_rewind, "",
             ("/undo",)),
+    Command("/image", "做事", "本機生圖（Qwen-Image，約兩分鐘）", _cmd_image,
+            "<描述>", ("/img",)),
     Command("/stop", "做事", "停止進行中的回覆", _cmd_stop),
     Command("/new", "做事", "開一個新對話（沿用目前的 AI）", _cmd_new, "",
             ("/clear", "/reset")),

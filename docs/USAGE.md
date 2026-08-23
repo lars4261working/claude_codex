@@ -348,6 +348,8 @@ ccb tui（↑↓ 選，Enter 確定，Esc 直接開始）
 - 費用是 Claude CLI 回報的 API 等值估計（Max plan 為訂閱制，僅供參考）；Codex 不提供。
 
 生圖在終端無法內嵌，會以 `🖼 圖片：<路徑>` 呈現，按 `Ctrl+O` 開圖。
+生圖有兩條路：`/image <描述>` 直接用本機 Qwen-Image（約兩分鐘），或讓
+自動路由判給 Qwen 由它自己叫 `generate_image` 工具。
 skill 選單只在 `/claude` 或 `/codex` 模式有內容（auto 模式請先切到後端）。
 滑鼠**預設開啟**：滾輪捲動、**拖曳選取放開就複製**、點一下展開那一段思考。
 框選是 ccb 自己做的（終端機原生的框選在滑鼠回報開著時本來就會失效），
@@ -417,6 +419,7 @@ skill 選單只在 `/claude` 或 `/codex` 模式有內容（auto 模式請先切
 | `/route` | | | 自動模式的路由表（為什麼沒選到 Qwen） |
 | `/prompt` | `[名稱\|off]` | | 切換 AI 的取向（自訂提示詞設定檔） |
 | `/bias` | `[取向]` | | 自動路由取向：balanced/local/quality/fast |
+| `/image` | `<描述>` | `/img` | 本機生圖（Qwen-Image，約兩分鐘） |
 | `/mouse` | | | 切換滑鼠（預設開：滾輪＋拖曳複製＋點開思考） |
 
 #### 其他
@@ -808,6 +811,14 @@ ccb --version / --help
   "qwen_compact_notes": true,     // 清掉較早的工具結果前，先濃縮成筆記
   "qwen_explore": true,           // 允許派唯讀子代理去查（只有筆記會回到上下文）
   "qwen_explore_iterations": 6,   // 子代理自己的輪數上限
+
+  // 本機生圖（mflux + MLX，Qwen-Image-2512）
+  "image_root": "/Users/你/Desktop/qwen_2512",  // 設成空字串 = 關掉這個功能
+  "image_steps": 8,               // 一般圖像（掛 Lightning LoRA）
+  "image_text_steps": 16,         // 文字／海報：16 步且**不掛 LoRA**
+  "image_width": 1328,
+  "image_height": 1328,
+  "image_unload_qwen": true,      // /image 之前先卸載 LLM，把記憶體頻寬讓出來
   "qwen_history_chars": 240000,
 
   // 本機 Qwen 的工具層 / harness（ccb/agent/）
@@ -931,6 +942,21 @@ Codex、其他→Claude 預設），所以自動模式永遠不會用到本機�
 自動恢復成這個對話上次用的後端，不會悄悄退回自動模式。想確認現在的路由表
 會不會選到 Qwen，用 `/route` 看（沒有任何類別會到 Qwen 時它會主動提醒）；
 想直接用 Qwen，`/qwen` 手動切換，切換當下就會記住。
+
+**Q：怎麼用本機生圖？**
+`/image 一隻橘貓坐在木窗台上，午後逆光，淺景深，寫實攝影`。1328×1328 一張約
+兩分鐘，中途可以 `/stop`。完成後以 `🖼 圖片：<路徑>` 呈現，`Ctrl+O` 開圖。
+
+**圖上要出現字就用「」框起來**，例如
+`/image 木質招牌，毛筆寫著「靜心茶寮」，午後陽光斜射，淺景深`。偵測到文字類
+會自動改用 16 步不掛 LoRA 的設定（筆畫才不會糊），所以會慢一點（約 3 分 52 秒）。
+
+**prompt 沒交代的版面元素，模型會自己編，而它自己加的裝飾性文字幾乎必為亂碼。**
+要嘛把每一段文字都寫清楚，要嘛明講背景留白——這是實測結論，不是理論。
+
+自動模式下講「畫一張…」也會走本機（Qwen 自己叫 `generate_image` 工具）。
+想用 Codex 的 imagegen 就先 `/codex`。生圖前 ccb 會自動卸載本機 LLM——兩顆 MLX
+一起跑會互搶記憶體頻寬（實測慢 61%），不想要就 `image_unload_qwen: false`。
 
 **Q：問題比較大的時候，Qwen 好像讀到後面就忘了前面？**
 先講最有效的一招：**要看很多檔案才答得出來的問題，它可以派 `explore` 子代理**

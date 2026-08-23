@@ -43,6 +43,7 @@ from ..agent.client import ClientError, MlxClient
 from ..agent.loop import LoopConfig, run_agent_loop
 from ..agent.sandbox import Workspace
 from ..agent.tools import available_tools
+from .. import imagegen
 from ..config import CODEX_GENERATED_IMAGES_DIR
 from ..launcher import find_claude, find_codex
 
@@ -622,6 +623,7 @@ class QwenBackend:
     def run(self, prompt: str, model: str | None, session_id: str | None,
             cwd, options: dict, on_event) -> dict:
         cfg = options.get("qwen") or {}
+        image_cfg = options.get("image") or {}
         activities: list[str] = []
 
         def emit(kind: str, payload: str) -> None:
@@ -667,6 +669,11 @@ class QwenBackend:
                  if tools_on else [])
         if not _cfg_bool(cfg.get("qwen_explore"), True):
             specs = [spec for spec in specs if spec.name != "explore"]
+        # 沒設定、或環境根本不在了，就不要把工具端出去——端一個一定失敗的工具
+        # 給模型，它會花好幾輪去試，然後才發現做不到。
+        if not imagegen.find_runner(image_cfg.get("image_root") or ""):
+            specs = [spec for spec in specs if spec.name != "generate_image"]
+            image_cfg = {}
         if specs:
             activity(f"工具層啟用（{workspace.permission}）："
                      + "、".join(spec.name for spec in specs))
@@ -733,6 +740,7 @@ class QwenBackend:
             compact_notes=_cfg_bool(cfg.get("qwen_compact_notes"), True),
             explore_iterations=_cfg_int(cfg.get("qwen_explore_iterations"),
                                         agent_limits.EXPLORE_MAX_ITERATIONS, 1, 20),
+            image_config=dict(image_cfg),
         )
 
         # ---------------------------------------------------- 跑迴圈

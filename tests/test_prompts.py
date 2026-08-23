@@ -263,11 +263,11 @@ class RouteBiasTest(unittest.TestCase):
         self.project = _project()
         self.project.update_config({"router_backend": "keyword"})
 
-    def test_local_bias_sends_everything_to_qwen_except_images(self):
+    def test_local_bias_sends_everything_to_qwen_including_images(self):
         self.project.update_config({"route_bias": "local"})
         self.assertEqual(classify(self.project, "重構這個函式")["backend"], "qwen")
-        # 生圖本機做不到，這一類不能被搶走
-        self.assertEqual(classify(self.project, "畫一張海報")["backend"], "codex")
+        # 有了本機 Qwen-Image，生圖也不必離開這台電腦
+        self.assertEqual(classify(self.project, "畫一張海報")["backend"], "qwen")
 
     def test_quality_and_fast_swap_models_not_backends(self):
         self.project.update_config({"route_bias": "quality"})

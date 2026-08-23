@@ -138,6 +138,25 @@ DEFAULTS = {
     # 但本機跑起來真正的瓶頸是記憶體與速度，所以取一個保守值。
     "context_window_tokens": 120000,
 
+    # 本機生圖（mflux + MLX 跑 Qwen-Image-2512）--------------------------
+    # 安裝與實測資料在 image_root 的 README.md。1328×1328 一張約 2 分 07 秒、
+    # 峰值記憶體 39.3 GB。設 image_root 為空字串就等於關掉這個功能。
+    "image_root": str(HOME / "Desktop" / "qwen_2512"),
+    "image_model": "mlx-community/Qwen-Image-2512-8bit",
+    # Lightning LoRA：8 步就出圖。掛它就一定要 --no-bake-lora 與 --guidance 1.0，
+    # 兩個旗標在 imagegen.build_command() 裡是綁在一起的，理由見那個模組的說明。
+    "image_lora": ("lightx2v/Qwen-Image-2512-Lightning:"
+                   "Qwen-Image-2512-Lightning-8steps-V1.0-bf16.safetensors"),
+    "image_steps": 8,
+    # 文字／海報類：8 步的筆畫會糊。實測 16 步**不掛 LoRA** 已與 20 步同級。
+    "image_text_steps": 16,
+    "image_width": 1328,
+    "image_height": 1328,
+    "image_timeout": 1800,
+    # 生圖前先卸載本機 LLM。兩顆 MLX 同時載入是 50+39 GB，塞得下但會互搶記憶體
+    # 頻寬（實測慢 61%）。只影響快慢不影響結果，但預設還是讓路。
+    "image_unload_qwen": True,
+
     # ccb tui ---------------------------------------------------------
     # 滑鼠捕捉。預設 true——滾輪可捲動，收合起來的思考可以點一下展開。
     # 代價是終端機的左鍵被程式吃掉，無法直接框選複製；要複製用 /copy
@@ -166,7 +185,7 @@ DEFAULTS = {
 
     # 整體取向。套在路由結果之上：
     #   "balanced" 照 routes 表（預設）
-    #   "local"    盡量用本機 Qwen（生圖除外，本機沒有這個能力）
+    #   "local"    盡量用本機 Qwen（含生圖——本機有 Qwen-Image 了）
     #   "quality"  維持路由的後端，但一律用該後端最強的模型
     #   "fast"     維持路由的後端，但一律用最快最省的模型
     "route_bias": "balanced",
@@ -178,7 +197,9 @@ DEFAULTS = {
     # 想新增類別直接加一個 key 就好，分類提示詞與關鍵字表都會自動跟上。
     "routes": {
         "image": {
-            "backend": "codex", "model": "",
+            # 本機的 Qwen-Image-2512 就會生圖了（`generate_image` 工具），
+            # 對話不必離開這台電腦。要 Codex 的 imagegen 就手動 /codex。
+            "backend": "qwen", "model": "",
             "description": "要生成或編輯圖片、海報、插圖、logo 等點陣圖",
             "keywords": ["生圖", "生成圖", "畫一", "畫張", "畫個", "海報", "圖片",
                          "插圖", "logo", "poster", "image", "picture", "圖示",

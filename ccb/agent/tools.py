@@ -60,6 +60,9 @@ class ToolContext:
     # 探索子代理的入口，由 loop 注入（工具層不該知道迴圈長什麼樣子）。
     # 子代理自己的 ctx 一定要是 None——不然它會再派一個子代理，無限往下。
     explore: Callable[[str, str], str] | None = None
+    # 本機生圖的入口，同樣由 loop 注入。子代理不會有（它只該找事實，不該花
+    # 兩分鐘畫圖），所以它的 ctx 這一格是 None。
+    image: Callable[[str, str], str] | None = None
 
 
 @dataclass(frozen=True)
@@ -427,6 +430,16 @@ def _do_explore(ctx: ToolContext, args: dict) -> str:
     return ctx.explore(task, _arg(args, "focus").strip())
 
 
+def _do_generate_image(ctx: ToolContext, args: dict) -> str:
+    prompt = _arg(args, "prompt").strip()
+    if not prompt:
+        raise ToolError("generate_image 需要 prompt：要畫什麼")
+    if ctx.image is None:
+        raise ToolError("這個回合不能生圖。請告訴使用者可以自己打 "
+                        "`/image <描述>`，或切到 /codex 用它的 imagegen")
+    return ctx.image(prompt, _arg(args, "text_mode"))
+
+
 TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="read_file",
@@ -574,6 +587,33 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         },
         need=NEED_READ, handler=_do_explore,
         summary=lambda a: f"explore {_short(a.get('task', ''), 60)}",
+    ),
+    ToolSpec(
+        name="generate_image",
+        description=(
+            "用本機的 Qwen-Image 生一張圖，存檔後直接顯示給使用者。"
+            "**一張要花約兩分鐘**，所以只有在使用者確實要一張圖時才呼叫，"
+            "不要為了示範或補充說明而生圖。"
+            "prompt 要具體：畫面主體、構圖、光線、風格、材質都寫出來。"
+            "**畫面裡沒交代的文字元素，模型會自己編，而且幾乎必為亂碼**——"
+            "所以要嘛把每一段文字都用「」寫清楚，要嘛明講背景留白。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string",
+                           "description": "要畫的內容，越具體越好；圖上要出現的"
+                                          "字用「」框起來"},
+                "text_mode": {"type": "boolean",
+                              "description": "畫面裡有指定文字時設 true（會用比較"
+                                             "慢但筆畫清楚的設定）。留空會自動判斷"},
+            },
+            "required": ["prompt"],
+        },
+        # 用 NEED_WRITE 當閘門：它會落檔、吃掉 39 GB、跑兩分鐘。read-only
+        # 的意思是「你只能看」，那就不該包含這種有實體代價的動作。
+        need=NEED_WRITE, handler=_do_generate_image,
+        summary=lambda a: f"generate_image {_short(a.get('prompt', ''), 60)}",
     ),
     ToolSpec(
         name="run_bash",

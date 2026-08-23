@@ -18,6 +18,7 @@ import json
 import time
 from dataclasses import dataclass, field
 
+from .. import imagegen
 from . import limits, prompt as prompt_mod
 from .client import ClientError, MlxClient, StreamResult, ToolCall
 from .sandbox import Workspace
@@ -102,6 +103,8 @@ class LoopConfig:
     # 子代理自己一定要是 False，不然它會再派一個子代理，無限往下（R-H22）
     allow_explore: bool = True
     explore_iterations: int = limits.EXPLORE_MAX_ITERATIONS
+    # 本機生圖的設定；空字典 = 這個回合不能生圖（子代理永遠是空的）
+    image_config: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -319,8 +322,32 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                     "請換一個更具體的問題，或自己用 search_text 查。")
         return limits.clip(text, limits.EXPLORE_RESULT_MAX_CHARS)
 
+    def run_image(prompt: str, text_mode: str) -> str:
+        """本機生圖（R-I2）。生完直接發 image 事件，UI 就會把圖顯示出來。
+
+        **這裡不自動卸載 LLM**——`/image` 那條路會（`controller._image_turn`），
+        但這裡是模型在回合中途自己叫的，把正在跑這個回合的模型卸掉，
+        回合當場就死了。兩顆一起跑只是慢，不是壞。
+        """
+        if not config.image_config:
+            return ("錯誤：這個專案沒有設定本機生圖。請告訴使用者去設定 "
+                    "image_root，或改用 /codex 的 imagegen。")
+        mode = {"true": True, "false": False}.get(str(text_mode).strip().lower())
+        note("本機生圖中——約兩分鐘，期間不會有別的動作")
+        path, error = imagegen.generate(
+            config.image_config, prompt, text_mode=mode,
+            on_activity=note, should_stop=is_stopped)
+        if error or path is None:
+            return f"錯誤：{error or '生圖沒有產生檔案'}"
+        emit("image", str(path))
+        return (f"已生成並顯示給使用者：{path.name}。"
+                f"**使用者已經看到這張圖了**，不要再用文字描述它畫了什麼，"
+                f"直接問他要不要調整就好。")
+
     if config.allow_explore:
         ctx.explore = run_explore
+    if config.image_config:
+        ctx.image = run_image
 
     def summarise_cleared(chunks: list[str]) -> str:
         """把要被清掉的工具結果濃縮成一段筆記（R-H21）。

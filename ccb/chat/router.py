@@ -148,8 +148,9 @@ def apply_bias(project: Project, backend: str, model: str,
     if bias in ("", "balanced"):
         return backend, model, ""
     if bias == "local":
-        # 生圖本機做不到，這一類不能被搶走
-        if category == "image" or backend == "qwen":
+        # 以前這裡把 image 類排除，理由是「生圖本機做不到」。有 Qwen-Image 之後
+        # 那句話不成立了，所以排除拿掉——local 的意思就是盡量留在這台電腦上。
+        if backend == "qwen":
             return backend, model, ""
         return "qwen", "", "取向 local → 改用本機 Qwen"
     if bias in ("quality", "fast"):
