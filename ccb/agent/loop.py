@@ -345,7 +345,9 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                     f"剩下的請自己判斷，並在回答裡說明你的假設。")
         ask_calls += 1
         picks = [o.strip() for o in (options or "").split("|") if o.strip()]
-        note(f"等使用者回答：{question}")
+        # 問題本文由前端的提問卡片顯示，這裡只留一個「在等」的記號——
+        # 整段問題貼進活動列會跟卡片重複，而且會被截斷成半句
+        note("等你回答…")
         try:
             answer = config.ask(question, picks[:limits.ASK_MAX_OPTIONS],
                                 config.ask_timeout)

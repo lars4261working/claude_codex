@@ -25,7 +25,7 @@ from . import commands as commands_mod
 from .controller import TuiController
 from .inputbuffer import InputBuffer
 from .tuiview import (IMAGE_HIT_PREFIX, build_lines_with_hits, col_slice,
-                      display_width)
+                      display_width, wrap_text)
 
 _STYLE_ATTR = {}
 
@@ -300,7 +300,8 @@ class _View:
         self._draw_hint(snap, hint_y, cols)
         if self.overlay:
             self._draw_overlay(rows, cols)
-        else:
+        # 提問浮層可以邊看邊打字，所以游標要留在輸入框（其他浮層是模態的）
+        if not self.overlay or self.overlay.get("kind") == "ask":
             try:
                 stdscr.move(in_y0 + (cur_row - in_start), 2 + cur_col)
             except curses.error:
@@ -447,11 +448,15 @@ class _View:
                   "conv": "對話（↑↓，Enter 開啟，d 刪除，Esc 取消）",
                   "info": "說明（任意鍵關閉）",
                   "startup": "ccb tui（↑↓ 選，Enter 確定，Esc 直接開始）",
+                  "ask": "模型想問你（↑↓ 選 · Enter 確定 · 或直接打字回答）",
                   "settings": ("設定（↑↓ 選，Enter 切換下一個值，Esc "
                                + ("回上一頁）" if self.from_startup else "關閉）"))}
         items = ov["items"]
         head = ov.get("head") or []          # 選項上方的環境摘要（啟動畫面用）
         box_w = min(cols - 4, 78)
+        if ov["kind"] == "ask":
+            # 問題本文放在選項上方，寬度要等到這裡才知道，所以在畫的時候才折行
+            head = wrap_text(str(ov.get("question") or ""), box_w - 2)[:6]
         box_h = min(rows - 4, max(3, len(items) + len(head) + (3 if head else 2)))
         y0 = (rows - box_h) // 2
         x0 = (cols - box_w) // 2
@@ -875,6 +880,7 @@ class _View:
                 self.overlay = {"kind": "ask", "sel": 0, "scroll": 0,
                                 "question": str(data.get("question") or ""),
                                 "items": options + ["（自己打字回答）"]}
+                self.inp.clear()
             elif kind == "ask_done":
                 if self.overlay and self.overlay.get("kind") == "ask":
                     self.overlay = None
@@ -938,6 +944,13 @@ class _View:
             self._back_to_startup()
             self.dirty.set()
             return
+        if ov["kind"] == "ask":
+            # 提問浮層是**選項的快捷方式**，不是模態視窗：卡片自己不處理的按鍵
+            # 一律照常進輸入框。不放行的話使用者會發現打字整個被吃掉。
+            if not self._ask_key(key):
+                self._handle_key(key)
+            self.dirty.set()
+            return          # 一定要 return——底下那段也認 ↑↓，會再動一次游標
         n = len(ov["items"])
         if key in (curses.KEY_UP,) or key == "\x10":
             ov["sel"] = (ov["sel"] - 1) % n
@@ -951,6 +964,25 @@ class _View:
         elif key in ("d", "D", curses.KEY_DC) and ov["kind"] == "conv":
             self._overlay_delete()
         self.dirty.set()
+
+    def _ask_key(self, key) -> bool:
+        """提問浮層自己處理的按鍵；其餘回 False 交還給輸入框。"""
+        ov = self.overlay
+        if key in (curses.KEY_UP, curses.KEY_DOWN):
+            step = -1 if key == curses.KEY_UP else 1
+            ov["sel"] = (ov["sel"] + step) % len(ov["items"])
+            return True
+        if key in ("\r", "\n", curses.KEY_ENTER):
+            # 已經打了字就送那段字；沒打字才算「選了游標上那一項」
+            if self.inp.text.strip():
+                return False
+            self._overlay_select()
+            return True
+        if key == "\x1b":                 # Esc：收起卡片，但問題還在等
+            self.overlay = None
+            self.ctl.notify("卡片收起來了，直接打字回答就好")
+            return True
+        return False
 
     def _overlay_select(self) -> None:
         ov = self.overlay

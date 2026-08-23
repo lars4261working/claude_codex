@@ -4,6 +4,7 @@ _View 的補全方法只碰 self.inp 與 self.ctl，所以可以用 __new__ 借�
 比起用 pty 抓 curses 畫格穩定太多（畫格會因為最小重繪而抓不到變化）。
 """
 
+import curses
 import sys
 import tempfile
 import threading
@@ -497,6 +498,62 @@ class ImageOpenTest(unittest.TestCase):
             self.assertIsNone(tui_mod.image_opener())
         finally:
             tui_mod.platform.system, tui_mod.shutil.which = real_system, real_which
+
+
+class AskOverlayTest(unittest.TestCase):
+    """提問卡片是**選項的快捷方式**，不是模態視窗（R-H25）。
+
+    第一版把它做成一般浮層，結果 `_handle_overlay_key` 只認 ↑↓/Enter/Esc，
+    其他按鍵全被吃掉——使用者回報「我打字會一直被截斷」。
+    """
+
+    def setUp(self):
+        self.view = _make_view()
+        self.view.dirty = threading.Event()
+        self.view.inp = InputBuffer()
+        self.view.pasting = False
+        self.view.from_startup = False
+        self.view.overlay = {"kind": "ask", "sel": 0, "scroll": 0,
+                             "question": "要改成哪個字？",
+                             "items": ["Studio", "Channel", "（自己打字回答）"]}
+        self.answers = []
+        self.view.ctl.answer_question = lambda t: self.answers.append(t) or True
+
+    def test_typing_goes_into_the_input_box(self):
+        for ch in "自己的答案":
+            self.view._handle_overlay_key(ch)
+        self.assertEqual(self.view.inp.text, "自己的答案")
+        self.assertIsNotNone(self.view.overlay, "打字不該把卡片關掉")
+
+    def test_arrows_move_the_selection(self):
+        self.view._handle_overlay_key(curses.KEY_DOWN)
+        self.assertEqual(self.view.overlay["sel"], 1)
+        self.view._handle_overlay_key(curses.KEY_UP)
+        self.assertEqual(self.view.overlay["sel"], 0)
+
+    def test_enter_with_an_empty_box_picks_the_highlighted_option(self):
+        self.view._handle_overlay_key(curses.KEY_DOWN)
+        self.view._handle_overlay_key("\r")
+        self.assertEqual(self.answers, ["Channel"])
+        self.assertIsNone(self.view.overlay)
+
+    def test_enter_with_typed_text_sends_that_text(self):
+        """打了字就送那段字，不要突然變成「選了游標上那一項」。"""
+        self.view.inp.set("我要別的")
+        self.view._handle_overlay_key("\r")
+        self.assertEqual(self.answers, ["我要別的"])
+
+    def test_the_last_option_just_closes_the_card(self):
+        self.view.overlay["sel"] = 2
+        self.view._handle_overlay_key("\r")
+        self.assertEqual(self.answers, [], "「自己打字」不是一個答案")
+        self.assertIsNone(self.view.overlay)
+
+    def test_escape_hides_the_card_without_answering(self):
+        self.view._handle_overlay_key("\x1b")
+        self.assertIsNone(self.view.overlay)
+        self.assertEqual(self.answers, [])
+        self.assertTrue(any("打字" in n for n in self.view.ctl.notices))
 
 
 if __name__ == "__main__":
