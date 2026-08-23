@@ -6,8 +6,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ccb.chat.tuiview import (build_lines, build_lines_with_hits, char_width,
-                             col_slice, display_width, thinking_key, wrap_text)
+from ccb.chat.tuiview import (IMAGE_HIT_PREFIX, build_lines,
+                             build_lines_with_hits, char_width, col_slice,
+                             display_width, thinking_key, wrap_text)
 
 
 class WidthTest(unittest.TestCase):
@@ -287,6 +288,44 @@ class ColSliceTest(unittest.TestCase):
     def test_out_of_range_gives_empty(self):
         self.assertEqual(col_slice("abc", 10, 20)[0], "")
         self.assertEqual(col_slice("", 0, 5)[0], "")
+
+
+class ImageLineTest(unittest.TestCase):
+    """終端機嵌不了圖，那一行是使用者唯一的入口——一定要講清楚怎麼打開。
+
+    實際回報：「他圖片放在哪裡 我要怎麼看」。
+    """
+
+    def _snap(self, mouse):
+        return {"messages": [{"role": "assistant", "backend": "qwen", "ts": 5.0,
+                              "text": "畫好了", "images": ["abc/cat.png"]}],
+                "expand_thinking": False, "mouse": mouse}
+
+    def _line(self, mouse):
+        lines, hits = build_lines_with_hits(self._snap(mouse), 80)
+        for (text, _), hit in zip(lines, hits):
+            if "🖼" in text:
+                return text.strip(), hit
+        return None, None
+
+    def test_image_line_is_clickable(self):
+        text, hit = self._line(True)
+        self.assertEqual(hit, IMAGE_HIT_PREFIX + "abc/cat.png")
+        self.assertIn("點一下開啟", text)
+
+    def test_without_mouse_it_points_at_ctrl_o(self):
+        """提示永遠要是當下真的做得到的那一個。"""
+        text, _ = self._line(False)
+        self.assertIn("Ctrl+O", text)
+        self.assertNotIn("點一下", text)
+
+    def test_parts_format_is_clickable_too(self):
+        snap = {"messages": [{"role": "assistant", "backend": "qwen", "ts": 5.0,
+                              "parts": [{"t": "img", "v": "abc/cat.png"}]}],
+                "expand_thinking": False, "mouse": True}
+        lines, hits = build_lines_with_hits(snap, 80)
+        found = [h for (t, _), h in zip(lines, hits) if "🖼" in t]
+        self.assertEqual(found, [IMAGE_HIT_PREFIX + "abc/cat.png"])
 
 
 if __name__ == "__main__":

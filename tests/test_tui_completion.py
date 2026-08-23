@@ -457,5 +457,47 @@ class ClickAndSelectTest(unittest.TestCase):
         self.assertEqual(_View._row_span(8, bounds, 40), (None, None))
 
 
+class ImageOpenTest(unittest.TestCase):
+    """Ctrl+O 與點擊圖片列都走同一個開圖路徑。"""
+
+    def setUp(self):
+        self.view = _make_view()
+        self.view.overlay = None
+        self.view.dirty = threading.Event()
+        self.view._hits = {4: "img:abc/cat.png", 5: "5.000000#0"}
+        self.view._press = None
+        self.view._sel = None
+        self.view._dragging = False
+        self.opened = []
+        self.view._open_image = self.opened.append
+
+    def test_clicking_an_image_line_opens_it(self):
+        self.view._on_mouse(_PRESS, 2, 4)
+        self.view._on_mouse(_RELEASE, 2, 4)
+        self.assertEqual(self.opened, ["abc/cat.png"])
+        self.assertEqual(self.view.ctl.expanded_thinking, set(),
+                         "圖片列不該被當成思考區塊")
+
+    def test_clicking_a_thinking_line_still_toggles(self):
+        self.view._on_mouse(_PRESS, 2, 5)
+        self.view._on_mouse(_RELEASE, 2, 5)
+        self.assertEqual(self.opened, [])
+        self.assertEqual(self.view.ctl.expanded_thinking, {"5.000000#0"})
+
+    def test_opener_is_picked_per_platform(self):
+        """原本寫死 xdg-open——macOS 上根本不存在，Ctrl+O 一路都是失敗的。"""
+        real_system, real_which = tui_mod.platform.system, tui_mod.shutil.which
+        try:
+            tui_mod.platform.system = lambda: "Darwin"
+            tui_mod.shutil.which = lambda name: f"/usr/bin/{name}"
+            self.assertEqual(tui_mod.image_opener(), ["open"])
+            tui_mod.platform.system = lambda: "Linux"
+            self.assertEqual(tui_mod.image_opener(), ["xdg-open"])
+            tui_mod.shutil.which = lambda name: None
+            self.assertIsNone(tui_mod.image_opener())
+        finally:
+            tui_mod.platform.system, tui_mod.shutil.which = real_system, real_which
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import curses
 import locale
+import platform
+import shutil
 import subprocess
 import threading
 import time
@@ -22,7 +24,8 @@ from ..config import Project
 from . import commands as commands_mod
 from .controller import TuiController
 from .inputbuffer import InputBuffer
-from .tuiview import build_lines_with_hits, col_slice, display_width
+from .tuiview import (IMAGE_HIT_PREFIX, build_lines_with_hits, col_slice,
+                      display_width)
 
 _STYLE_ATTR = {}
 
@@ -95,6 +98,21 @@ def set_bracketed_paste(enabled: bool) -> None:
     當成真正的換行。
     """
     _write_term("\x1b[?2004h" if enabled else "\x1b[?2004l")
+
+
+def image_opener() -> list[str] | None:
+    """開圖用的系統指令；找不到就回 None。
+
+    原本這裡寫死 `xdg-open`——那是 Linux 的東西，**macOS 上根本不存在**，
+    所以 Ctrl+O 一路都是失敗的。而且 `FileNotFoundError` 是 `OSError` 的子類，
+    被同一個 except 吞掉，畫面上只剩一句「無法開啟」，看不出是指令不對。
+    """
+    if platform.system() == "Darwin" and shutil.which("open"):
+        return ["open"]
+    for cmd in (["xdg-open"], ["gio", "open"]):
+        if shutil.which(cmd[0]):
+            return cmd
+    return None
 
 
 def set_mouse_reporting(enabled: bool) -> None:
@@ -667,9 +685,13 @@ class _View:
         額外行為，那會讓誤觸變成破壞性操作。
         """
         target = self._hits.get(row)
-        if target:
+        if not target:
+            return
+        if target.startswith(IMAGE_HIT_PREFIX):
+            self._open_image(target[len(IMAGE_HIT_PREFIX):])
+        else:
             self.ctl.toggle_thinking_block(target)
-            self.dirty.set()
+        self.dirty.set()
 
     def _sel_bounds(self):
         """把兩端正規化成 (起, 迄)，迄的欄位是**開區間**（含游標所在那一格）。"""
@@ -986,13 +1008,22 @@ class _View:
             self.ctl.notices.append("目前沒有可開啟的圖片")
             self.dirty.set()
             return
+        self._open_image(rel)
+
+    def _open_image(self, rel: str) -> None:
         path = self.ctl.image_abspath(rel)
+        opener = image_opener()
+        if opener is None:
+            # 開不了至少要讓人拿得到路徑，不然圖等於不存在
+            self.ctl.notices.append(f"這台機器沒有開圖指令，檔案在：{path}")
+            self.dirty.set()
+            return
         try:
-            subprocess.Popen(["xdg-open", str(path)],
+            subprocess.Popen(opener + [str(path)],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self.ctl.notices.append(f"已開啟 {rel}")
-        except OSError:
-            self.ctl.notices.append(f"無法開啟（{path}）")
+        except OSError as exc:
+            self.ctl.notices.append(f"開圖失敗（{exc}）：{path}")
         self.dirty.set()
 
 

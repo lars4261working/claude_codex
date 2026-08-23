@@ -108,6 +108,20 @@ def _is_thinking(value: str) -> bool:
     return value.startswith("💭")
 
 
+# 點擊目標的命名空間：思考區塊用 `ts#序號`，圖片用這個前綴加相對路徑。
+IMAGE_HIT_PREFIX = "img:"
+
+
+def image_line(rel: str, clickable: bool) -> str:
+    """圖片那一行的文字。
+
+    終端機嵌不了圖，所以這一行是使用者**唯一**能拿到圖的入口——一定要講清楚
+    怎麼打開它（實際回報：「他圖片放在哪裡 我要怎麼看」）。
+    """
+    how = "點一下開啟" if clickable else "Ctrl+O 開最新一張"
+    return f"🖼 圖片：{rel}（{how}）"
+
+
 def thinking_key(msg: dict, ordinal: int) -> str:
     """一段思考的識別鍵。
 
@@ -163,7 +177,8 @@ def _render_body(add, msg: dict, expand_thinking: bool = False,
                 line, style = _activity_line(value)
                 add(line, style, indent="  ")
             elif kind == "img":
-                add(f"🖼 圖片：{value}", "img", indent="  ")
+                add(image_line(value, clickable), "img", indent="  ",
+                    hit=IMAGE_HIT_PREFIX + value)
             elif value.strip():
                 add(_tidy(value), "text", indent="  ")
             index += 1
@@ -179,7 +194,8 @@ def _render_body(add, msg: dict, expand_thinking: bool = False,
     if (msg.get("text") or "").strip():
         add(_tidy(msg["text"]), "text", indent="  ")
     for rel in msg.get("images", []):
-        add(f"🖼 圖片：{rel}", "img", indent="  ")
+        add(image_line(rel, clickable), "img", indent="  ",
+            hit=IMAGE_HIT_PREFIX + rel)
 
 
 def _render_thinking(add, block: list[str], *, expand_all: bool, open_: bool,
