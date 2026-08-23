@@ -164,5 +164,39 @@ class ModelFieldTest(unittest.TestCase):
                          "default_model")
 
 
+class ConversationImagePathTest(unittest.TestCase):
+    """ccb 自己印的 `🖼 圖片：<對話 id>/<檔名>` 使用者會直接複製到下一則訊息。"""
+
+    def setUp(self):
+        self.images_dir = Path(tempfile.mkdtemp(prefix="ccb-conv-"))
+        self.cid = "01c6a4df15fe"
+        (self.images_dir / self.cid).mkdir()
+        (self.images_dir / self.cid / "ccb-20260823_175609.png").write_bytes(b"x")
+        self.text = ("可以幫我加上字樣在："
+                     f"{self.cid}/ccb-20260823_175609.png 這張照片上嗎")
+
+    def test_resolved_against_the_images_dir(self):
+        found = find_message_images(self.text, images_dir=self.images_dir)
+        self.assertEqual([p.name for p in found], ["ccb-20260823_175609.png"])
+
+    def test_without_the_images_dir_it_is_not_a_path(self):
+        """沒有基準目錄時它就只是一段字，不能亂猜。"""
+        self.assertEqual(find_message_images(self.text), [])
+
+    def test_a_random_word_with_a_slash_is_not_an_image(self):
+        self.assertEqual(
+            find_message_images("看看 docs/測試清單.png 這個",
+                                images_dir=self.images_dir), [])
+
+
+class HealthCheckTest(unittest.TestCase):
+    """兩個後端的健康回應不一樣，寫死一家的字串會讓另一家永遠啟動不了。"""
+
+    def test_both_status_words_count_as_healthy(self):
+        from ccb.chat.backends import _HEALTHY
+        self.assertIn("ok", _HEALTHY)        # mlx_lm
+        self.assertIn("healthy", _HEALTHY)   # mlx_vlm
+
+
 if __name__ == "__main__":
     unittest.main()

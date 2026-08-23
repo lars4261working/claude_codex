@@ -360,7 +360,17 @@ _IMAGE_PATH = re.compile(
     r"\.(?:png|jpe?g|webp|gif|bmp)", re.IGNORECASE)
 
 
-def find_message_images(text: str, limit: int = 4) -> list[Path]:
+# ccb 自己印出來的圖片行長這樣：`🖼 圖片：<對話 id>/<檔名>.png`。使用者會直接把
+# 那一段複製進下一則訊息（實際發生過），所以要認得這種**對話相對**路徑。
+# 樣式刻意收緊到「一段十六進位 id ／ 一個檔名」，不放寬一般的相對路徑——
+# 那會讓句子裡任何帶斜線的字串都變成候選。
+_CONV_IMAGE = re.compile(
+    r"\b[0-9a-f]{6,}/(?:\\ |[^\s'\"`<>|「」『』（）()，,。；;：:])+"
+    r"\.(?:png|jpe?g|webp|gif|bmp)", re.IGNORECASE)
+
+
+def find_message_images(text: str, limit: int = 4,
+                        images_dir=None) -> list[Path]:
     """從訊息裡撈出**真的存在**的圖片路徑。
 
     使用者要 Qwen 看圖的方式就是把圖拖進終端機——貼進來的是一個路徑
@@ -369,16 +379,31 @@ def find_message_images(text: str, limit: int = 4) -> list[Path]:
     只收存在的檔案：不存在就不是要看的圖，硬送過去只會讓推論層拋例外。
     """
     found: list[Path] = []
-    for match in _IMAGE_PATH.finditer(text or ""):
-        token = match.group(0).replace("\\ ", " ")
+    seen: set[str] = set()
+
+    def take(raw: str, base=None) -> bool:
+        token = raw.replace("\\ ", " ")
+        if token in seen:
+            return False
+        seen.add(token)
         try:
             path = Path(token).expanduser()
+            if base is not None:
+                path = Path(base) / token
         except (OSError, ValueError, RuntimeError):
-            continue
+            return False
         if path.is_file() and path not in found:
             found.append(path)
-            if len(found) >= limit:
-                break
+        return len(found) >= limit
+
+    for match in _IMAGE_PATH.finditer(text or ""):
+        if take(match.group(0)):
+            return found
+    if images_dir:
+        # `<對話 id>/<檔名>` 只有相對於對話的圖片目錄才有意義
+        for match in _CONV_IMAGE.finditer(text or ""):
+            if take(match.group(0), base=images_dir):
+                return found
     return found
 
 
@@ -446,15 +471,34 @@ def _qwen_endpoint(base_url: str) -> tuple[str, int, str]:
     return host, port, parsed.path.rstrip("/")
 
 
+# 兩個推論後端的健康回應不一樣：
+#   mlx_lm   {"status":"ok"}
+#   mlx_vlm  {"status":"healthy","loaded_model":…,"loaded_tool_parser":…}
+_HEALTHY = ("ok", "healthy")
+
+
 def _qwen_health(base_url: str, timeout: float = 1.0) -> bool:
+    """服務起來了沒。
+
+    **不能只看 HTTP 200**：那個埠上可能是別的東西在回話。但也不能寫死某一家的
+    字串——原本判斷 `b'"ok"' in body`，換成 mlx_vlm（回 `"healthy"`）之後這個
+    檢查就永遠不會通過：畫面停在「回覆中…」，server log 全是 /health 沒有一次
+    對話請求，看起來像模型卡死，其實請求根本沒送出去。
+    """
     try:
         host, port, prefix = _qwen_endpoint(base_url)
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
         conn.request("GET", f"{prefix}/health")
         response = conn.getresponse()
-        body = response.read(256)
+        body = response.read(1024)
         conn.close()
-        return response.status == 200 and b'"ok"' in body
+        if response.status != 200:
+            return False
+        try:
+            status = str(json.loads(body.decode("utf-8", "replace")).get("status"))
+        except (ValueError, AttributeError):
+            status = ""
+        return status.lower() in _HEALTHY
     except (BackendError, OSError, http.client.HTTPException, TimeoutError):
         return False
 
@@ -783,7 +827,7 @@ class QwenBackend:
                     and item.get("content")):
                 messages.append({"role": item["role"],
                                  "content": str(item["content"])})
-        images = find_message_images(prompt)
+        images = find_message_images(prompt, images_dir=cfg.get("images_dir"))
         if images and flavor == "mlx_vlm":
             activity("附上圖片給模型看：" + "、".join(p.name for p in images))
         elif images:

@@ -192,6 +192,8 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
             inline = str(backend_options["qwen"].get("qwen_system_prompt") or "").strip()
             backend_options["qwen"]["qwen_system_prompt"] = (
                 profile + ("\n\n" + inline if inline else ""))
+        # 讓 `<對話 id>/<檔名>.png`（ccb 自己印給使用者的那種路徑）解得回實體檔案
+        backend_options["qwen"]["images_dir"] = str(images_dir)
         backend_options["qwen"]["history"] = qwen_history
         backend_options["qwen"]["history_has_other_ai"] = qwen_mixed
     result = backend.run(
