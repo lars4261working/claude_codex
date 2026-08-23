@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .. import imagegen
 from . import limits, prompt as prompt_mod
@@ -33,6 +34,30 @@ MAX_CALLS_PER_ITERATION = 4
 def estimate_chars(messages: list[dict]) -> int:
     # 看圖的訊息 content 是陣列，len() 會回元素個數——一定要先轉成文字
     return sum(len(content_text(m.get("content"))) for m in messages)
+
+
+def _latest_message_images(messages: list[dict]) -> list[Path]:
+    """取最近一則真正附給模型的本機圖片；追問時也能拿到 carry 的圖。"""
+    for message in reversed(messages):
+        if message.get("role") != "user" or not isinstance(message.get("content"), list):
+            continue
+        found: list[Path] = []
+        for part in message["content"]:
+            if not isinstance(part, dict) or part.get("type") != "image_url":
+                continue
+            value = part.get("image_url")
+            url = value.get("url") if isinstance(value, dict) else value
+            if not isinstance(url, str) or url.startswith(("data:", "http://", "https://")):
+                continue
+            try:
+                path = Path(url).expanduser().resolve()
+            except (OSError, ValueError):
+                continue
+            if path.is_file():
+                found.append(path)
+        if found:
+            return found
+    return []
 
 
 def _clear_oldest(messages: list[dict], budget: int, keep_recent: int,
@@ -170,6 +195,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
     # 濃縮筆記要知道這回合在問什麼——同一批工具輸出，為了不同的問題該留的重點不一樣
     question = next((content_text(m.get("content")) for m in reversed(messages)
                      if m.get("role") == "user"), "")
+    source_images = _latest_message_images(messages)
     schema = openai_schema(specs) if specs else None
     ctx = ToolContext(workspace=workspace, bash_timeout=config.bash_timeout,
                       result_max_chars=config.result_max_chars)
@@ -185,6 +211,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
     # truncated：那一次是不是被 max_tokens 砍斷的。續寫要靠這兩個。
     tail = ""
     truncated = False
+    forced_finish = False        # 已經逼過一次收尾了嗎（見牆鐘那段）
 
     def note(text: str) -> None:
         result.activities.append(text)
@@ -356,8 +383,8 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         note(f"使用者回答：{limits.clip(str(answer), 80)}")
         return f"使用者回答：{answer}"
 
-    def run_image(prompt: str, text_mode: str) -> str:
-        """本機生圖（R-I2）。生完直接發 image 事件，UI 就會把圖顯示出來。
+    def run_image(prompt: str, text_mode: str, edit_source: str) -> str:
+        """本機生圖／改圖。生完直接發 image 事件，UI 就會把圖顯示出來。
 
         **這裡不自動卸載 LLM**——`/image` 那條路會（`controller._image_turn`），
         但這裡是模型在回合中途自己叫的，把正在跑這個回合的模型卸掉，
@@ -367,14 +394,28 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             return ("錯誤：這個專案沒有設定本機生圖。請告訴使用者去設定 "
                     "image_root，或改用 /codex 的 imagegen。")
         mode = {"true": True, "false": False}.get(str(text_mode).strip().lower())
-        note("本機生圖中——約兩分鐘，期間不會有別的動作")
-        path, error = imagegen.generate(
-            config.image_config, prompt, text_mode=mode,
-            on_activity=note, should_stop=is_stopped)
+        raw_edit = str(edit_source).strip().lower()
+        use_source = (raw_edit in ("true", "1", "yes", "y", "是", "on")
+                      if raw_edit else bool(source_images))
+        if use_source:
+            if not source_images:
+                return ("錯誤：要求改圖，但這個回合沒有附上可用原圖。"
+                        "請告訴使用者把圖片拖進訊息後重試。")
+            note("本機改圖中——會把原圖交給 Qwen-Image-Edit，期間不會有別的動作")
+            path, error = imagegen.edit(
+                config.image_config, prompt, source_images,
+                on_activity=note, should_stop=is_stopped)
+            verb = "編輯"
+        else:
+            note("本機生圖中——約兩分鐘，期間不會有別的動作")
+            path, error = imagegen.generate(
+                config.image_config, prompt, text_mode=mode,
+                on_activity=note, should_stop=is_stopped)
+            verb = "生成"
         if error or path is None:
             return f"錯誤：{error or '生圖沒有產生檔案'}"
         emit("image", str(path))
-        return (f"已生成並顯示給使用者：{path.name}。"
+        return (f"已{verb}並顯示給使用者：{path.name}。"
                 f"**使用者已經看到這張圖了**，不要再用文字描述它畫了什麼，"
                 f"直接問他要不要調整就好。")
 
@@ -425,8 +466,12 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         if is_stopped():
             result.ok, result.error = False, "已由使用者停止"
             break
-        if time.time() > deadline:
-            note(f"回合已達時間上限 {int(config.turn_timeout)} 秒，停止呼叫工具")
+        # 時間到了要**先給一次收尾機會**，給過了還在跑才硬停。
+        # 沒有輪數上限之後（max_iterations = 0），牆鐘就是唯一會主動叫停的東西，
+        # 它必須做原本「最後一輪」做的事，否則長回合只會拿到一行「提前結束」。
+        overtime = time.time() > deadline
+        if overtime and forced_finish:
+            note(f"回合已達時間上限 {int(config.turn_timeout)} 秒，停止")
             result.text += _forced_note("時間上限")
             break
 
@@ -436,9 +481,14 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
 
         iteration += 1
         result.iterations = iteration
-        last_round = iteration >= config.max_iterations
+        # max_iterations <= 0 代表不限輪數（兩份參考實作的主迴圈都是這樣）。
+        # 真正的煞車是牆鐘、工具額度與使用者的停止鍵，輪數只是最粗的那一道。
+        capped = config.max_iterations > 0
+        last_round = overtime or (capped and iteration >= config.max_iterations)
         if last_round:
-            note(f"已達第 {config.max_iterations} 輪上限，關閉工具要求給出結論")
+            forced_finish = True
+            note("已達時間上限，關閉工具要求給出結論" if overtime else
+                 f"已達第 {config.max_iterations} 輪上限，關閉工具要求給出結論")
 
         try:
             # 最後一輪關掉工具：模型沒有工具可選，只能給出最終答案
@@ -538,7 +588,8 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             tool_calls=result.tool_calls, used_chars=used_chars,
             budget_chars=config.tool_budget_chars,
             consecutive_errors=consecutive_errors,
-            todos=render_todos(ctx.todos))
+            todos=render_todos(ctx.todos),
+            seconds_left=int(deadline - time.time()))
         result.messages[-1]["content"] += "\n\n" + status
 
     # 跑了一堆工具卻一個字都沒回——對使用者來說等同「什麼都沒發生」。

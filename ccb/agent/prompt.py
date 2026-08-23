@@ -198,7 +198,7 @@ def build_system_prompt(root: Path, *, permission: str, allow_network: bool,
 def build_status_bar(*, iteration: int, max_iterations: int, tool_calls: int,
                      used_chars: int, budget_chars: int,
                      consecutive_errors: int = 0,
-                     todos: str = "") -> str:
+                     todos: str = "", seconds_left: int | None = None) -> str:
     """代理狀態列：把「還剩多少額度」這種隱式狀態變成模型看得見的文字。
 
     教材 ch2 的實測結論是這招對小模型 CP 值最高——沒有狀態列時，模型常常
@@ -207,11 +207,19 @@ def build_status_bar(*, iteration: int, max_iterations: int, tool_calls: int,
     因為 Qwen3 的 chat template 會用「最後一則真正的 user 訊息」當界線來清除
     先前的思考內容，插一則假 user 訊息會破壞多步推理的連貫性。
     """
-    remaining = max(0, max_iterations - iteration)
+    capped = max_iterations > 0
+    remaining = max(0, max_iterations - iteration) if capped else 99
     pct = int(used_chars * 100 / budget_chars) if budget_chars else 0
-    line = (f"[代理狀態] 第 {iteration}/{max_iterations} 輪 ‧ "
+    # 不限輪數時「第 3/0 輪」毫無意義，改報真正會叫停的那個數字：剩多少時間
+    where = (f"第 {iteration}/{max_iterations} 輪" if capped
+             else f"第 {iteration} 輪（不限輪數）")
+    line = (f"[代理狀態] {where} ‧ "
             f"本回合已呼叫工具 {tool_calls} 次 ‧ "
             f"工具輸出用量 {pct}%")
+    if not capped and seconds_left is not None:
+        line += f" ‧ 剩餘時間 {max(0, seconds_left // 60)} 分"
+        if seconds_left <= 120:
+            remaining = 1
     if consecutive_errors:
         line += f" ‧ 連續錯誤 {consecutive_errors} 次"
     if todos:

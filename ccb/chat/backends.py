@@ -884,8 +884,10 @@ class QwenBackend:
             "chat_template_kwargs": _chat_template_kwargs(cfg),
         }
         loop_config = LoopConfig(
+            # 下限是 0（不限輪數），不是 1——寫 1 的話 0 會被夾成 1，
+            # 「不限」變成「只跑一輪」
             max_iterations=_cfg_int(cfg.get("qwen_max_iterations"),
-                                    agent_limits.DEFAULT_MAX_ITERATIONS, 1,
+                                    agent_limits.DEFAULT_MAX_ITERATIONS, 0,
                                     agent_limits.MAX_ITERATIONS_CEILING),
             turn_timeout=_cfg_int(cfg.get("qwen_turn_timeout"),
                                   agent_limits.DEFAULT_TURN_TIMEOUT, 10, 7200),

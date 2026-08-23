@@ -149,13 +149,15 @@ class LoopTestBase(unittest.TestCase):
     # -------------------------------------------------- 輔助
 
     def run_loop(self, script, *, permission="workspace-write", tools=True,
-                 stopped=None, **config_kwargs):
+                 stopped=None, messages=None, **config_kwargs):
         _ScriptedHandler.script = script
         workspace = Workspace(self.root, permission=permission)
         specs = available_tools(workspace) if tools else []
         client = MlxClient(self.base, timeout=20)
-        messages = [{"role": "system", "content": "系統"},
-                    {"role": "user", "content": "使用者問題"}]
+        messages = messages or [
+            {"role": "system", "content": "系統"},
+            {"role": "user", "content": "使用者問題"},
+        ]
         config = LoopConfig(**config_kwargs)
         return run_agent_loop(
             client, workspace, messages, specs, config,
@@ -319,6 +321,39 @@ class ConvergenceTest(LoopTestBase):
         self.assertEqual(_ScriptedHandler.requests, [])
 
 
+class UncappedRoundsTest(LoopTestBase):
+    """主迴圈可以不限輪數（兩份參考實作都是這樣），牆鐘接手當煞車。"""
+
+    def test_zero_means_no_round_limit(self):
+        """12 輪就砍掉一個正在進行的任務太粗暴——真正的煞車是時間與額度。"""
+        for i in range(20):
+            (self.root / f"sub{i}").mkdir()   # 要真的存在，不然三輪全錯就熔斷了
+        script = [turn(tool_calls=[("list_dir", {"path": f"sub{i}"})])
+                  for i in range(20)] + [turn(text="做完了")]
+        result = self.run_loop(script, max_iterations=0, turn_timeout=60)
+        self.assertEqual(result.text, "做完了")
+        self.assertGreater(result.iterations, 12, "不該在第 12 輪被切斷")
+        self.assertFalse([a for a in self.activities() if "輪上限" in a])
+
+    def test_the_wall_clock_forces_a_conclusion_first(self):
+        """沒有輪數上限之後，牆鐘要做原本「最後一輪」做的事——先逼出結論。
+
+        不然長回合只會拿到一行「本回合因時間上限提前結束」，等於白跑。
+        """
+        script = [turn(tool_calls=[("list_dir", {"path": "."})], delay=0.25),
+                  turn(text="時間到了，結論是這樣。")]
+        result = self.run_loop(script, max_iterations=0, turn_timeout=0.1)
+        self.assertIn("結論是這樣", result.text)
+        self.assertTrue(any("已達時間上限，關閉工具" in a for a in self.activities()),
+                        self.activities())
+
+    def test_a_number_still_caps(self):
+        script = [turn(tool_calls=[("list_dir", {"path": "."})])] * 5
+        script.append(turn(text="收尾"))
+        result = self.run_loop(script, max_iterations=3)
+        self.assertEqual(result.iterations, 3)
+
+
 class MicrocompactTest(unittest.TestCase):
     """回合內把較早的工具結果清掉。
 
@@ -420,6 +455,16 @@ class ImageToolTest(LoopTestBase):
             printf 'fake' > "$OUT"
         """), encoding="utf-8")
         binary.chmod(0o755)
+        edit_binary = root / ".venv" / "bin" / "mflux-generate-qwen-edit"
+        edit_binary.write_text("#!/bin/bash\n" + textwrap.dedent("""
+            while [[ $# -gt 0 ]]; do
+              [[ "$1" == "--image-paths" ]] && SOURCE="$2"
+              [[ "$1" == "--output" ]] && OUT="$2"
+              shift
+            done
+            printf '%s' "$SOURCE" > "$OUT"
+        """), encoding="utf-8")
+        edit_binary.chmod(0o755)
         return {"image_root": str(root), "image_model": "m",
                 "image_lora": "l", "image_steps": 8, "image_text_steps": 16,
                 "image_width": 64, "image_height": 64, "image_timeout": 60}
@@ -440,6 +485,38 @@ class ImageToolTest(LoopTestBase):
         results = [m.get("content") or "" for m in result.messages
                    if m.get("role") == "tool"]
         self.assertTrue(any("已經看到這張圖" in c for c in results), results)
+
+    def test_an_attached_image_automatically_uses_image_edit(self):
+        """使用者說「改這張」時，不能再把原圖丟掉後從零重畫。"""
+        source = self.root / "source.png"
+        source.write_bytes(b"source")
+        messages = [
+            {"role": "system", "content": "系統"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "把裙子改成褲子"},
+                {"type": "image_url", "image_url": {"url": str(source)}},
+            ]},
+        ]
+        result = self.run_loop(
+            [turn(tool_calls=[("generate_image", {
+                "prompt": "只把裙子改成黑色直筒長褲，其他保持不變",
+            })]), turn(text="已完成換裝。")],
+            image_config=self._fake_env(), messages=messages)
+        images = [Path(payload) for kind, payload in self.events if kind == "image"]
+        self.assertEqual(len(images), 1, self.events)
+        self.assertEqual(images[0].read_text(encoding="utf-8"), str(source.resolve()),
+                         "假的 edit runner 會把收到的原圖路徑寫進輸出；"
+                         "若得到 fake，代表仍走文生圖")
+        self.assertTrue(any("本機改圖" in a for a in result.activities),
+                        result.activities)
+
+    def test_generate_image_schema_exposes_the_edit_switch(self):
+        self.run_loop(self.SCRIPT, image_config=self._fake_env())
+        tools = self.request(0)["tools"]
+        schema = next(t["function"] for t in tools
+                      if t["function"]["name"] == "generate_image")
+        self.assertIn("edit_source", schema["parameters"]["properties"])
+        self.assertIn("附圖", schema["description"])
 
     def test_without_configuration_it_says_what_to_do_instead(self):
         result = self.run_loop(self.SCRIPT)      # image_config 預設是空的
