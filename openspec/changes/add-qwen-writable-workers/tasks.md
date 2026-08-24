@@ -41,5 +41,5 @@
 - [x] 6.2 Add worker-tool and scripted-client tests for fresh clients, forbidden tools, advisory tests, structured results, patch bounds, one-worker success, two-worker success, and partial worker failure.
 - [x] 6.3 Add adversarial merge tests for stale bundles, replay, malformed/unsafe patches, integration conflicts, and byte-for-byte atomic failure behavior.
 - [x] 6.4 Add stop-race and concurrency instrumentation tests proving all clients close and no more than two worker requests are in flight.
-- [ ] 6.5 Run the focused worker suites, full offline suite, strict OpenSpec validation, and an isolated live two-worker MLX benchmark that reports observed timing without asserting linear speedup.
+- [x] 6.5 Run the focused worker suites, full offline suite, strict OpenSpec validation, and an isolated live two-worker MLX benchmark that reports observed timing without asserting linear speedup.
 - [x] 6.6 Document eligibility, serial fallback cases, worker restrictions, ephemeral bundles, parent-only merge/tests, cancellation, and the no-speedup-guarantee limitation.
