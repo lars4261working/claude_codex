@@ -151,13 +151,28 @@ TUI 切換流的交接單位是「整個 session」；統一對話介面把交�
   `mlx_vlm` 載完整權重（看得了圖，實測 51.4 GB）。兩者的 OpenAI 端點幾乎相容，
   差異集中在 `client.to_vlm_sampling()`（思考開關的位置）與 `model` 欄位的意思
   ——兩個都是**送錯不會報錯**的那種差異，細節見規格 `qwen-vision.md`。
-- **本機生圖**（`imagegen.py`）：mflux + MLX 跑 Qwen-Image-2512。三個入口
-  （`/image` 指令、Qwen 的 `generate_image` 工具、自動路由的 image 類）共用同一套
-  頂層 `image_*` 設定與同一個 runner；生成的檔案走既有的圖片管道（`image` 事件 →
-  `engine.store_image`）。掛 LoRA 時 `--no-bake-lora` 與 `--guidance 1.0` 必須同進同出，
-  文字／海報則連 LoRA 一起拿掉改跑 16 步。有附圖時改走 Qwen-Image-Edit-2511，
-  預設掛 edit 專用 8-step Lightning（guidance 1.0）；清空 `image_edit_lora` 並設回
-  30 步／2.5 可退回基礎模型——理由與實測見規格 `local-imagegen.md`。
+- **本機圖片任務**（`imagegen.py` + `imagejobs.py`）：mflux + MLX 跑
+  Qwen-Image-2512／Qwen-Image-Edit-2511。`/image`、Qwen `generate_image` 與自動
+  路由的 image 類都先交給同一個 **process-local、single-worker FIFO**
+  manager；每件有穩定 job id、queue position、step/total/elapsed 與終態快照。
+  因此同一行程最多只有一個 MLX 圖片推論，但 TUI 與 Web 都能繼續
+  排隊、用 `/jobs` 查詢、用 `/cancel <id>` 精確取消；`/stop` 只取消當前
+  所屬的圖片 job，不會誤傷其他排隊工作。Qwen 工具會等到 job 終態，
+  只在成功且輸出檔仍存在時記錄「已改圖／已生圖」證據。POSIX runner 會自成
+  process group；取消時整組 TERM→KILL，確認 descendants 消失後 FIFO 才啟動下一件。
+
+  runner 仍共用頂層 `image_*` 設定；圖片走 `image` 事件 →
+  `engine.store_image`。掛 LoRA 時 `--no-bake-lora` 與 `--guidance 1.0`
+  同進同出；文字／海報拿掉 LoRA 改跑 16 步。有附圖時改走 edit runner，
+  若只安裝生圖 runner 就在接任務前誠實拒絕；預設掛 edit 專用
+  8-step Lightning（guidance 1.0），也可清空 LoRA 退回 30 步／2.5。
+  manager 狀態不跨重啟，也不假裝能續跑 denoising；目前沒有 mask、局部
+  重繪預覽或中間預覽。理由與實測見 `local-imagegen.md`。
+  terminal conversation 落盤即使失敗也會在 `finally` 解除 owner busy、回滾
+  記憶體內未保存的訊息，並由 TUI notice／Web SSE 明確回報，不會永久卡住。
+  多個 terminal callback 的 snapshot/save/rollback 會序列化，避免一件失敗
+  刪掉另一件已保存的訊息。後端原始圖檔若無法複製進對話
+  圖庫，engine 會覆寫假成功文字與 completion，改報 `image_delivery` 失敗。
 - **自動路由**（`router.py`）：後端選「自動」時，依 `router_backend` 用
   claude/qwen/keyword 其中一種方式判斷訊息意圖，再依 `route_bias` 套一層
   整體偏好，才決定實際的後端＋模型。類別、分類提示詞、關鍵字表全部由
@@ -176,8 +191,15 @@ TUI 切換流的交接單位是「整個 session」；統一對話介面把交�
 - **失效自動復原**：resume 失敗（CLI 清掉舊 session）時自動重設該後端的
   session_id 與 seen 水位線，下一則訊息以完整交接前言重開新 session。
 - **安全**：網頁與 MLX 都只綁 127.0.0.1；Qwen adapter 也拒絕非 loopback URL。
-  網頁所有請求檢查 Host/Origin（擋 DNS rebinding 與
+  網頁所有請求解析完整 Host/Origin authority，只放行精確 loopback
+  hostname、HTTP scheme 與實際 server port（擋 DNS rebinding 與
   惡意網頁跨站呼叫）；busy 期間鎖住對話切換/刪除避免資料覆寫。
+  Qwen 網路另分兩條能力軸：`qwen_web_access` 只開放原生的搜尋、
+  讀取公開 HTTPS 靜態頁與受限下載（每次 redirect 都重驗 URL/DNS，
+  TCP pin 到已驗證 public IP 但 Host/SNI/憑證仍用原 hostname；禁
+  proxy/cookie/credential、限時限量、正文標成 untrusted data）；
+  `qwen_allow_network` 才是放行 `run_bash` 的 curl、remote Git 與套件下載。
+  前者開啟不會暗中放大後者。
 - **與 sync 的相容**：chat 的 prompt 含交接前言，會被 CLI 記進原生 session；
   `ccb sync` 收割時用 `markers.extract_chat_user_text()` 只取真正的使用者
   訊息，HANDOFF.md 不會被前言污染。
@@ -197,7 +219,8 @@ DNS rebinding 或惡意頁面繞過，等級就是任意程式碼執行。
 - **`_ENUMS`**（`route_bias` / `router_backend` / `qwen_permission` /
   `claude_permission` / `codex_sandbox`）：值不在合法選項內直接拒絕，
   錯誤訊息列出允許的選項。
-- **`_BOOLS`**（`qwen_tools` / `qwen_allow_network` / `qwen_project_memory`）：
+- **`_BOOLS`**（`qwen_tools` / `qwen_web_access` / `qwen_allow_network` /
+  `qwen_project_memory`）：
   一律 `bool()` 轉型，不接受其他型別溜進去。
 - **`qwen_max_iterations`**：`max(1, min(40, int(value)))` 夾在 1–40 之間，
   轉型失敗直接回錯誤（不是靜默夾成邊界值）。
@@ -410,20 +433,31 @@ user 訊息。
   （`ccb/agent/prompt.py` 的 `build_status_bar()`）：理由與上面相同——
   插一則假的 user 訊息會被 chat template 當成新的清界線，破壞多步推理的
   連貫性。
-- **15 個靜態註冊工具、每回合只注入必要工具包**（`ccb/agent/tools.py`）：
+- **18 個靜態註冊工具、每回合只注入必要工具包**（`ccb/agent/tools.py`）：
   教材（AI-Agent 精讀課 ch4 實驗 4-5）實測，工具一多，小模型的選擇準確率
   會明顯下降。因此 schema 維持靜態與位元組穩定，backend 再依 chat / read /
-  coding / image 意圖挑子集；有歧義或明確設定 `qwen_tool_names` 時保守保留
+  coding / image / web 意圖挑子集；研究 Web pack 不含下載寫檔能力，只有明確
+  下載意圖才加入 `download_file`；有歧義或明確設定 `qwen_tool_names` 時保守保留
   完整允許集合。這補上 patch、Git 與結構化測試能力，又避免每輪塞入全量工具。
 - **路徑邊界是硬邊界、指令黑名單是軟邊界**（`ccb/agent/sandbox.py`）：
   所有工具拿到的路徑都經 `Workspace.resolve()` 解 symlink 後比對是否仍
   在專案根目錄底下；指令黑名單擋得住「模型手滑」，擋不住蓄意繞過（macOS
   上的 `sandbox-exec` 已被 Apple 標為 deprecated，規則檔也難維護），所以
   `full-access` 等於把 shell 交給模型，只該在你信任的專案裡開。
-- **預設離線**（`ccb/agent/sandbox.py`）：README 對使用者的承諾是「Qwen
-  的對話不會離開這台 Mac」；若工具層放任模型 `curl` 出去，這個承諾就破了，
-  所以網路指令預設一律擋下，要開得自己在 `.ai-shared/config.json` 打開
-  `qwen_allow_network`。
+- **預設離線，Web 與 shell 網路分離**（`ccb/agent/sandbox.py`）：
+  `qwen_web_access` 與 `qwen_allow_network` 預設都是 false。前者是可審計的
+  `web_search` / `read_webpage` / `download_file` capability，同時在 schema
+  選擇與 execute 時強制；後者才解鎖 shell 網路。Web 正文與搜尋摘要
+  都置於明確的 untrusted boundary，來源 URL 與下載哈希另存結構化
+  event；checkpoint 不寫入 query、URL、正文、header 或臨時路徑。
+  取消是 cooperative：請求前與 body chunk 之間立即生效；正卡在
+  standard-library DNS/connect/TLS/read syscall 時只能等 socket timeout，
+  不宣稱 hard real-time preemption。
+  下載 publish 另以 pinned workspace/parent directory fd 與 no-follow walk
+  防止等待網路期間的 symlink TOCTOU；已讀來源 registry 也會移除模型正文裡
+  未登記的 HTTPS citation，並將驗證後文字對齊回串流 parts。
+  串流階段網址不可點；最終 renderer 也只對 prose 轉換來源連結，
+  inline/fenced code 裡的 literal URL 不會重新變成可點 citation。
 
 ### mlx_lm 原生 tool calling 的實測事實
 

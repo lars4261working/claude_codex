@@ -3,8 +3,8 @@
 讓 **Claude Code**、**Codex** 與本機 **Qwen3.8-27B** 在同一個專案裡
 **共享對話上下文**的本機橋接工具。Claude/Codex 沿用 Max Plan
 登入；Qwen 則是一個**有工具的本機代理**——能讀檔、改檔、搜尋、
-執行指令，以 MLX 在 Mac 上完全離線推理，工具操作與對話內容都不會
-離開這台機器。
+執行指令，以 MLX 在 Mac 上預設完全離線推理。只有你明確開啟受控 Web 或
+shell 網路後，搜尋詞／公開網頁或網路指令才會離開這台機器。
 
 切換工具或模型時，**不需要手動複製貼上任何內容**。提供兩種使用方式：
 
@@ -39,8 +39,9 @@
   **寫最終答案的那幾次呼叫另有預算**（`qwen_final_max_tokens`，預設 8192，
   且一律不思考）；真的還是寫不完會自動接續，不會把半句話丟給你。
 - **Qwen 工具層**：Qwen 不只是本機聊天，而是**有工具的本機代理**——註冊
-  15 個檔案、patch、Git、測試、shell、規劃、探索與圖片工具，並依 chat / read /
-  coding / image 任務只注入必要工具；意圖不明才保守使用完整集合。它能實際
+  18 個檔案、patch、Git、測試、shell、規劃、探索、圖片與 Web 工具；其中
+  3 個受控 Web 工具預設關閉。它依 chat / read / coding / image / web 任務只注入
+  必要工具；意圖不明才保守使用目前獲准的完整集合。它能實際
   讀寫專案檔案、套用 patch、解析測試結果及生圖。要看很多檔案才答得出來的問題
   可以派 `explore` 唯讀子代理去查，回到上下文的只有一段筆記，主對話不會被
   檔案原文塞爆。
@@ -49,7 +50,10 @@
   checkpoint 只保留完成契約、順序化效果與待辦，不保存思考、原始工具輸出或
   一般 shell 指令；只有修改與驗證都完成才會清除。
 - **本機生圖**：`/image <描述>` 用 mflux + MLX 跑 Qwen-Image-2512，1328×1328
-  一張約兩分鐘，中文字渲染精準。自動路由判定「要生圖」時也走本機——
+  一張約兩分鐘，中文字渲染精準。圖片工作有 id、serial FIFO 與 step/elapsed 進度，
+  可用 `/jobs` 查詢、`/cancel` 精準取消；TUI、Web 與 Qwen 工具共用同一個
+  process-local manager；取消會清除整個 runner process group，才輪到下一件。
+  自動路由判定「要生圖」時也走本機——
   **畫圖也不必離開這台電腦**。環境在 `image_root`（預設 `~/Desktop/qwen_2512`）。預設權限 `workspace-write`（限制在專案目錄內，破壞性與網路
   指令一律擋下）、預設離線（連網指令一律擋下，維持「對話不離開這台 Mac」
   的承諾）、一個回合最多來回 20 輪「模型→工具→模型」。不開對話也能查
@@ -60,6 +64,8 @@
 - **AI 生圖**：說「畫一張海報」會路由到 Codex，用它內建的 imagegen 技能
   （你的 Max plan、免 API 金鑰）真·生圖，圖直接顯示在對話裡。
 - 網頁只綁 `127.0.0.1`，瀏覽器或 VSCode 的 Simple Browser 都能開。
+  Host 與 Origin 會驗證精確 loopback hostname、HTTP scheme 與監聽埠；
+  `localhost.evil.example`、userinfo 或錯誤埠不會因 localhost 前綴而被放行。
 - 對話與生成圖存在 `.ai-shared/chat/`，重開伺服器不會遺失；可多個對話並存。
 - **⚙ 設定 面板**：左側欄「＋ 新對話」正下方有一顆「⚙ 設定」按鈕，點開可
   視覺化調整 AI 取向、自動路由、Qwen 工具層與 Claude/Codex 預設權限，改了
@@ -188,11 +194,13 @@ ccb sync --recent        # 重新匯入最近一個 session
 | `/scope [目錄\|clear]` | 把專案外的目錄加進 Qwen 唯讀範圍 |
 | `/unload` | 卸載本機模型釋放記憶體（下次用會自動重載） |
 | `/image` | 本機生圖（Qwen-Image，約兩分鐘；別名 `/img`） |
+| `/jobs` | 查看本機圖片工作佇列、步數與耗時 |
+| `/cancel [job-id\|latest]` | 取消指定或最近的圖片工作 |
 | `/mouse` | 切換滑鼠（預設開啟：滾輪、拖曳選取即複製、點一下展開思考） |
 | `/route` | 檢查自動模式的路由表 |
 | `/help` | 顯示完整指令說明 |
 
-完整 30 個指令、參數與別名的表格見
+完整 39 個指令、參數與別名的表格見
 [docs/USAGE.md](docs/USAGE.md#ccb-tui-的斜線指令)。
 
 ## 在 VSCode 使用
@@ -230,7 +238,8 @@ ccb sync --recent        # 重新匯入最近一個 session
 | `qwen_permission` | `"workspace-write"` | 權限等級：`read-only`（只讀）/ `workspace-write`（可在專案內寫檔與執行指令，預設）/ `full-access`（解除路徑邊界與危險指令攔截，等同把 shell 交給模型） |
 | `qwen_extra_roots` | `[]` | 額外的**唯讀**根目錄，允許在專案外讀取（寫入仍只能在專案內）；也可在對話中用 `/scope <目錄>` 臨時加，差別是 `/scope` 只在本次工作階段生效 |
 | `qwen_allow_network` | `false` | 預設離線；開啟後 `curl` / `git clone` / `pip install` 等網路指令才會放行 |
-| `qwen_tool_names` | `[]` | 只開放清單內的工具；空清單＝權限允許的全部 15 個註冊工具 |
+| `qwen_web_access` | `false` | 獨立開啟受控的公開 HTTPS 搜尋、讀頁與下載；不會放行 shell 網路。搜尋 provider 為 best-effort DuckDuckGo HTML |
+| `qwen_tool_names` | `[]` | 只開放清單內的工具；空清單＝權限與 capability 允許的工具（registry 共 18 個） |
 | `qwen_bash_denylist` | `[]` | 專案自訂的指令黑名單（正規表示式），疊加在內建規則之上 |
 | `qwen_project_memory` | `true` | 是否把專案根的 `CLAUDE.md` / `AGENTS.md` / `QWEN.md` 載入系統提示詞 |
 | `qwen_max_iterations` | `20` | 一個回合最多幾輪「模型→工具→模型」；最後一輪會關閉工具，逼模型給出最終回答 |
@@ -296,10 +305,13 @@ claude_codex/
 │   │   ├── sandbox.py       #     工作區邊界、權限等級、危險指令攔截
 │   │   ├── limits.py        #     所有輸出上限與截斷（單一定義處）
 │   │   ├── tools.py         #     靜態工具 registry、動態工具包與實作
+│   │   ├── web.py           #     受控 HTTPS、SSRF 防護、正文抽取與搜尋 adapter
 │   │   ├── checkpoint.py    #     未完成 Qwen 任務的最小化斷點與恢復
 │   │   ├── prompt.py        #     系統提示詞、專案記憶、代理狀態列
 │   │   ├── client.py        #     mlx_lm server 串流客戶端 + tool_call 解析
 │   │   └── loop.py          #     agentic 迴圈（約束 / 驗證 / 糾正 / 收斂）
+│   ├── imagegen.py          #   Qwen-Image / Qwen-Image-Edit 同步 runner
+│   ├── imagejobs.py         #   process-local serial FIFO、進度、取消與 bounded history
 │   ├── chat/                #   統一對話介面（網頁 + 終端共用核心）
 │   │   ├── conversation.py  #     對話狀態、水位線、交接前言、持久化
 │   │   ├── compact.py       #     對話摘要與壓縮（/compact、/recap）

@@ -92,6 +92,7 @@ class Workspace:
 
     def __init__(self, root, permission: str = DEFAULT_PERMISSION,
                  allow_network: bool = False,
+                 allow_web: bool = False,
                  extra_denylist: list[str] | None = None,
                  extra_roots: list | None = None):
         self.root = Path(root).expanduser().resolve()
@@ -110,6 +111,9 @@ class Workspace:
                            else DEFAULT_PERMISSION)
         self.level = PERMISSION_LEVELS[self.permission]
         self.allow_network = bool(allow_network)
+        # 原生、受控 HTTPS GET 的獨立 capability。不能用 allow_network 代替：
+        # 後者會同時放行 curl / remote Git / package install，權力大得多。
+        self.allow_web = bool(allow_web)
         self.extra_denylist = []
         for pattern in (extra_denylist or []):
             try:

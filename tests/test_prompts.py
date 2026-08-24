@@ -413,7 +413,8 @@ class SettingsOverlayTest(unittest.TestCase):
     def test_items_cover_every_adjustable_setting(self):
         keys = [i["key"] for i in self.ctl.settings_items()]
         for expected in ("prompt_profile", "route_bias", "router_backend",
-                         "qwen_tools", "qwen_permission", "qwen_allow_network",
+                         "qwen_tools", "qwen_permission", "qwen_web_access",
+                         "qwen_allow_network",
                          "claude_permission", "codex_sandbox", "tui_mouse"):
             self.assertIn(expected, keys)
 

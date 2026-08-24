@@ -38,12 +38,12 @@
 > **prompt 沒交代的版面元素，模型會自己編，而它自己加的裝飾性文字幾乎必為亂碼。**
 > 要嘛把所有文字元素講清楚，要嘛明講背景留白。
 
-## R-I3 · 三個入口，一套設定
+## R-I3 · 三個入口，一套設定與一條佇列
 
-| 入口 | 誰觸發 | 自動卸載 LLM |
+| 入口 | 誰觸發 | 任務行為 |
 |---|---|---|
-| `/image <描述>` | 使用者 | **會**（R-I4） |
-| `generate_image` 工具 | Qwen 自己在回合中途叫 | **不會**（R-I4） |
+| `/image <描述>` | 使用者 | 排入 manager，立即拿到 job id |
+| `generate_image` 工具 | Qwen 自己在回合中途叫 | 排入後等待這一件的終態 |
 | 自動路由的 `image` 類 | 分類器 → Qwen → 工具 | 同工具 |
 
 設定放在專案設定的**頂層**（`image_root`、`image_model`、`image_lora`、
@@ -51,18 +51,30 @@
 `image_edit_model/lora/lora_scale/steps/guidance/timeout`），
 不放在 `qwen_*` 底下——`/image` 與 Qwen 的工具是同一套設定，不該只屬於其中一邊。
 
+三個入口都通過 `ccb/imagejobs.py` 的 process-global manager：單一 worker、
+FIFO、同一行程最多只跑一個圖片推論。這是資源上的上限，不是只靠 UI
+的 `busy` 旗標；TUI 與 Web 可以在前一張尚未完成時繼續排圖片工作。
+
 生成的檔案一律走既有的圖片管道：發 `image` 事件 → `engine.store_image()` 複製進
 `images_dir/<對話 id>/` → UI 顯示 `🖼 圖片：<路徑>`，`Ctrl+O` 開圖。
 所以**輸出檔名必須唯一**（`store_image` 沿用原檔名，撞名會拿到上一張圖）。
+推論成功只代表原始檔存在；`store_image()` 成功後才算交付。
+複製失敗時必須保留原始路徑、將 assistant 標成失敗並把
+`image_delivery` 列為未完成效果，不得沿用後端「已生成並顯示」的文字。
 
-## R-I4 · 只有 `/image` 會自動卸載 LLM
+## R-I4 · 圖片 worker 開始時才釋放 LLM 資源
 
 兩顆 MLX 同時載入是 50.4 + 39.3 GB，128 GB 塞得下、**不會失敗**，但會互搶記憶體
 頻寬（實測 14.54 → 23.38 s/step，慢 61%）。只影響快慢，不影響算出什麼——
 同 seed 同參數的輸出是 bit-identical。
 
-`/image` 走 `controller._image_turn()`，開始前先 `unload_qwen()`（`image_unload_qwen`
-預設 `true`）——那條路是**殺掉整個 server**，只有回合外能用。
+圖片請求先排隊，**不在 submit 時卸載**；只有 manager 真正取出它、
+runner 即將開始時，才根據 `image_unload_qwen` 釋放 Qwen 資源。否則一個
+排在後面半小時的 job 會提前卸掉還在服務對話的模型。
+
+TUI/Web 的直接圖片 runner 可在安全的回合外路徑終止本機 Qwen server；
+Qwen `generate_image` 工具在回合中途不能殺掉整個 server，改用
+`backends.release_qwen_weights()` 呼叫 `mlx_vlm` 的 `POST /unload`。
 
 **R-I4 修正（2026-08-24）：回合中途也要放掉權重，只是用另一種方式。**
 原本的規則是「`generate_image` 工具絕對不可以卸載」，理由是把正在跑這個回合的
@@ -80,26 +92,32 @@
 回 `False`）。放不掉就照跑——**騰記憶體是加分，不是前提**，
 放不掉而中止會把一個做得到的事變成做不到。
 
-## R-I5b · 心跳要報「第幾步」，不是只報秒數
+## R-I5b · 心跳與 job 快照要報結構化步數
 
 原本的心跳是「生圖中… 已經 N 秒」。那次 1791 秒的失敗，畫面上就是這串數字一路
 往上加——**看不出是卡住了、還是慢、還是快好了**。使用者只能等，等到逾時。
 
 mflux 的 tqdm 會印 `12/30`，抓最後一個就是當下進度：
-`改圖中… 第 12/30 步（已 180 秒）`。有了它，「三分鐘才走兩步」一眼就看得出來。
+`改圖中… 第 12/30 步（已 180 秒）`。`imagegen.generate/edit` 除了保留
+舊的文字心跳，也用 `on_progress(step, total, elapsed)` 回報 manager。
+controller、SSE 與 Qwen 都讀 job snapshot，不再從顯示文案反向 parse 狀態。
+步數只能單調前進；還在載入模型、tqdm 尚未出現時，只報 elapsed，
+不可編造已完成步數。
 
 **要逐塊讀，不能逐行**（`os.read(fd, 4096)`，Popen 不要 `text=True`）：
 進度條是用 `\r` 蓋回去的，整段推論可能一個換行都沒有，逐行讀會一路卡到結束——
 也就永遠抓不到「現在第幾步」。這正是 R-I5 說「不要讀輸出報進度」的原因，
 現在的做法是**讀，但不用行為單位**。
 
-## R-I5 · 進度不能靠讀子行程的輸出
+## R-I5 · 進度不能靠逐行讀子行程輸出
 
 mflux 用 tqdm，進度條是用 `\r` 蓋回去的，**沒有換行**——照行讀會整整兩分鐘卡在
 同一個 `readline()`。所以：
 
-- 輸出丟給背景執行緒收著（只留最後 200 行，失敗時要拿來報錯）
-- 進度由主迴圈**按時間**發心跳（每 15 秒一次）
+- 背景執行緒用 `os.read()` 逐塊讀，從 `\r` 片段抓最新 `step/total`，
+  並只留最後 200 行供失敗訊息。
+- 主迴圈每 0.5 秒看最新快照；步數變化就發結構化 progress，
+  並每 15 秒發一次文字心跳，即使模型還在載入也不會全程靜默。
 
 一張圖兩分鐘起跳，全程不吭聲跟當機沒兩樣。
 
@@ -110,10 +128,12 @@ mflux 用 tqdm，進度條是用 `\r` 蓋回去的，**沒有換行**——照�
 
 > **實際踩過。** 停止的測試裡，被 `terminate()` 的 bash 還有一個孫行程（`sleep`）
 > 握著管線，`_kill()` 裡的 `close()` 因此卡了快一分鐘——「馬上停止」變成
-> 「等它自己跑完」。改成由 drain 執行緒在自己的 `finally` 裡關，就沒有人會被卡住。
+> 「等它自己跑完」。現在由 drain 執行緒在自己的 `finally` 裡關管線；POSIX
+> runner 另建 session，停止時對整個 process group TERM→KILL，不能只收外層 bash。
 
-停止要**先禮後兵**：`terminate()` 收不掉就 `kill()`。留著一個吃 39 GB 的孤兒行程
-比什麼都糟。
+停止要**先禮後兵**：整個 group 收到 TERM 後仍存在就送 KILL，並同時等 direct
+child 被 reap、group 消失與 drain 結束，才允許 FIFO 開下一件。留著一個吃
+39 GB 的孤兒行程比什麼都糟。
 
 ## R-I8b · 有附圖就是改圖，不是重畫
 
@@ -186,3 +206,41 @@ edit 模型，未指定的元素（臉、背景、姿勢、其他衣物）保留
 
 找不到任何開圖指令時，至少要把**絕對路徑**印出來。開不了又不給路徑，
 那張圖對使用者來說等於不存在。
+
+## R-I9 · 圖片 job 生命週期與邊界
+
+每件工作有穩定 id，狀態只能照下列方向前進：
+
+```
+queued ─┬─▶ running ─┬─▶ succeeded
+        │            ├─▶ failed
+        └─▶ cancelled  └─▶ cancelled
+```
+
+公開給 UI／agent 的是 immutable snapshot：mode、prompt summary、source count、
+queue position、timestamps、elapsed、step/total、output 與 error。終態不可因
+晚到的 progress callback 或重複取消而改寫。runner 回報成功但檔案不存在，
+必須轉成 `failed`，不能讓 Qwen 聲稱「圖已生成」。
+
+- `/jobs` 顯示這個 TUI 擁有的工作；`/cancel [job-id|latest]`
+  只取消指定件。排隊中取消必須永遠不啟動 runner。
+- Web 用 `GET/POST /api/image/jobs` 與 `POST /api/image/jobs/<id>/cancel`，
+  後續進度走既有 Host/Origin 保護下的 SSE `image_job` 事件。
+- running 取消設它自己的 stop event；POSIX `imagegen` 先對獨立 process group
+  TERM、必要時 KILL，且等 direct child、descendants 與 drain thread 有界結束後
+  才發佈 `cancelled`。
+- Qwen 工具 submit 後必須等這個 id；回合被停止時只取消這件，
+  排隊／執行中都不算完成效果。
+- terminal job 的 user／assistant pair 若落盤失敗，必須回滾記憶體裡未保存的
+  pair、在 `finally` 清掉 owner busy，並由 TUI notice／Web SSE 回報；不能因
+  callback 例外被隔離後讓介面永遠保持忙碌，也不能宣稱對話已保存。
+- 同一 conversation 的 terminal callback 要把 snapshot／寫入／落盤／rollback
+  包在同一把 lock 裡；否則一件工作的失敗 rollback 可能刪掉另一件已成功的 pair。
+- Web Host／Origin 必須解析完整 authority，只接受精確 loopback hostname、
+  HTTP Origin 與 server 的實際 port；`localhost.evil.example`、userinfo、
+  HTTPS Origin 或錯 port 都不得命中本機前綴而通過。
+- 歷史只是 process-local 有界記憶。關閉時取消非終態工作，但不刪已成功
+  輸出；重啟後不續跑 denoising，也不假裝任務還在。
+
+目前還沒有 mask 編輯、局部重繪區域預覽、denoising 中間預覽、多 worker
+並行或跨重啟續跑。這些是明確的產品邊界，不是 UI 沒顯示而已。

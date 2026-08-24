@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import difflib
 import threading
 from pathlib import Path
 
@@ -56,6 +57,89 @@ def store_image(images_dir: Path, cid: str, src_path: str) -> str | None:
         return f"{cid}/{src.name}"
     except OSError:
         return None
+
+
+def _reconcile_text_parts(parts: list[dict], final_text: str) -> None:
+    """Apply backend final-text corrections without discarding activity order.
+
+    Qwen can sanitize citations or append a verified source footer after the last
+    streamed delta. Persisting the original text parts would make the UI render
+    stale, unverified links even though ``message.text`` is correct.
+    """
+    entries: list[tuple[int, int, int]] = []
+    old_chunks: list[str] = []
+    offset = 0
+    for index, part in enumerate(parts):
+        if part.get("t") != "text":
+            continue
+        value = str(part.get("v") or "")
+        entries.append((index, offset, offset + len(value)))
+        old_chunks.append(value)
+        offset += len(value)
+    old_text = "".join(old_chunks)
+    final_text = str(final_text or "")
+    if old_text == final_text:
+        return
+    if not entries:
+        if final_text:
+            parts.append({"t": "text", "v": final_text})
+        return
+    if final_text.startswith(old_text):
+        suffix = final_text[len(old_text):]
+        if suffix:
+            if parts and parts[-1].get("t") == "text":
+                parts[-1]["v"] = str(parts[-1].get("v") or "") + suffix
+            else:
+                parts.append({"t": "text", "v": suffix})
+        return
+
+    buckets: dict[int, list[str]] = {index: [] for index, _, _ in entries}
+    tail_additions: list[str] = []
+
+    def owner(position: int) -> int:
+        if position >= len(old_text):
+            return entries[-1][0]
+        for index, start, end in entries:
+            if start <= position < end:
+                return index
+        previous = entries[0][0]
+        for index, start, _end in entries:
+            if start > position:
+                break
+            previous = index
+        return previous
+
+    matcher = difflib.SequenceMatcher(a=old_text, b=final_text)
+    for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
+        if tag == "equal":
+            for index, start, end in entries:
+                left = max(start, old_start)
+                right = min(end, old_end)
+                if left < right:
+                    relative = new_start + (left - old_start)
+                    buckets[index].append(
+                        final_text[relative:relative + (right - left)])
+        elif tag in {"replace", "insert"} and new_start < new_end:
+            if tag == "insert" and old_start >= len(old_text):
+                tail_additions.append(final_text[new_start:new_end])
+            else:
+                buckets[owner(old_start)].append(final_text[new_start:new_end])
+
+    reconciled: list[dict] = []
+    for index, part in enumerate(parts):
+        if part.get("t") != "text":
+            reconciled.append(part)
+            continue
+        value = "".join(buckets.get(index, []))
+        if value:
+            reconciled.append({**part, "v": value})
+    if tail_additions:
+        suffix = "".join(tail_additions)
+        if reconciled and reconciled[-1].get("t") == "text":
+            reconciled[-1]["v"] = str(reconciled[-1].get("v") or "") + suffix
+        else:
+            reconciled.append({"t": "text", "v": suffix})
+    parts[:] = reconciled
 
 
 def resolve_image(images_dir: Path, rel: str) -> Path | None:
@@ -124,6 +208,7 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
 
     cid = conv.id
     stored_images: list[str] = []
+    image_store_failures: list[str] = []
     # 按發生順序記錄，渲染層才有辦法把「思考 → 工具 → 說明」交錯畫出來
     parts: list[dict] = []
 
@@ -140,6 +225,12 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
                 stored_images.append(rel)
                 _append_part("img", rel)
                 emit({"type": "image", "payload": rel})
+            else:
+                raw_path = str(payload or "(unknown)")
+                image_store_failures.append(raw_path)
+                note = f"⚠ 圖片無法複製到對話圖庫：{raw_path}"
+                _append_part("act", note)
+                emit({"type": "activity", "payload": note})
             return
         if kind == "delta":
             _append_part("text", payload)
@@ -164,6 +255,7 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
                 "qwen_system_prompt",
                 # 工具層 / harness（ccb/agent/）
                 "qwen_tools", "qwen_permission", "qwen_allow_network",
+                "qwen_web_access",
                 "qwen_tool_names", "qwen_dynamic_tools", "qwen_bash_denylist",
                 "qwen_extra_roots",
                 "qwen_project_memory", "qwen_max_iterations",
@@ -219,6 +311,34 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
         prompt, model or None, conv.session_id(backend_name),
         project.root, backend_options, on_ev,
     )
+    if image_store_failures:
+        # 後端只產生了一個本機檔案；要成功複製到對話圖庫，圖片才算
+        # 真正交付給使用者。不能讓後端的「生成成功」掩蓋交付失敗。
+        result = dict(result)
+        raw_paths = "、".join(image_store_failures)
+        delivery_error = (
+            "圖片已生成，但無法複製到對話圖庫；"
+            f"原始檔仍在：{raw_paths}"
+        )
+        result["ok"] = False
+        result["error"] = delivery_error
+        result["text"] = "圖片未能加入對話，請檢查圖庫路徑與寫入權限。"
+        activities = list(result.get("activities") or [])
+        activities.append(delivery_error)
+        result["activities"] = activities
+        completion = dict(result.get("completion") or {})
+        completion["task_completed"] = False
+        completion["false_success_detected"] = True
+        required = list(completion.get("required_effects") or [])
+        if "image_delivery" not in required:
+            required.append("image_delivery")
+        completion["required_effects"] = required
+        missing = list(completion.get("missing_effects") or [])
+        if "image_delivery" not in missing:
+            missing.append("image_delivery")
+        completion["missing_effects"] = missing
+        result["completion"] = completion
+    _reconcile_text_parts(parts, result.get("text") or "")
 
     error = result["error"]
     if result.get("resume_failed"):

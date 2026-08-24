@@ -6,10 +6,13 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import ccb.chat.engine as engine_mod
+from ccb import imagejobs
+import ccb.chat.controller as controller_mod
 from ccb.chat.controller import TuiController
 from ccb.config import Project
 from tests.fake_backend import make_fake
@@ -33,7 +36,29 @@ def wait_idle(ctl, timeout=5):
     raise TimeoutError
 
 
+def terminal_snapshot(job_id: str, error: str = "runner failed"):
+    now = time.time()
+    return imagejobs.ImageJobSnapshot(
+        id=job_id, mode="generate", prompt_summary=job_id, source_count=0,
+        state=imagejobs.FAILED, queue_position=None, submitted_at=now,
+        started_at=now, finished_at=now, updated_at=now, elapsed=0.1,
+        step=None, total=None, output=None, error=error,
+        cancel_requested=False)
+
+
 class ControllerTest(unittest.TestCase):
+    def test_final_text_corrections_reconcile_parts_without_losing_activities(self):
+        parts = [
+            {"t": "text", "v": "先看 https://guess.example/"},
+            {"t": "act", "v": "read_webpage"},
+            {"t": "text", "v": "結論"},
+        ]
+        engine_mod._reconcile_text_parts(
+            parts, "先看 （未讀來源連結已移除）結論\n\n來源：S1")
+        self.assertEqual("".join(p["v"] for p in parts if p["t"] == "text"),
+                         "先看 （未讀來源連結已移除）結論\n\n來源：S1")
+        self.assertEqual([p["t"] for p in parts], ["text", "act", "text"])
+
     def test_send_and_stream(self):
         ctl = make_controller({"claude": make_fake(reply="哈囉"),
                                "codex": make_fake()})
@@ -313,6 +338,174 @@ class AskUserTest(unittest.TestCase):
         self.ctl.answer_question("甲")
         thread.join(timeout=3)
         self.assertIn("ask_done", [k for k, _ in self.ctl.take_view_requests()])
+
+
+class ImageJobControllerTest(unittest.TestCase):
+    def setUp(self):
+        imagejobs.reset_default_manager_for_tests(timeout=2)
+        self.ctl = make_controller({"claude": make_fake(), "codex": make_fake()})
+        self.ctl.project.update_config({"image_unload_qwen": False})
+
+    def tearDown(self):
+        imagejobs.reset_default_manager_for_tests(timeout=2)
+
+    def test_image_command_persists_terminal_pair_and_exposes_jobs(self):
+        output = self.ctl.project.root / "fake-image.png"
+
+        def fake_generate(cfg, prompt, **kwargs):
+            kwargs["on_progress"](1, 2, 0.1)
+            kwargs["on_progress"](2, 2, 0.2)
+            output.write_bytes(b"png")
+            return output, None
+
+        with mock.patch.object(controller_mod.imagegen, "generate",
+                               side_effect=fake_generate):
+            self.ctl.handle_input("/image 一隻測試貓")
+            wait_idle(self.ctl)
+
+        self.assertEqual(self.ctl.conv.messages[-2]["text"], "/image 一隻測試貓")
+        self.assertTrue(self.ctl.conv.messages[-1]["ok"])
+        self.assertTrue(self.ctl.conv.messages[-1].get("images"))
+        lines = self.ctl.image_job_lines()
+        self.assertTrue(any("完成" in line and "2/2" in line for line in lines))
+        self.ctl.handle_input("/jobs")
+        self.assertTrue(any("img-" in note for note in self.ctl.notices))
+
+    def test_stop_cancels_exact_running_job_after_cleanup(self):
+        started = threading.Event()
+        cleaned = threading.Event()
+
+        def fake_generate(cfg, prompt, **kwargs):
+            started.set()
+            while not kwargs["should_stop"]():
+                time.sleep(0.005)
+            cleaned.set()
+            return None, imagejobs.USER_STOPPED_ERROR
+
+        with mock.patch.object(controller_mod.imagegen, "generate",
+                               side_effect=fake_generate):
+            self.ctl.generate_image("會被停止")
+            self.assertTrue(started.wait(1))
+            job_id = next(iter(self.ctl._image_job_ids))
+            self.ctl.handle_input("/stop")
+            wait_idle(self.ctl)
+
+        self.assertTrue(cleaned.is_set())
+        snapshot = imagejobs.default_manager().get(job_id)
+        self.assertEqual(snapshot.state, imagejobs.CANCELLED)
+        self.assertFalse(self.ctl.conv.messages[-1]["ok"])
+        self.assertIn("停止", self.ctl.conv.messages[-1]["error"])
+
+    def test_cancel_can_remove_a_specific_queued_job(self):
+        release = threading.Event()
+        first_started = threading.Event()
+        calls: list[str] = []
+
+        def fake_generate(cfg, prompt, **kwargs):
+            calls.append(prompt)
+            if prompt == "第一張":
+                first_started.set()
+                while not release.wait(0.005):
+                    if kwargs["should_stop"]():
+                        return None, imagejobs.USER_STOPPED_ERROR
+            path = self.ctl.project.root / f"{prompt}.png"
+            path.write_bytes(b"png")
+            return path, None
+
+        with mock.patch.object(controller_mod.imagegen, "generate",
+                               side_effect=fake_generate):
+            self.ctl.generate_image("第一張")
+            self.assertTrue(first_started.wait(1))
+            self.ctl.generate_image("第二張")
+            queued = next(job for job in imagejobs.default_manager().list()
+                          if job.prompt_summary == "第二張")
+            self.ctl.handle_input(f"/cancel {queued.id}")
+            self.assertEqual(imagejobs.default_manager().wait(queued.id, 1).state,
+                             imagejobs.CANCELLED)
+            release.set()
+            wait_idle(self.ctl)
+        self.assertEqual(calls, ["第一張"], "取消的 queued runner 不可啟動")
+
+    def test_terminal_persistence_failure_never_strands_busy_state(self):
+        output = self.ctl.project.root / "unsaved-image.png"
+        before = list(self.ctl.conv.messages)
+
+        def fake_generate(cfg, prompt, **kwargs):
+            output.write_bytes(b"png")
+            return output, None
+
+        with mock.patch.object(controller_mod.imagegen, "generate",
+                               side_effect=fake_generate), \
+                mock.patch.object(self.ctl.conv, "save",
+                                  side_effect=OSError("disk full")):
+            self.ctl.generate_image("不能落盤")
+            wait_idle(self.ctl)
+
+        self.assertFalse(self.ctl.busy)
+        self.assertFalse(self.ctl._image_job_ids)
+        self.assertEqual(self.ctl.conv.messages, before,
+                         "未持久化的 terminal pair 不可留在記憶體冒充成功")
+        self.assertTrue(any("終態無法保存" in note for note in self.ctl.notices))
+
+    def test_image_copy_failure_is_persisted_as_failure_not_success(self):
+        output = self.ctl.project.root / "copy-failed-image.png"
+
+        def fake_generate(cfg, prompt, **kwargs):
+            output.write_bytes(b"png")
+            return output, None
+
+        with mock.patch.object(controller_mod.imagegen, "generate",
+                               side_effect=fake_generate), \
+                mock.patch.object(controller_mod, "store_image", return_value=None):
+            self.ctl.generate_image("複製會失敗")
+            wait_idle(self.ctl)
+
+        message = self.ctl.conv.messages[-1]
+        self.assertFalse(message["ok"])
+        self.assertFalse(message.get("images"))
+        self.assertIn("無法複製", message["error"])
+        self.assertFalse(self.ctl.busy)
+
+    def test_concurrent_terminal_callbacks_cannot_rollback_another_pair(self):
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        save_count = 0
+        save_lock = threading.Lock()
+
+        def controlled_save():
+            nonlocal save_count
+            with save_lock:
+                save_count += 1
+                current = save_count
+            if current == 1:
+                first_entered.set()
+                self.assertTrue(release_first.wait(1))
+                raise OSError("first save failed")
+
+        self.ctl._image_job_ids.update({"img-a", "img-b"})
+        self.ctl.busy = True
+        with mock.patch.object(self.ctl.conv, "save", side_effect=controlled_save):
+            first = threading.Thread(target=self.ctl._finalize_image_job,
+                                     args=(self.ctl.conv, "A", [],
+                                           terminal_snapshot("img-a")))
+            second = threading.Thread(target=self.ctl._finalize_image_job,
+                                      args=(self.ctl.conv, "B", [],
+                                            terminal_snapshot("img-b")))
+            first.start()
+            self.assertTrue(first_entered.wait(1))
+            second.start()
+            time.sleep(0.05)
+            self.assertEqual(save_count, 1, "second finalizer must wait for the first")
+            release_first.set()
+            first.join(timeout=2)
+            second.join(timeout=2)
+
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual([m["text"] for m in self.ctl.conv.messages
+                          if m["role"] == "user"], ["/image B"])
+        self.assertEqual(len(self.ctl.conv.messages), 2)
+        self.assertFalse(self.ctl.busy)
 
 
 if __name__ == "__main__":

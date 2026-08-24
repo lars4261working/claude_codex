@@ -7,8 +7,11 @@ API：
     GET  /api/state       對話清單 + 目前對話 + 忙碌狀態 + 預設模型
     GET  /api/events      SSE 事件流（delta / activity / assistant_done…）
     GET  /api/settings    設定面板需要的完整狀態
+    GET  /api/image/jobs  這個行程的圖片工作快照
     POST /api/settings    套用設定變更（只接受白名單內的 key）
     POST /api/send        {text, backend, model, permission, sandbox}
+    POST /api/image/jobs  {prompt} 排入圖片工作
+    POST /api/image/jobs/<id>/cancel  取消指定圖片工作
     POST /api/stop        停止進行中的回覆
     POST /api/new         開新對話
     POST /api/select      {id} 切換對話
@@ -25,11 +28,13 @@ import queue
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
+from .. import imagegen, imagejobs
 from ..config import Project
 from ..util import info, ok
 from .conversation import BACKENDS, Conversation
-from .engine import TurnControl, resolve_image, run_turn
+from .engine import TurnControl, resolve_image, run_turn, store_image
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -47,6 +52,11 @@ class ChatServer:
         self.subscribers: list[queue.Queue] = []
         self.sub_lock = threading.Lock()
         self.conv = self._load_latest_or_new()
+        self._image_job_ids: set[str] = set()
+        self._image_job_owned: list[str] = []
+        # terminal callbacks may arrive from the worker and a queued-cancel
+        # caller concurrently; serialize Conversation snapshot/save/rollback.
+        self._image_finalize_lock = threading.Lock()
 
     # ------------------------------------------------------------ 對話管理
 
@@ -73,6 +83,7 @@ class ChatServer:
             "default_permission": cfg.get("claude_permission", "acceptEdits"),
             "default_sandbox": cfg.get("codex_sandbox", "workspace-write"),
             "routes": cfg.get("routes") or {},   # 給 UI 顯示「自動」模式的規則
+            "image_jobs": self.image_jobs(),
         }
 
     # ------------------------------------------------------------ SSE
@@ -90,7 +101,8 @@ class ChatServer:
         "codex_sandbox": ("read-only", "workspace-write", "danger-full-access"),
         "qwen_reasoning_effort": ("low", "medium", "xhigh"),
     }
-    _BOOLS = ("qwen_tools", "qwen_allow_network", "qwen_project_memory",
+    _BOOLS = ("qwen_tools", "qwen_allow_network", "qwen_web_access",
+              "qwen_project_memory",
               "qwen_enable_thinking", "qwen_show_thinking", "auto_compact")
 
     def settings(self) -> dict:
@@ -214,6 +226,123 @@ class ChatServer:
             raise
         return True, ""
 
+    # ------------------------------------------------------------ 圖片工作
+
+    def image_jobs(self) -> list[dict]:
+        manager = imagejobs.default_manager()
+        rows = [manager.get(job_id) for job_id in reversed(self._image_job_owned)]
+        return [row.as_dict() for row in rows if row is not None]
+
+    def submit_image(self, prompt: str) -> tuple[dict | None, str]:
+        prompt = str(prompt or "").strip()
+        if not prompt:
+            return None, "prompt 不可為空"
+        with self.busy_lock:
+            if self.busy and not self._image_job_ids:
+                return None, "上一則訊息還在處理中"
+            self.busy = True
+
+        cfg = self.project.config
+        conv = self.conv
+        activities: list[str] = []
+        finalized = threading.Event()
+
+        def say(value: str) -> None:
+            activities.append(str(value))
+
+        def runner(cancel_event, progress):
+            if cfg.get("image_unload_qwen", True):
+                from .backends import qwen_status, unload_qwen
+                if qwen_status()["running"]:
+                    freed = unload_qwen()["rss"] / 1024 ** 3
+                    say(f"已卸載本機 LLM，釋放約 {freed:.1f} GB")
+            return imagegen.generate(
+                cfg, prompt, on_activity=say, on_progress=progress,
+                should_stop=cancel_event.is_set)
+
+        def updated(snapshot: imagejobs.ImageJobSnapshot) -> None:
+            if snapshot.id not in self._image_job_owned:
+                self._image_job_owned.append(snapshot.id)
+            if snapshot.state not in imagejobs.TERMINAL_STATES:
+                self._image_job_ids.add(snapshot.id)
+            self.broadcast({"type": "image_job", "job": snapshot.as_dict(),
+                            "conv": conv.id})
+            if snapshot.state in imagejobs.TERMINAL_STATES \
+                    and not finalized.is_set():
+                finalized.set()
+                self._finalize_image_job(conv, prompt, activities, snapshot)
+
+        try:
+            snapshot = imagejobs.default_manager().submit(
+                mode="generate", prompt=prompt, source_count=0,
+                runner=runner, on_update=updated)
+        except Exception as exc:  # noqa: BLE001 — scheduler boundary
+            with self.busy_lock:
+                self.busy = bool(self._image_job_ids)
+            return None, f"建立圖片工作失敗：{exc}"
+        return snapshot.as_dict(), ""
+
+    def _finalize_image_job(self, conv: Conversation, prompt: str,
+                            activities: list[str],
+                            snapshot: imagejobs.ImageJobSnapshot) -> None:
+        acts = list(activities)
+        parts = [{"t": "act", "v": item} for item in acts]
+        rel = None
+        self._image_finalize_lock.acquire()
+        original_count = len(conv.messages)
+        original_title = conv.title
+        original_updated = conv.updated
+        persistence_error = ""
+        try:
+            conv.add_user(f"/image {prompt}")
+            if snapshot.state == imagejobs.SUCCEEDED and snapshot.output \
+                    and Path(snapshot.output).is_file():
+                rel = store_image(self.images_dir, conv.id, snapshot.output)
+                if rel:
+                    parts.append({"t": "img", "v": rel})
+                    conv.add_assistant(
+                        "qwen", "Qwen-Image-2512", f"已生成：{prompt}", True,
+                        activities=acts, images=[rel], parts=parts)
+                else:
+                    conv.add_assistant(
+                        "qwen", "Qwen-Image-2512", "", False,
+                        error=("圖片推論已完成，但無法複製到對話圖片目錄；"
+                               f"原始輸出仍在 {snapshot.output}"),
+                        activities=acts, parts=parts)
+            else:
+                conv.add_assistant(
+                    "qwen", "Qwen-Image-2512", "", False,
+                    error=snapshot.error or f"圖片工作 {snapshot.state}",
+                    activities=acts, parts=parts)
+            conv.save()
+        except Exception as exc:  # noqa: BLE001 — terminal persistence boundary
+            del conv.messages[original_count:]
+            conv.title = original_title
+            conv.updated = original_updated
+            persistence_error = (f"圖片工作 {snapshot.id} 已結束，但終態無法保存：{exc}；"
+                                 "忙碌狀態已解除")
+        finally:
+            self._image_finalize_lock.release()
+            with self.busy_lock:
+                self._image_job_ids.discard(snapshot.id)
+                self.busy = bool(self._image_job_ids)
+
+        if persistence_error:
+            self.broadcast({"type": "image_job_error", "conv": conv.id,
+                            "job": snapshot.as_dict(),
+                            "error": persistence_error})
+        else:
+            self.broadcast({"type": "conv_changed", "conv": conv.id,
+                            "image": rel, "job": snapshot.as_dict()})
+
+    def cancel_image(self, job_id: str) -> tuple[bool, str]:
+        job_id = str(job_id or "").strip()
+        if not job_id or job_id not in self._image_job_owned:
+            return False, "找不到圖片工作"
+        if not imagejobs.default_manager().cancel(job_id):
+            return False, "圖片工作已結束或正在取消"
+        return True, ""
+
     def _process(self, text: str, backend_name: str, model: str, options: dict) -> None:
         conv = self.conv
         cid = conv.id
@@ -245,6 +374,13 @@ class ChatServer:
             self.busy = False
 
     def stop_current(self) -> None:
+        manager = imagejobs.default_manager()
+        running = next((job_id for job_id in reversed(self._image_job_owned)
+                        if (manager.get(job_id) is not None and
+                            manager.get(job_id).state == imagejobs.RUNNING)), "")
+        if running:
+            manager.cancel(running)
+            return
         self.control.stop()
 
     def image_path(self, rel: str) -> Path | None:
@@ -260,17 +396,55 @@ def serve(project: Project, port: int = 8765, open_browser: bool = True) -> None
         protocol_version = "HTTP/1.1"
 
         # ---------- 工具 ----------
+        def _is_bound_local_authority(self, value: str, *, origin: bool) -> bool:
+            """只接受這個伺服器真正監聽埠的本機 authority。
+
+            Host 沒有 scheme，Origin 則必須是純 HTTP origin；兩者都禁止
+            userinfo、path/query/fragment 與伺裝成 localhost 的網域後綴。
+            """
+            if not value or value != value.strip():
+                return False
+            try:
+                parsed = urlsplit(value if origin else f"//{value}")
+                hostname = parsed.hostname
+                port = parsed.port
+                username = parsed.username
+                password = parsed.password
+            except (TypeError, ValueError):
+                return False
+
+            if username is not None or password is not None:
+                return False
+            if hostname not in ("127.0.0.1", "localhost", "::1"):
+                return False
+            if origin:
+                if parsed.scheme.lower() != "http" or not parsed.netloc:
+                    return False
+            elif parsed.scheme or not parsed.netloc:
+                return False
+            if parsed.path or parsed.query or parsed.fragment:
+                return False
+
+            # HTTP authority 沒寫埠時只能代表預設 80；不可把
+            # localhost:<其他埠> 視為這個 API 的合法來源。
+            effective_port = 80 if port is None else port
+            return effective_port == self.server.server_port
+
         def _origin_ok(self) -> bool:
             """擋 DNS rebinding / 惡意網頁跨站打本機 API。
 
-            Host 必須是本機；Origin 若存在也必須是本機來源。
+            Host 必須是這個監聽埠的本機 authority；Origin 若存在
+            也必須是同一監聽埠的本機 HTTP origin。
             """
-            host = (self.headers.get("Host") or "").split(":")[0]
-            if host not in ("127.0.0.1", "localhost", "[::1]"):
+            hosts = self.headers.get_all("Host") or []
+            if len(hosts) != 1 or not self._is_bound_local_authority(
+                    hosts[0], origin=False):
                 return False
-            origin = self.headers.get("Origin")
-            if origin and not origin.startswith(
-                    ("http://127.0.0.1", "http://localhost", "http://[::1]")):
+            origins = self.headers.get_all("Origin") or []
+            if len(origins) > 1:
+                return False
+            if origins and not self._is_bound_local_authority(
+                    origins[0], origin=True):
                 return False
             return True
 
@@ -313,6 +487,8 @@ def serve(project: Project, port: int = 8765, open_browser: bool = True) -> None
                 self._json(hub.state())
             elif self.path == "/api/settings":
                 self._json(hub.settings())
+            elif self.path == "/api/image/jobs":
+                self._json({"jobs": hub.image_jobs(), "busy": hub.busy})
             elif self.path == "/api/events":
                 self._serve_sse()
             elif self.path.startswith("/api/image?"):
@@ -364,6 +540,16 @@ def serve(project: Project, port: int = 8765, open_browser: bool = True) -> None
             body = self._read_body()
             if self.path == "/api/send":
                 self._handle_send(body)
+            elif self.path == "/api/image/jobs":
+                snapshot, error = hub.submit_image(str(body.get("prompt", "")))
+                if snapshot is None:
+                    return self._json({"error": error}, 409 if hub.busy else 400)
+                self._json({"ok": True, "job": snapshot}, 202)
+            elif self.path.startswith("/api/image/jobs/") and self.path.endswith("/cancel"):
+                job_id = self.path[len("/api/image/jobs/"):-len("/cancel")].strip("/")
+                done, error = hub.cancel_image(job_id)
+                self._json({"ok": done, **({"error": error} if error else {})},
+                           202 if done else 404)
             elif self.path == "/api/settings":
                 self._handle_settings(body)
             elif self.path == "/api/stop":
@@ -447,4 +633,7 @@ def serve(project: Project, port: int = 8765, open_browser: bool = True) -> None
         info("已停止。")
     finally:
         hub.stop_current()      # 別留下孤兒 CLI 子行程
+        # stop_current 只對「目前執行」有意義；manager shutdown
+        # 還要取消排隊工作，並等執行中的 mflux 子行程清理。
+        imagejobs.shutdown_default_manager(timeout=10)
         server.server_close()

@@ -43,8 +43,12 @@ from ..agent import checkpoint as checkpoint_mod
 from ..agent import prompt as prompt_mod
 from ..agent.client import ClientError, MlxClient, content_text
 from ..agent.loop import LoopConfig, run_agent_loop
-from ..agent.sandbox import Workspace
-from ..agent.tools import available_tools, select_tools_for_task
+from ..agent.sandbox import NEED_WRITE, Workspace
+from ..agent.tools import (
+    available_tools,
+    select_tools_for_task,
+    web_intents_for_task,
+)
 from .. import imagegen
 from ..config import CODEX_GENERATED_IMAGES_DIR
 from ..launcher import find_claude, find_codex
@@ -795,14 +799,6 @@ class QwenBackend:
 
         if self._stopped:
             return _fail("已由使用者停止")
-        try:
-            base_url, started = _QWEN_MANAGER.ensure(cfg)
-        except BackendError as exc:
-            return _fail(f"Qwen {exc}")
-        if started:
-            activity("MLX 服務已啟動；首次回覆正在載入 Qwen3.8-27B（約 54 GB）")
-        if self._stopped:
-            return _fail("已由使用者停止", activities=activities)
 
         # ---------------------------------------------------- 工作區與工具
         root = Path(cwd) if cwd else Path.cwd()
@@ -811,6 +807,7 @@ class QwenBackend:
                 root,
                 permission=str(cfg.get("qwen_permission") or "workspace-write"),
                 allow_network=_cfg_bool(cfg.get("qwen_allow_network"), False),
+                allow_web=_cfg_bool(cfg.get("qwen_web_access"), False),
                 extra_denylist=[str(x) for x in (cfg.get("qwen_bash_denylist") or [])
                                 if isinstance(x, str)],
                 extra_roots=[str(x) for x in (cfg.get("qwen_extra_roots") or [])
@@ -831,6 +828,9 @@ class QwenBackend:
         tools_on = _cfg_bool(cfg.get("qwen_tools"), True)
         names = cfg.get("qwen_tool_names")
         explicit_tools = isinstance(names, list) and bool(names)
+        requested_web_tools = bool(explicit_tools and
+                                   {"web_search", "read_webpage", "download_file"}
+                                   & {str(name) for name in names})
         specs = (available_tools(workspace,
                                  [str(n) for n in names] if explicit_tools
                                  else None)
@@ -842,7 +842,22 @@ class QwenBackend:
         if cfg.get("ask") is None:
             # 問不了就不要把工具端出去，不然它會問了以後拿到一句錯誤
             specs = [spec for spec in specs if spec.name != "ask_user"]
-        if not imagegen.find_runner(image_cfg.get("image_root") or ""):
+        selection_text = resume_state.question if resume_state else prompt
+        edit_requested = bool(has_image_context and re.search(
+            r"(?:改成|換成|修改|編輯|重繪|移除|加上|保留|edit|retouch|replace|remove)",
+            selection_text, re.IGNORECASE))
+        generate_ready = bool(imagegen.find_runner(image_cfg.get("image_root") or ""))
+        edit_ready = bool(imagegen.find_edit_runner(image_cfg.get("image_root") or ""))
+        if edit_requested and not edit_ready:
+            activity("這則訊息要求編輯附圖，但找不到 Qwen-Image-Edit runner；"
+                     "不會把重畫一張說成已在原圖上修改")
+            return _fail(
+                "這個專案找不到 Qwen-Image-Edit runner，無法執行原圖編輯。"
+                "請確認 image_root 內已安裝 mflux-generate-qwen-edit；"
+                "純文字重畫不會被當成已改圖。",
+                activities=activities,
+            )
+        elif not generate_ready and not (has_image_context and edit_ready):
             specs = [spec for spec in specs if spec.name != "generate_image"]
             image_cfg = {}
         if not tools_on:
@@ -851,10 +866,45 @@ class QwenBackend:
             tool_pack = "manual"
         elif _cfg_bool(cfg.get("qwen_dynamic_tools"), True):
             tool_pack, specs = select_tools_for_task(
-                specs, resume_state.question if resume_state else prompt,
+                specs, selection_text,
                 has_images=has_image_context)
         else:
             tool_pack = "full"
+        web_research_needed, web_download_needed = web_intents_for_task(
+            selection_text)
+        available_names = {spec.name for spec in specs}
+        web_unavailable = bool(
+            (web_research_needed
+             and not {"web_search", "read_webpage"} <= available_names)
+            or (web_download_needed and "download_file" not in available_names)
+        )
+        if web_unavailable:
+            if not workspace.allow_web:
+                reason = ("qwen_web_access 目前關閉；請在設定面板開啟受控 Web")
+            elif not tools_on:
+                reason = ("qwen_tools 目前關閉；請開啟 Qwen 工具層")
+            elif web_download_needed and not workspace.allows(NEED_WRITE):
+                reason = ("下載需要 workspace-write 權限；請調整 Qwen 工具權限")
+            else:
+                reason = ("所需工具未包含在 qwen_tool_names allowlist；請調整工具清單")
+            activity(f"這個要求需要尚未開放的 Web 工具（{reason}）；"
+                     "我不會用模型記憶冒充已查過最新來源或已下載")
+            if tools_on:
+                activity(f"工具層啟用（{workspace.permission}；pack=web-disabled）："
+                         "（這回合不注入工具）")
+            return _fail(
+                f"這個要求需要尚未開放的 Web 工具，無法驗證或下載。{reason}。"
+                "我沒有呼叫模型，因此不會用既有記憶冒充最新資料或已查來源。",
+                activities=activities,
+                completion={"tool_pack": "web-disabled",
+                            "task_completed": False,
+                            "missing_effects": ["web_access"]},
+            )
+        if requested_web_tools and not workspace.allow_web:
+            # A manual allowlist may name disabled tools even for a non-Web
+            # conversation.  Report the mismatch without blocking ordinary chat.
+            activity("qwen_tool_names 包含 Web 工具，但 qwen_web_access 目前關閉；"
+                     "這回合不會暴露那些工具")
         if tools_on:
             activity(f"工具層啟用（{workspace.permission}；pack={tool_pack}）："
                      + ("、".join(spec.name for spec in specs)
@@ -871,6 +921,7 @@ class QwenBackend:
                 workspace.root,
                 permission=workspace.permission,
                 allow_network=workspace.allow_network,
+                allow_web=workspace.allow_web,
                 tool_names=[spec.name for spec in specs],
                 extra=extra,
                 include_memory=_cfg_bool(cfg.get("qwen_project_memory"), True),
@@ -969,6 +1020,18 @@ class QwenBackend:
         )
 
         # ---------------------------------------------------- 跑迴圈
+        # 所有 capability/runner/path preflight 都通過後才啟動 54 GB 服務；
+        # 明知做不到的 Web/edit 任務不該先讓使用者等模型載入。
+        if self._stopped:
+            return _fail("已由使用者停止", activities=activities)
+        try:
+            base_url, started = _QWEN_MANAGER.ensure(cfg)
+        except BackendError as exc:
+            return _fail(f"Qwen {exc}", activities=activities)
+        if started:
+            activity("MLX 服務已啟動；首次回覆正在載入 Qwen3.8-27B（約 54 GB）")
+        if self._stopped:
+            return _fail("已由使用者停止", activities=activities)
         try:
             client = MlxClient(
                 base_url, flavor=flavor,

@@ -9,6 +9,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -114,6 +115,38 @@ class ImageServingTest(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(req, timeout=5)
             self.assertEqual(ctx.exception.code, 404, bad)
+            ctx.exception.close()
+
+    def test_image_delivery_failure_cannot_be_reported_as_success(self):
+        img = self._make_png()
+        base, _ = start_server({
+            "claude": make_fake(),
+            "codex": make_fake(
+                reply="圖已生成並顯示給你。",
+                images=[img],
+                completion={"task_completed": True,
+                            "required_effects": ["image"],
+                            "missing_effects": []},
+            ),
+        })
+        cid = api(base, "/api/new", {})["current"]["id"]
+        with mock.patch("ccb.chat.engine.store_image", return_value=None):
+            api(base, "/api/send",
+                {"text": "畫圖", "backend": "codex", "conv_id": cid})
+            st = wait_idle(base)
+
+        msg = st["current"]["messages"][-1]
+        self.assertFalse(msg["ok"])
+        self.assertFalse(msg.get("images"))
+        self.assertIn("無法複製", msg["error"])
+        self.assertNotIn("圖已生成並顯示", msg["text"])
+        rendered_text = "".join(
+            part.get("v", "") for part in msg.get("parts", [])
+            if part.get("t") == "text")
+        self.assertEqual(rendered_text, msg["text"])
+        self.assertNotIn("圖已生成並顯示", rendered_text)
+        self.assertFalse(msg["completion"]["task_completed"])
+        self.assertIn("image_delivery", msg["completion"]["missing_effects"])
 
 
 if __name__ == "__main__":

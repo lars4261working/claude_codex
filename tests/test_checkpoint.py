@@ -6,7 +6,7 @@ import unittest
 
 from ccb.agent.checkpoint import (build_checkpoint, is_resume_request,
                                   public_summary, restore_checkpoint, summary)
-from ccb.agent.completion import CompletionContract, ToolEvent
+from ccb.agent.completion import CompletionContract, ToolEvent, missing_effects
 
 
 class ResumeIntentTest(unittest.TestCase):
@@ -77,6 +77,32 @@ class CheckpointDataTest(unittest.TestCase):
         self.assertNotIn("/private/secret", shown)
         trusted = summary(restore_checkpoint(raw))
         self.assertIn("原始任務", trusted)
+
+    def test_web_queries_urls_and_sources_are_not_persisted(self):
+        contract = CompletionContract(require_web_source=True,
+                                      require_download=True)
+        events = [
+            ToolEvent(1, "web_search", True,
+                      url="https://search.example/?q=private-token"),
+            ToolEvent(2, "read_webpage", True, source_id="S1",
+                      url="https://docs.example/?token=secret"),
+            ToolEvent(3, "download_file", True,
+                      url="https://files.example/?token=secret",
+                      artifact="/tmp/data.bin", content_type="application/octet-stream",
+                      byte_count=12, sha256="a" * 64),
+        ]
+        raw = build_checkpoint("請下載並附來源", contract, events, [])
+        rendered = repr(raw)
+        self.assertNotIn("private-token", rendered)
+        self.assertNotIn("docs.example", rendered)
+        self.assertNotIn("files.example", rendered)
+        self.assertNotIn("source_id", rendered)
+        self.assertEqual(len(raw["events"]), 1)
+        self.assertEqual(raw["events"][0]["tool"], "download_file")
+        self.assertEqual(raw["events"][0]["sha256"], "a" * 64)
+        restored = restore_checkpoint(raw)
+        self.assertEqual(missing_effects(restored.contract, restored.events),
+                         ("web_source", "download"))
 
 
 if __name__ == "__main__":

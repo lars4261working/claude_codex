@@ -16,9 +16,11 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from ccb import imagejobs
 from ccb.agent import limits
 from ccb.agent.client import MlxClient
 from ccb.agent.loop import LoopConfig, run_agent_loop
@@ -781,6 +783,136 @@ class ImageToolTest(LoopTestBase):
     SCRIPT = [turn(tool_calls=[("generate_image", {"prompt": "一隻橘貓"})]),
               turn(text="畫好了，要調整嗎？")]
 
+    @staticmethod
+    def _job_snapshot(state, *, output=None, error=None, step=None,
+                      total=None, cancel_requested=False):
+        now = time.time()
+        return imagejobs.ImageJobSnapshot(
+            id="img-scripted", mode="generate", prompt_summary="一隻橘貓",
+            source_count=0, state=state,
+            queue_position=(1 if state == imagejobs.QUEUED
+                            else 0 if state == imagejobs.RUNNING else None),
+            submitted_at=now - 1,
+            started_at=(None if state == imagejobs.QUEUED else now - 0.5),
+            finished_at=(now if state in imagejobs.TERMINAL_STATES else None),
+            updated_at=now, elapsed=0.5, step=step, total=total,
+            output=str(output) if output is not None else None, error=error,
+            cancel_requested=cancel_requested)
+
+    class _ScriptedManager:
+        def __init__(self, snapshots):
+            self.snapshots = list(snapshots)
+            self.index = 0
+            self.submissions = []
+            self.waited = []
+            self.cancelled = []
+            self.running_seen = False
+            self.on_update = None
+
+        def submit(self, **kwargs):
+            self.submissions.append(kwargs)
+            self.on_update = kwargs.get("on_update")
+            snapshot = self.snapshots[0]
+            if self.on_update is not None:
+                self.on_update(snapshot)
+            return snapshot
+
+        def wait(self, job_id, timeout=None):
+            self.waited.append((job_id, timeout))
+            self.index = min(self.index + 1, len(self.snapshots) - 1)
+            snapshot = self.snapshots[self.index]
+            self.running_seen = self.running_seen or snapshot.state == imagejobs.RUNNING
+            if self.on_update is not None:
+                self.on_update(snapshot)
+            return snapshot
+
+        def cancel(self, job_id):
+            self.cancelled.append(job_id)
+            return True
+
+    @staticmethod
+    def _image_request_messages():
+        return [
+            {"role": "system", "content": "系統"},
+            {"role": "user", "content": "請幫我生成一張圖片"},
+        ]
+
+    def test_job_submit_waits_through_queue_and_running_until_succeeded(self):
+        output = self.root / "scripted-success.png"
+        output.write_bytes(b"png")
+        manager = self._ScriptedManager([
+            self._job_snapshot(imagejobs.QUEUED),
+            self._job_snapshot(imagejobs.RUNNING, step=3, total=8),
+            self._job_snapshot(imagejobs.SUCCEEDED, output=output,
+                               step=8, total=8),
+        ])
+        with mock.patch("ccb.agent.loop.imagejobs.default_manager",
+                        return_value=manager):
+            result = self.run_loop(
+                self.SCRIPT, image_config=self._fake_env(),
+                messages=self._image_request_messages())
+
+        self.assertEqual(len(manager.submissions), 1)
+        self.assertTrue(callable(manager.submissions[0]["runner"]))
+        self.assertEqual([job_id for job_id, _ in manager.waited],
+                         ["img-scripted", "img-scripted"])
+        self.assertTrue(any("已排隊" in item for item in result.activities))
+        self.assertTrue(any("3/8 步" in item for item in result.activities))
+        self.assertEqual([payload for kind, payload in self.events
+                          if kind == "image"], [str(output)])
+        self.assertTrue(result.completion["task_completed"])
+        self.assertIn("image", result.completion["satisfied_effects"])
+
+    def test_failed_job_never_emits_or_satisfies_an_image_effect(self):
+        manager = self._ScriptedManager([
+            self._job_snapshot(imagejobs.QUEUED),
+            self._job_snapshot(imagejobs.RUNNING),
+            self._job_snapshot(imagejobs.FAILED, error="runner exploded"),
+        ])
+        with mock.patch("ccb.agent.loop.imagejobs.default_manager",
+                        return_value=manager):
+            result = self.run_loop(
+                [turn(tool_calls=[("generate_image", {"prompt": "一隻橘貓"})]),
+                 turn(text="圖片沒有完成。")],
+                image_config=self._fake_env(),
+                messages=self._image_request_messages())
+
+        self.assertFalse([payload for kind, payload in self.events
+                          if kind == "image"])
+        self.assertFalse(result.completion["task_completed"])
+        self.assertIn("image", result.completion["missing_effects"])
+        tool_text = "\n".join(str(message.get("content") or "")
+                              for message in result.messages
+                              if message.get("role") == "tool")
+        self.assertIn("runner exploded", tool_text)
+
+    def test_stop_cancels_the_exact_job_and_cancelled_is_incomplete(self):
+        manager = self._ScriptedManager([
+            self._job_snapshot(imagejobs.QUEUED),
+            self._job_snapshot(imagejobs.RUNNING),
+            self._job_snapshot(imagejobs.CANCELLED,
+                               error=imagejobs.USER_STOPPED_ERROR),
+        ])
+
+        def stopped():
+            # Stop only after submit/wait has exposed running.  Once the exact
+            # cancel call is issued, let the loop finish its honest response.
+            return manager.running_seen and not manager.cancelled
+
+        with mock.patch("ccb.agent.loop.imagejobs.default_manager",
+                        return_value=manager):
+            result = self.run_loop(
+                [turn(tool_calls=[("generate_image", {"prompt": "一隻橘貓"})]),
+                 turn(text="圖片已停止。")],
+                image_config=self._fake_env(), stopped=stopped,
+                messages=self._image_request_messages())
+
+        self.assertEqual(manager.cancelled, ["img-scripted"])
+        self.assertFalse([payload for kind, payload in self.events
+                          if kind == "image"])
+        self.assertFalse(result.completion["task_completed"])
+        self.assertIn("image", result.completion["missing_effects"])
+
     def test_generated_file_is_emitted_as_an_image_event(self):
         result = self.run_loop(self.SCRIPT, image_config=self._fake_env())
         images = [payload for kind, payload in self.events if kind == "image"]
@@ -1226,8 +1358,10 @@ class PartsRecordingTest(unittest.TestCase):
         self.assertTrue(parts, "訊息要帶上時間序")
         # 假後端先送 deltas 再送 activities，所以順序應該是 text → act → act
         self.assertEqual([p["t"] for p in parts], ["text", "act", "act"])
-        self.assertEqual(parts[0]["v"], "先看結構。找到了。",
-                         "連續的文字片段要併成一段")
+        self.assertEqual(parts[0]["v"], "先看結構。\n\n找到了。",
+                         "連續的文字片段要併成一段，且與最終回答逐字一致")
+        self.assertEqual(parts[0]["v"], conv.messages[-1]["text"],
+                         "parts 不能保留與 authoritative final text 不同的串流版本")
         self.assertEqual(parts[1]["v"], "💭 想一下")
 
     def test_text_and_activities_fields_are_still_populated(self):

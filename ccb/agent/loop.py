@@ -20,7 +20,7 @@ import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .. import imagegen
+from .. import imagegen, imagejobs
 from . import checkpoint as checkpoint_mod, completion, limits, prompt as prompt_mod
 from .limits import claims_action
 from .client import (ClientError, MlxClient, StreamResult, ToolCall,
@@ -229,6 +229,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
     schema = openai_schema(specs) if specs else None
     ctx = ToolContext(workspace=workspace, bash_timeout=config.bash_timeout,
                       result_max_chars=config.result_max_chars,
+                      should_stop=is_stopped,
                       todos=[dict(item) for item in restored.todos] if restored else [],
                       events=list(restored.events) if restored else [])
     deadline = time.time() + config.turn_timeout
@@ -494,25 +495,67 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         raw_edit = str(edit_source).strip().lower()
         use_source = (raw_edit in ("true", "1", "yes", "y", "是", "on")
                       if raw_edit else bool(source_images))
-        if use_source:
-            if not source_images:
-                return ("錯誤：要求改圖，但這個回合沒有附上可用原圖。"
-                        "請告訴使用者把圖片拖進訊息後重試。")
-            note("本機改圖中——會把原圖交給 Qwen-Image-Edit，期間不會有別的動作")
-            path, error = imagegen.edit(
-                config.image_config, prompt, source_images,
-                on_activity=note, should_stop=is_stopped,
-                free_memory=config.free_memory)
-            verb = "編輯"
-        else:
-            note("本機生圖中——約兩分鐘，期間不會有別的動作")
-            path, error = imagegen.generate(
+        if use_source and not source_images:
+            return ("錯誤：要求改圖，但這個回合沒有附上可用原圖。"
+                    "請告訴使用者把圖片拖進訊息後重試。")
+
+        verb = "編輯" if use_source else "生成"
+        last_notice: tuple | None = None
+
+        def job_update(snapshot: imagejobs.ImageJobSnapshot) -> None:
+            nonlocal last_notice
+            signature = (snapshot.state, snapshot.queue_position, snapshot.step,
+                         snapshot.total, snapshot.cancel_requested)
+            if signature == last_notice:
+                return
+            last_notice = signature
+            if snapshot.state == imagejobs.QUEUED:
+                note(f"圖片工作 {snapshot.id} 已排隊（前方 "
+                     f"{max(0, (snapshot.queue_position or 1) - 1)} 個）")
+            elif snapshot.state == imagejobs.RUNNING:
+                if snapshot.cancel_requested:
+                    note(f"圖片工作 {snapshot.id} 正在停止並清理子行程…")
+                elif snapshot.step is not None and snapshot.total:
+                    note(f"圖片工作 {snapshot.id}：{snapshot.step}/{snapshot.total} 步，"
+                         f"{snapshot.elapsed:.0f} 秒")
+                elif snapshot.started_at:
+                    note(f"圖片工作 {snapshot.id} 開始{verb}")
+
+        def runner(cancel_event, progress):
+            stopped = lambda: is_stopped() or cancel_event.is_set()
+            if use_source:
+                return imagegen.edit(
+                    config.image_config, prompt, source_images,
+                    on_activity=note, on_progress=progress,
+                    should_stop=stopped, free_memory=config.free_memory)
+            return imagegen.generate(
                 config.image_config, prompt, text_mode=mode,
-                on_activity=note, should_stop=is_stopped,
-                free_memory=config.free_memory)
-            verb = "生成"
-        if error or path is None:
-            return f"錯誤：{error or '生圖沒有產生檔案'}"
+                on_activity=note, on_progress=progress,
+                should_stop=stopped, free_memory=config.free_memory)
+
+        manager = imagejobs.default_manager()
+        note("本機改圖工作準備中——原圖會交給 Qwen-Image-Edit"
+             if use_source else "本機生圖工作準備中——將由 serial FIFO 執行")
+        try:
+            submitted = manager.submit(
+                mode="edit" if use_source else "generate", prompt=prompt,
+                source_count=len(source_images) if use_source else 0,
+                runner=runner, on_update=job_update)
+        except Exception as exc:  # noqa: BLE001 — scheduler boundary
+            return f"錯誤：無法建立圖片工作：{exc}"
+        note(f"圖片工作編號：{submitted.id}")
+        snapshot = submitted
+        while snapshot.state not in imagejobs.TERMINAL_STATES:
+            if is_stopped():
+                manager.cancel(submitted.id)
+            current = manager.wait(submitted.id, timeout=0.5)
+            if current is None:
+                return f"錯誤：圖片工作 {submitted.id} 已從管理器消失"
+            snapshot = current
+
+        if snapshot.state != imagejobs.SUCCEEDED or not snapshot.output:
+            return f"錯誤：{snapshot.error or f'圖片工作 {snapshot.state}'}"
+        path = Path(snapshot.output)
         try:
             exists = path.is_file()
         except OSError:
@@ -662,7 +705,9 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                             "請立刻執行缺少的動作：修改請用 apply_patch/edit_file/"
                             "write_file；測試優先用 run_tests 並確認退出碼是 0；"
                             "圖片任務請真的呼叫 "
-                            "generate_image。完成後再根據真實結果回答。"
+                            "generate_image；網頁研究要先 web_search 再用 "
+                            "read_webpage 讀真實來源；下載要用 download_file 並確認"
+                            "檔案存在。完成後再根據真實結果回答。"
                         )})
                     continue
                 mark_incomplete(unmet, stream.text)
@@ -834,6 +879,11 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
     final_unmet = completion.missing_effects(contract, ctx.events)
     if final_unmet:
         mark_incomplete(final_unmet, result.text)
+    if contract.require_web_source or ctx.sources:
+        # Qwen 常會回答完整卻漏掉連結。footer 只接受 handler 登記的已讀來源，
+        # 不會把搜尋候選或模型自己編出的 URL 擢升成 citation；來源完全沒讀成
+        # 時也會把正文裡的幻覺 HTTPS URL 拿掉。
+        result.text = completion.append_source_footer(result.text, ctx.sources)
 
     if total_in or total_out:
         result.usage = {"input": total_in, "output": total_out, "cost": 0.0}

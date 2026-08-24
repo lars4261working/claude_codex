@@ -87,6 +87,10 @@ DEFAULTS = {
     # 預設離線——這是「對話不離開這台 Mac」承諾的一部分。開啟後 curl / git
     # clone / pip install 等網路指令才會被放行。
     "qwen_allow_network": False,
+    # 受控的原生網頁搜尋／讀頁／下載。和上面的任意 shell 網路刻意分開：
+    # 開這個只允許經過 SSRF、redirect、大小與 MIME 檢查的公開 HTTPS GET，
+    # 不會連帶放行 curl、遠端 Git 或套件安裝。預設關閉，維持本機隱私承諾。
+    "qwen_web_access": False,
     # 只開放這幾個工具（空清單 = 權限允許的全部）
     "qwen_tool_names": [],
     # 依 chat/read/coding/image 任務只注入必要工具；意圖不明或明確 allowlist 時

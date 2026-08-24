@@ -1130,6 +1130,10 @@ def _main(stdscr, project: Project, splash: bool | None = None) -> None:
     try:
         view.loop()
     finally:
+        # 關閉 TUI 時要同時收掉 running 與 queued 圖片工作；
+        # daemon worker 本身不夠，mflux 子行程可能在 Python 離開後繼續吃 GPU。
+        from .. import imagejobs
+        imagejobs.shutdown_default_manager(timeout=10)
         set_alt_scroll(False)
         set_bracketed_paste(False)
         set_mouse_reporting(False)

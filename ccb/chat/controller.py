@@ -14,12 +14,12 @@ import threading
 import time
 from pathlib import Path
 
+from .. import imagegen, imagejobs
 from ..config import Project
 from . import commands as commands_mod
 from . import compact as compact_mod
 from . import skills as skills_mod
 from .conversation import BACKENDS, Conversation
-from ..imagegen import generate as generate_image_file
 from .engine import TurnControl, run_turn, store_image
 
 _MODES = ("auto", *BACKENDS)   # auto / claude / codex / qwen
@@ -126,6 +126,13 @@ class TuiController:
         # 進行中的提問（R-H25）：{question, options, event, answer}
         self._ask = None
         self._ask_lock = threading.Lock()
+        # `/image` 不再佔住一條無名背景執行緒：工作交給 process-local FIFO，
+        # 這兩份集合只記錄「這個 TUI 提交的」job，避免取消到 Web/Qwen 的工作。
+        self._image_job_ids: set[str] = set()
+        self._image_job_owned: list[str] = []
+        # queued cancel callback 可在呼叫者執行緒觸發，同時 running job 也可能在
+        # worker 結束；terminal pair 的 snapshot/add/save/rollback 必須序列化。
+        self._image_finalize_lock = threading.Lock()
 
         self.conv = self._load_latest_or_new()
         self.mode, self.model = self.conv.recall_ui(default_mode=self.mode)
@@ -303,7 +310,8 @@ class TuiController:
         ("qwen_dynamic_tools", "Qwen 動態工具包", (True, False)),
         ("qwen_permission", "Qwen 權限",
          ("workspace-write", "read-only", "full-access")),
-        ("qwen_allow_network", "Qwen 網路", (False, True)),
+        ("qwen_web_access", "Qwen 受控網頁", (False, True)),
+        ("qwen_allow_network", "Qwen shell 網路", (False, True)),
         ("qwen_project_memory", "Qwen 專案記憶", (True, False)),
         ("qwen_enable_thinking", "Qwen 思考模式", (False, True)),
         ("qwen_reasoning_effort", "思考強度", ("low", "medium", "xhigh")),
@@ -324,6 +332,8 @@ class TuiController:
         ("qwen_tools", False): "關閉（純聊天）",
         ("qwen_allow_network", True): "允許（離線保證失效）",
         ("qwen_allow_network", False): "禁止（對話不出本機）",
+        ("qwen_web_access", True): "允許（只限受控公開 HTTPS）",
+        ("qwen_web_access", False): "禁止（預設）",
         ("qwen_dynamic_tools", True): "開（依任務只給必要工具）",
         ("qwen_dynamic_tools", False): "關（每回合給全部允許工具）",
         ("qwen_max_iterations", 20): "20 輪（預設）",
@@ -545,59 +555,159 @@ class TuiController:
     # ------------------------------------------------------------ 本機生圖
 
     def generate_image(self, prompt: str) -> None:
-        """`/image`：用本機 Qwen-Image 生一張圖。
-
-        走 `_run_background` 而不是一般回合：它會跑兩分鐘，要能被 /stop 打斷，
-        也要跟送訊息共用同一把 busy 鎖（不然會跟 LLM 搶記憶體頻寬）。
-        """
+        """`/image`：提交一個可查詢／可取消的 serial FIFO 圖片工作。"""
         prompt = (prompt or "").strip()
         if not prompt:
             self.notify("用法：/image 一隻貓坐在窗台上，逆光，淺景深")
             return
-        self._run_background("生圖中…", lambda: self._image_turn(prompt))
+        with self.busy_lock:
+            if self.busy and not self._image_job_ids:
+                self.notify("上一件事還在處理中，請稍候或 /stop")
+                return
+            self.busy = True
 
-    def _image_turn(self, prompt: str) -> None:
         cfg = self.project.config
-        self.conv.add_user(f"/image {prompt}")
-        # 借用「進行中的回覆」那條路：活動列才會即時跑出來。生一張圖兩分鐘，
-        # 全程不吭聲跟當機沒兩樣。
-        self.pending = {"backend": "qwen", "model": "Qwen-Image-2512",
-                        "text": "", "activities": [], "images": [], "parts": []}
-        self._touch()
+        conv = self.conv
+        activities: list[str] = []
+        finalized = threading.Event()
 
         def say(text: str) -> None:
-            if self.pending is not None:
-                self.pending["activities"].append(text)
-                self._add_part("act", text)
+            activities.append(str(text))
+            self.status = str(text)
             self._touch()
 
-        if cfg.get("image_unload_qwen", True):
-            from .backends import qwen_status, unload_qwen
-            if qwen_status()["running"]:
-                freed = unload_qwen()["rss"] / 1024 ** 3
-                say(f"已卸載本機 LLM，釋放約 {freed:.1f} GB"
-                    f"（兩顆 MLX 一起跑會互搶記憶體頻寬，實測慢 61%）")
+        def runner(cancel_event, progress):
+            if cfg.get("image_unload_qwen", True):
+                from .backends import qwen_status, unload_qwen
+                if qwen_status()["running"]:
+                    freed = unload_qwen()["rss"] / 1024 ** 3
+                    say(f"已卸載本機 LLM，釋放約 {freed:.1f} GB")
+            return imagegen.generate(
+                cfg, prompt, on_activity=say, on_progress=progress,
+                should_stop=cancel_event.is_set)
 
-        path, error = generate_image_file(
-            cfg, prompt, on_activity=say,
-            should_stop=lambda: self.control.stop_requested)
+        def updated(snapshot: imagejobs.ImageJobSnapshot) -> None:
+            if snapshot.id not in self._image_job_owned:
+                self._image_job_owned.append(snapshot.id)
+            if snapshot.state not in imagejobs.TERMINAL_STATES:
+                self._image_job_ids.add(snapshot.id)
+            if snapshot.state == imagejobs.QUEUED:
+                self.status = (f"圖片 {snapshot.id} 排隊中（第 "
+                               f"{snapshot.queue_position or 1} 位）")
+            elif snapshot.state == imagejobs.RUNNING:
+                if snapshot.cancel_requested:
+                    self.status = f"圖片 {snapshot.id} 停止並清理中…"
+                elif snapshot.step is not None and snapshot.total:
+                    self.status = (f"圖片 {snapshot.id}：{snapshot.step}/"
+                                   f"{snapshot.total} 步 · {snapshot.elapsed:.0f} 秒")
+                else:
+                    self.status = f"圖片 {snapshot.id} 生成中…"
+            elif not finalized.is_set():
+                finalized.set()
+                self._finalize_image_job(conv, prompt, activities, snapshot)
+            self._touch()
 
-        acts = list(self.pending["activities"]) if self.pending else []
-        parts = list(self.pending.get("parts") or []) if self.pending else []
-        self.pending = None
-        if error or path is None:
-            self.conv.add_assistant("qwen", "Qwen-Image-2512", "", False,
-                                    error=error or "生圖沒有產生檔案",
-                                    activities=acts, parts=parts)
-        else:
-            rel = store_image(self.images_dir, self.conv.id, str(path))
-            if rel:
-                parts.append({"t": "img", "v": rel})
-            self.conv.add_assistant(
-                "qwen", "Qwen-Image-2512", f"已生成：{prompt}", True,
-                activities=acts, images=[rel] if rel else None, parts=parts)
-        self.conv.save()
+        try:
+            submitted = imagejobs.default_manager().submit(
+                mode="generate", prompt=prompt, source_count=0,
+                runner=runner, on_update=updated)
+        except Exception as exc:  # noqa: BLE001 — scheduler boundary
+            with self.busy_lock:
+                self.busy = bool(self._image_job_ids)
+            self.status = ""
+            self.notify(f"建立圖片工作失敗：{exc}")
+            self._touch()
+            return
+        self.notify(f"已提交圖片工作 {submitted.id}；用 /jobs 查看，/cancel {submitted.id} 取消")
         self._touch()
+
+    def _finalize_image_job(self, conv: Conversation, prompt: str,
+                            activities: list[str],
+                            snapshot: imagejobs.ImageJobSnapshot) -> None:
+        """只在 manager 宣告 terminal 後，把一組完整 user/assistant pair 落盤。"""
+        acts = list(activities)
+        parts = [{"t": "act", "v": item} for item in acts]
+        self._image_finalize_lock.acquire()
+        original_count = len(conv.messages)
+        original_title = conv.title
+        original_updated = conv.updated
+        terminal_note = ""
+        try:
+            conv.add_user(f"/image {prompt}")
+            if snapshot.state == imagejobs.SUCCEEDED and snapshot.output \
+                    and Path(snapshot.output).is_file():
+                rel = store_image(self.images_dir, conv.id, snapshot.output)
+                if rel:
+                    parts.append({"t": "img", "v": rel})
+                    conv.add_assistant(
+                        "qwen", "Qwen-Image-2512", f"已生成：{prompt}", True,
+                        activities=acts, images=[rel], parts=parts)
+                    terminal_note = f"圖片工作 {snapshot.id} 完成"
+                else:
+                    error = ("圖片推論已完成，但無法複製到對話圖片目錄；"
+                             f"原始輸出仍在 {snapshot.output}")
+                    conv.add_assistant(
+                        "qwen", "Qwen-Image-2512", "", False,
+                        error=error, activities=acts, parts=parts)
+                    terminal_note = f"圖片工作 {snapshot.id}：{error}"
+            else:
+                error = snapshot.error or f"圖片工作 {snapshot.state}"
+                conv.add_assistant("qwen", "Qwen-Image-2512", "", False,
+                                   error=error, activities=acts, parts=parts)
+                terminal_note = f"圖片工作 {snapshot.id}：{error}"
+            conv.save()
+        except Exception as exc:  # noqa: BLE001 — terminal persistence boundary
+            # save() 失敗時不可讓只存在記憶體的訊息看起來已落盤。
+            del conv.messages[original_count:]
+            conv.title = original_title
+            conv.updated = original_updated
+            terminal_note = (f"圖片工作 {snapshot.id} 已結束，但終態無法保存：{exc}；"
+                             "忙碌狀態已解除")
+        finally:
+            self._image_finalize_lock.release()
+            # Persistence failure must never strand the owner in busy forever.
+            with self.busy_lock:
+                self._image_job_ids.discard(snapshot.id)
+                self.busy = bool(self._image_job_ids)
+            if self._image_job_ids:
+                self.status = f"還有 {len(self._image_job_ids)} 個圖片工作"
+            else:
+                self.status = ""
+            self.notify(terminal_note)
+            self._touch()
+
+    def image_job_lines(self) -> list[str]:
+        manager = imagejobs.default_manager()
+        rows = [manager.get(job_id) for job_id in reversed(self._image_job_owned)]
+        rows = [row for row in rows if row is not None]
+        if not rows:
+            return ["這個 TUI 尚未提交圖片工作"]
+        labels = {imagejobs.QUEUED: "排隊", imagejobs.RUNNING: "執行中",
+                  imagejobs.SUCCEEDED: "完成", imagejobs.FAILED: "失敗",
+                  imagejobs.CANCELLED: "已取消"}
+        lines = []
+        for row in rows[:20]:
+            progress = (f" {row.step}/{row.total} 步" if row.step is not None
+                        and row.total else "")
+            queue = (f" 第 {row.queue_position} 位" if row.state == imagejobs.QUEUED
+                     and row.queue_position else "")
+            lines.append(f"{row.id}　{labels.get(row.state, row.state)}{queue}{progress}　"
+                         f"{row.elapsed:.0f}s　{row.prompt_summary}")
+        return lines
+
+    def cancel_image_job(self, job_id: str = "latest") -> None:
+        manager = imagejobs.default_manager()
+        target = (job_id or "latest").strip()
+        if target == "latest":
+            target = next((value for value in reversed(self._image_job_owned)
+                           if (manager.get(value) is not None and
+                               manager.get(value).state not in imagejobs.TERMINAL_STATES)), "")
+        if not target or target not in self._image_job_owned:
+            self.notify("找不到這個 TUI 的可取消圖片工作")
+        elif manager.cancel(target):
+            self.notify(f"已要求取消圖片工作 {target}")
+        else:
+            self.notify(f"圖片工作 {target} 已結束或正在取消")
 
     # ------------------------------------------------------------ 問使用者
 
@@ -695,11 +805,13 @@ class TuiController:
         if not cfg.get("qwen_tools", True):
             return ["本機 Qwen 的工具層已關閉（config.json 的 qwen_tools=false）"]
         workspace = Workspace(self.project.root, permission=self.qwen_permission,
-                              allow_network=bool(cfg.get("qwen_allow_network")))
+                              allow_network=bool(cfg.get("qwen_allow_network")),
+                              allow_web=bool(cfg.get("qwen_web_access")))
         active = {spec.name for spec in available_tools(workspace)}
         lines = [
             f"Qwen 工具層：{self.qwen_permission}　"
-            f"網路{'允許' if cfg.get('qwen_allow_network') else '禁止'}　"
+            f"Web{'允許' if cfg.get('qwen_web_access') else '禁止'}　"
+            f"shell 網路{'允許' if cfg.get('qwen_allow_network') else '禁止'}　"
             f"每回合最多 {cfg.get('qwen_max_iterations', 12)} 輪",
         ]
         for spec in TOOL_SPECS:
@@ -1104,6 +1216,19 @@ class TuiController:
 
     def stop(self) -> None:
         if self.busy:
+            if self._image_job_ids:
+                manager = imagejobs.default_manager()
+                running = next((job_id for job_id in reversed(self._image_job_owned)
+                                if (manager.get(job_id) is not None and
+                                    manager.get(job_id).state == imagejobs.RUNNING)), "")
+                if running:
+                    manager.cancel(running)
+                    self.status = f"圖片 {running} 停止並清理中…"
+                    self.notices.append(f"已要求停止圖片工作 {running}")
+                else:
+                    self.notices.append("圖片工作仍在排隊；請用 /cancel <job-id> 取消指定工作")
+                self._touch()
+                return
             self.control.stop()
             # 正在等使用者回答時也要醒過來，不然要一直卡到逾時才停得掉
             with self._ask_lock:

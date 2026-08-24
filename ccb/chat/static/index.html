@@ -167,6 +167,17 @@
   #status { margin-left: auto; font-size: 13px; color: var(--dim); display: flex; gap: 8px; align-items: center; }
   #stopBtn { background: var(--err); color: #fff; border: 0; border-radius: 8px; padding: 6px 12px; cursor: pointer; display: none; }
   #inputRow { display: flex; gap: 8px; align-items: flex-end; }
+  #imageJobs { display: none; gap: 6px; margin: 0 0 8px; flex-direction: column; }
+  #imageJobs.on { display: flex; }
+  .jobCard {
+    display: flex; align-items: center; gap: 8px; padding: 6px 9px;
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
+    font-size: 12px; color: var(--dim);
+  }
+  .jobCard .jobPrompt { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .jobCard .jobState { color: var(--text); white-space: nowrap; }
+  .jobCard button { border: 0; border-radius: 6px; background: var(--err); color: #fff;
+                    padding: 3px 8px; cursor: pointer; }
   #textInput {
     flex: 1; resize: none; min-height: 44px; max-height: 200px;
     background: var(--panel2); color: var(--text); border: 1px solid var(--border);
@@ -196,6 +207,7 @@
 <main id="main">
   <div id="messages"></div>
   <div id="composer">
+    <div id="imageJobs"></div>
     <div id="controls">
       <div class="seg" id="backendSeg">
         <button data-b="auto" class="auto">自動</button>
@@ -281,7 +293,14 @@
         </select>
       </div>
       <div class="row">
-        <label for="setNet">網路</label>
+        <label for="setWeb">受控網頁</label>
+        <select id="setWeb">
+          <option value="off">禁止（預設，維持離線）</option>
+          <option value="on">允許（公開 HTTPS 搜尋／讀頁／下載）</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="setNet">shell 網路</label>
         <select id="setNet">
           <option value="off">禁止（對話不離開這台電腦）</option>
           <option value="on">允許（curl / git clone 等可執行）</option>
@@ -392,6 +411,7 @@ let modelChoice = { claude: "", codex: "", qwen: "" }; // 使用者手動選過�
 let pendingBubble = null;                       // 進行中的 assistant 泡泡
 let streamMeta = { backend: "claude", model: "" }; // 進行中串流的真實後端（勿用 UI 選取值）
 let autoScroll = true;                          // 使用者捲上去看歷史時暫停自動捲動
+let imageJobs = new Map();                      // process-local 圖片工作快照
 
 const $ = id => document.getElementById(id);
 
@@ -399,7 +419,22 @@ const $ = id => document.getElementById(id);
 function esc(s) {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
-function renderMarkdown(s) {
+function safeSourceLinks(s) {
+  // 只把完整的 HTTPS Markdown link 變成 anchor。URL 的引號、括號與空白
+  // 一律不接受；javascript:/data: 等 scheme 保留純文字，避免把模型輸出變 XSS。
+  return s.replace(/\[([^\]\n]+)\]\((https:\/\/[^\s<>"'()]+)\)/g,
+    (whole, label, escapedUrl) => {
+      const rawUrl = escapedUrl.replace(/&amp;/g, "&");
+      try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol !== "https:" || parsed.username || parsed.password)
+          return whole;
+      } catch (_) { return whole; }
+      return `<a href="${escapedUrl}" target="_blank" ` +
+             `rel="noopener noreferrer nofollow">${label}</a>`;
+    });
+}
+function renderMarkdown(s, allowLinks = true) {
   const escaped = esc(s);
   const parts = escaped.split(/```/);           // 偶數段一般文字、奇數段程式碼
   let out = "";
@@ -409,9 +444,17 @@ function renderMarkdown(s) {
       const code = nl >= 0 ? part.slice(nl + 1) : part;   // 去掉語言標記行
       out += "<pre><code>" + code + "</code></pre>";
     } else {
-      out += part
-        .replace(/`([^`\n]+)`/g, "<code>$1</code>")
-        .replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+      // 先切開行內程式碼，再只對 prose 做連結化。否則
+      // `[S1](https://unread.example/)` 會在 <code> 內重新變成可點的假引用。
+      const inline = part.split(/(`[^`\n]+`)/g);
+      inline.forEach(piece => {
+        if (piece.startsWith("`") && piece.endsWith("`")) {
+          out += "<code>" + piece.slice(1, -1) + "</code>";
+          return;
+        }
+        const formatted = piece.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
+        out += allowLinks ? safeSourceLinks(formatted) : formatted;
+      });
     }
   });
   return out;
@@ -548,7 +591,8 @@ function pendingDelta(text) {
   }
   const block = pendingBubble.textBlock;
   block.dataset.raw += text;
-  block.innerHTML = renderMarkdown(block.dataset.raw) + '<span class="cursor"></span>';
+  // 串流尚未通過來源 registry 的終態修正，不先把模型 URL 擢升成可點 citation。
+  block.innerHTML = renderMarkdown(block.dataset.raw, false) + '<span class="cursor"></span>';
   scrollBottom();
 }
 function pendingActivity(text) {
@@ -595,10 +639,52 @@ function setBackend(b) {
 
 function setBusy(on, label) {
   busy = on;
-  $("sendBtn").disabled = on;
+  // 圖片 manager 可以安全地 serial queue 多張；一般模型回覆仍維持一次一則。
+  $("sendBtn").disabled = on && !hasActiveImageJobs();
   $("stopBtn").style.display = on ? "" : "none";
   $("statusText").innerHTML = on
     ? `<span class="spinner"></span> ${esc(label || "回覆中…")}` : "";
+}
+
+function hasActiveImageJobs() {
+  return [...imageJobs.values()].some(j => j.state === "queued" || j.state === "running");
+}
+
+function jobStateText(job) {
+  if (job.state === "queued") return `排隊第 ${job.queue_position || 1} 位`;
+  if (job.state === "running") {
+    if (job.cancel_requested) return "停止並清理中";
+    if (job.step != null && job.total) return `${job.step}/${job.total} 步 · ${Math.round(job.elapsed || 0)}s`;
+    return `執行中 · ${Math.round(job.elapsed || 0)}s`;
+  }
+  return ({ succeeded: "完成", failed: "失敗", cancelled: "已取消" })[job.state] || job.state;
+}
+
+function renderImageJobs(rows) {
+  (rows || []).forEach(job => imageJobs.set(job.id, job));
+  const tray = $("imageJobs");
+  const jobs = [...imageJobs.values()].sort((a, b) => b.submitted_at - a.submitted_at).slice(0, 6);
+  tray.innerHTML = "";
+  jobs.forEach(job => {
+    const card = document.createElement("div");
+    card.className = "jobCard";
+    card.innerHTML = `<span class="jobState">${esc(jobStateText(job))}</span>` +
+      `<span class="jobPrompt">${esc(job.id)} · ${esc(job.prompt_summary || "")}</span>`;
+    card.querySelector(".jobPrompt").title = job.prompt_summary || "";
+    if (job.state === "queued" || job.state === "running") {
+      const cancel = document.createElement("button");
+      cancel.textContent = "取消";
+      cancel.onclick = async () => {
+        const res = await api(`/api/image/jobs/${encodeURIComponent(job.id)}/cancel`, {});
+        if (res.error) alert(res.error);
+      };
+      card.appendChild(cancel);
+    }
+    tray.appendChild(card);
+  });
+  tray.classList.toggle("on", jobs.length > 0);
+  const active = jobs.find(j => j.state === "running") || jobs.find(j => j.state === "queued");
+  if (active) setBusy(true, `圖片 ${jobStateText(active)}`);
 }
 
 // ---------------- API ----------------
@@ -660,13 +746,25 @@ function renderState(st) {
   autoScroll = true;
   st.current.messages.forEach(addMessage);
   scrollBottom(true);
+  imageJobs = new Map();
+  renderImageJobs(st.image_jobs || []);
   setBusy(st.busy, "回覆中…");
   setBackend(backend);
 }
 
 async function send() {
   const text = $("textInput").value.trim();
-  if (!text || busy) return;
+  if (!text) return;
+  const imageMatch = text.match(/^\/image\s+([\s\S]+)$/i);
+  if (imageMatch) {
+    const res = await api("/api/image/jobs", { prompt: imageMatch[1].trim() });
+    if (res.error) { alert(res.error); return; }
+    if (res.job) renderImageJobs([res.job]);
+    $("textInput").value = "";
+    $("textInput").style.height = "auto";
+    return;
+  }
+  if (busy) return;
   const res = await api("/api/send", {
     text, backend, conv_id: currentId,
     model: backend === "auto" ? "" : $("modelInput").value.trim(),
@@ -702,6 +800,20 @@ function connectSSE() {
       // 別的分頁改了設定：面板開著就同步，關著的話下次開會重抓
       if ($("settingsMask").classList.contains("on"))
         api("/api/settings").then(renderSettings);
+      return;
+    }
+    if (ev.type === "image_job") {
+      if (!ev.conv || ev.conv === currentId) renderImageJobs([ev.job]);
+      if (ev.job && ["succeeded", "failed", "cancelled"].includes(ev.job.state)) {
+        const anyActive = hasActiveImageJobs();
+        setBusy(anyActive, anyActive ? "圖片工作進行中…" : "");
+      }
+      return;
+    }
+    if (ev.type === "image_job_error") {
+      setBusy(hasActiveImageJobs(), "");
+      alert(ev.error || "圖片工作終態無法保存");
+      api("/api/state").then(renderState);
       return;
     }
     if (ev.conv && ev.conv !== currentId) return;  // 不是這個畫面的對話
@@ -805,6 +917,7 @@ function renderSettings(s) {
   // Qwen 工具層
   $("setTools").value = s.qwen_tools ? "on" : "off";
   $("setQperm").value = s.qwen_permission || "workspace-write";
+  $("setWeb").value = s.qwen_web_access ? "on" : "off";
   $("setNet").value = s.qwen_allow_network ? "on" : "off";
   $("setMemory").value = s.qwen_project_memory ? "on" : "off";
   $("setThink").value = s.qwen_enable_thinking ? "on" : "off";
@@ -822,7 +935,9 @@ function renderSettings(s) {
   if (s.qwen_permission === "full-access")
     qwarn.push("⚠ full-access：路徑邊界與危險指令攔截全部解除，等同把 shell 交給模型。");
   if (s.qwen_allow_network)
-    qwarn.push("⚠ 已允許網路：「對話不離開這台電腦」的保證不再成立。");
+    qwarn.push("⚠ 已允許 shell 網路：curl、remote Git 與安裝指令可以連線。");
+  if (s.qwen_web_access)
+    qwarn.push("⚠ 已允許受控 Web：搜尋詞與讀取的公開網頁會離開本機。");
   $("qwenWarn").style.display = qwarn.length ? "block" : "none";
   $("qwenWarn").innerHTML = qwarn.map(esc).join("<br>");
 
@@ -861,6 +976,7 @@ $("setBias").onchange = (e) => applySetting({ route_bias: e.target.value });
 $("setRouter").onchange = (e) => applySetting({ router_backend: e.target.value });
 $("setTools").onchange = (e) => applySetting({ qwen_tools: e.target.value === "on" });
 $("setQperm").onchange = (e) => applySetting({ qwen_permission: e.target.value });
+$("setWeb").onchange = (e) => applySetting({ qwen_web_access: e.target.value === "on" });
 $("setNet").onchange = (e) => applySetting({ qwen_allow_network: e.target.value === "on" });
 $("setMemory").onchange = (e) => applySetting({ qwen_project_memory: e.target.value === "on" });
 $("setThink").onchange = (e) => applySetting({ qwen_enable_thinking: e.target.value === "on" });

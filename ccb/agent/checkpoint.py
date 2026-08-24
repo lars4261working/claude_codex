@@ -50,7 +50,11 @@ def build_checkpoint(question: str, contract: CompletionContract,
     now = time.time()
     created = _number((previous or {}).get("created_at"), now)
     event_list = list(events)
-    safe_events = [_event_to_dict(event) for event in event_list[-MAX_EVENTS:]]
+    # Search queries and final URLs can contain tokens or private terms. Source registry is
+    # process-local; continuation deliberately re-runs Web research instead of persisting it.
+    persistable = [event for event in event_list
+                   if event.tool not in {"web_search", "read_webpage"}]
+    safe_events = [_event_to_dict(event) for event in persistable[-MAX_EVENTS:]]
     safe_todos = []
     for item in list(todos)[:MAX_TODOS]:
         if not isinstance(item, dict):
@@ -66,12 +70,14 @@ def build_checkpoint(question: str, contract: CompletionContract,
             "require_mutation": bool(contract.require_mutation),
             "require_tests": bool(contract.require_tests),
             "require_image": bool(contract.require_image),
+            "require_web_source": bool(contract.require_web_source),
+            "require_download": bool(contract.require_download),
             "tests_opted_out": bool(contract.tests_opted_out),
         },
         "events": safe_events,
         "todos": safe_todos,
-        "phase": derive_phase(contract, event_list).value,
-        "missing_effects": list(missing_effects(contract, event_list)),
+        "phase": derive_phase(contract, persistable).value,
+        "missing_effects": list(missing_effects(contract, persistable)),
         "repair_attempts": max(0, min(100, int(repair_attempts or 0))),
         "created_at": created,
         "updated_at": now,
@@ -89,6 +95,8 @@ def restore_checkpoint(raw) -> RestoredCheckpoint | None:
         require_mutation=bool(spec.get("require_mutation")),
         require_tests=bool(spec.get("require_tests")),
         require_image=bool(spec.get("require_image")),
+        require_web_source=bool(spec.get("require_web_source")),
+        require_download=bool(spec.get("require_download")),
         tests_opted_out=bool(spec.get("tests_opted_out")),
     )
     if not contract.is_action:
@@ -159,11 +167,12 @@ def public_summary(raw) -> str | None:
 def _event_to_dict(event: ToolEvent) -> dict:
     data = {"sequence": int(event.sequence), "tool": str(event.tool)[:100],
             "ok": bool(event.ok), "timed_out": bool(event.timed_out)}
-    for key in ("path", "artifact", "test_framework"):
+    for key in ("path", "artifact", "test_framework", "content_type", "sha256"):
         value = getattr(event, key)
         if isinstance(value, str) and value:
             data[key] = value[:MAX_TEXT]
-    for key in ("returncode", "tests_passed", "tests_failed", "tests_skipped"):
+    for key in ("returncode", "tests_passed", "tests_failed", "tests_skipped",
+                "byte_count"):
         value = getattr(event, key)
         if isinstance(value, int):
             data[key] = value
@@ -186,10 +195,11 @@ def _event_from_dict(item, sequence: int) -> ToolEvent | None:
         if item["tool"] != "run_tests" and not is_test_command(command):
             command = None
     values = {}
-    for key in ("path", "artifact", "test_framework"):
+    for key in ("path", "artifact", "test_framework", "content_type", "sha256"):
         value = item.get(key)
         values[key] = value[:MAX_TEXT] if isinstance(value, str) else None
-    for key in ("returncode", "tests_passed", "tests_failed", "tests_skipped"):
+    for key in ("returncode", "tests_passed", "tests_failed", "tests_skipped",
+                "byte_count"):
         value = item.get(key)
         values[key] = value if isinstance(value, int) else None
     return ToolEvent(
@@ -202,6 +212,9 @@ def _event_from_dict(item, sequence: int) -> ToolEvent | None:
         tests_passed=values["tests_passed"],
         tests_failed=values["tests_failed"],
         tests_skipped=values["tests_skipped"],
+        content_type=values["content_type"],
+        byte_count=values["byte_count"],
+        sha256=values["sha256"],
     )
 
 

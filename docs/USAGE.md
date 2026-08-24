@@ -208,6 +208,7 @@ Qwen 現在不只是離線聊天，而是**有工具的本機代理**——預�
 | 「ccb 專案裡哪裡有處理 session_id 的程式碼」 | 呼叫 `search_text` / `glob_files` 找，回報檔案與行號 |
 | 「跑一下測試」 | 優先呼叫 `run_tests` 自動辨識 runner，回報結構化通過／失敗數 |
 | 「幫我把這個函式的錯誤訊息改成中文」 | 先 `read_file` 確認實際內容，再用 `apply_patch` 或 `edit_file` 修改 |
+| 「搜尋官方網站目前的最新版本並附來源」 | 能力開啟時先 `web_search`，再 `read_webpage` 讀真實來源；沒讀到就不能宣稱已查證 |
 
 回合進行中，畫面上會即時顯示一行行的活動列，例如：
 
@@ -220,11 +221,13 @@ Qwen 現在不只是離線聊天，而是**有工具的本機代理**——預�
 `⚙` 後面是工具名稱與參數摘要（路徑、搜尋樣式、指令內容的前幾十字），
 讓你不必等回合結束就知道它正在做什麼。
 
-靜態 registry 共 15 個工具：`read_file`、`write_file`、`edit_file`、
+靜態 registry 共 18 個工具：`read_file`、`write_file`、`edit_file`、
 `apply_patch`、`list_dir`、`glob_files`、`search_text`、`git_status`、
 `git_diff`、`run_tests`、`run_bash`、`todo`、`ask_user`、`explore`、
-`generate_image`。預設開啟 `qwen_dynamic_tools`，每回合依 chat / read /
-coding / image 意圖只把必要 schema 送給模型；意圖不明才退回完整集合。
+`generate_image`、`web_search`、`read_webpage`、`download_file`。最後三個另受
+`qwen_web_access` 控制且預設關閉。預設開啟 `qwen_dynamic_tools`，每回合依
+chat / read / coding / image / web 意圖只把必要 schema 送給模型；意圖不明才
+退回目前 capability 允許的完整集合。
 預設權限是 `workspace-write`
 （只能在專案目錄內讀寫、執行指令；破壞性指令如 `rm -rf` / `sudo` /
 關機，以及網路指令如 `curl` / `git push` / `pip install` 一律被安全規則
@@ -233,8 +236,32 @@ coding / image 意圖只把必要 schema 送給模型；意圖不明才退回完
 字元上限，超過會自動截斷並提示「已省略」，避免把本機模型的注意力灌爆。
 
 不想開對話、也不想等模型載入，直接在終端機執行 `ccb tools` 就能看到目前
-專案的工具層設定：啟用狀態、權限模式、網路是否放行、每回合上限，以及
+專案的工具層設定：啟用狀態、權限模式、受控 Web／shell 網路是否放行、每回合上限，以及
 每個工具目前是 ✓ 可用還是 ✗ 被擋（附原因，例如「權限不足」）。
+
+#### 受控 Web 與 shell 網路不是同一個開關
+
+`qwen_web_access: true` 只提供三個原生工具：搜尋、讀公開 HTTPS 靜態頁、下載一個
+有大小上限的新檔。它只允許 HTTPS/443，會逐次驗證 DNS 與 redirect、拒絕 localhost／
+私網、環境 proxy、cookie、認證、壓縮 body 與過大回應；網頁文字會標成不受信任資料。
+搜尋結果只是候選，真正的 citation 必須來自成功的 `read_webpage`。預設搜尋 adapter
+是 DuckDuckGo HTML，沒有 SLA，遇到 CAPTCHA、限流或版面改動會乾淨失敗。
+「搜尋／查一下」與 `search for` / `look up`，或明確要求來源／連結／
+references，都會建立已讀來源義務；但「搜尋 app.py」、「查工作區 config」、
+`List references in README.md` 這種明確本機目標仍走檔案工具。同一句另有
+「網路／官方／最新」、online/current/official 或 HTTPS URL 才升為 Web。
+若要求「下載後摘要／說明」，完成條件會同時要求檔案落地與成功讀頁；
+純 binary 下載則不會被強迫當成可讀網頁。
+
+模型在串流階段打出的 URL 先保持不可點；只有終態驗證後、在已讀
+source registry 裡的 HTTPS 來源才會變連結。程式碼區塊或行內程式碼裡的
+Markdown URL 始終只是 literal code，不會被 UI 重新變成可點引用。
+
+`qwen_allow_network: true` 則會放行 `curl`、remote Git、套件安裝等 shell 網路，權力
+大得多。只想查文件時開前者即可，不必開後者。受控 Web 不含 JavaScript browser、
+登入/cookie、Cloudflare 繞過、表單、上傳或 PDF/Office 解析。
+取消在 request 前與 body chunk 間生效；若當下正卡在系統的 DNS、connect、
+TLS 或 read call，最壞要等該 socket timeout，不是硬即時搶佔。
 
 完整的設定項與設計理由見 [README.md](../README.md#qwen-工具層設定) 與
 [docs/ARCHITECTURE.md](ARCHITECTURE.md#本機-qwen-的代理層)。
@@ -325,12 +352,12 @@ ccb tui（↑↓ 選，Enter 確定，Esc 直接開始）
 
 **指令**（打 `/` 開頭，跟一般訊息一樣直接送出，不必額外觸發）
 
-一共 30 個，分「做事 / 上下文 / 輸出 / 設定 / 其他」五組，輸入時有補全與錯字建議；
+一共 39 個，分「做事 / 上下文 / 輸出 / 設定 / 其他」五組，輸入時有補全與錯字建議；
 完整表格見下一節 [ccb tui 的斜線指令](#ccb-tui-的斜線指令)。常用的幾個：
 
 `/auto` `/claude` `/codex` `/qwen` 切後端 · `/model <名稱>` 設模型 · `/again` 換一個 AI 重答
 · `/compact` 壓縮對話 · `/copy` 複製回覆 · `/perm` 切 Claude 權限 · `/sandbox` 切 Codex 沙箱
-· `/new` `/stop` `/help` `/quit`。
+· `/image` `/jobs` `/cancel` 管理圖片工作 · `/new` `/stop` `/help` `/quit`。
 
 **底部版面**
 
@@ -356,6 +383,12 @@ ccb tui（↑↓ 選，Enter 確定，Esc 直接開始）
 `.ai-shared/chat/images/<對話 id>/` 底下。
 生圖有兩條路：`/image <描述>` 直接用本機 Qwen-Image（約兩分鐘），或讓
 自動路由判給 Qwen 由它自己叫 `generate_image` 工具。
+兩條路都進同一個 process-local serial FIFO；畫面會顯示 job id、排隊位置、步數與
+elapsed。`/jobs` 查看、`/cancel <job-id>` 取消指定工作，`/stop` 取消目前正在跑的
+那一張並等整個 runner process group（含子孫行程）清理完成。重開 ccb 後工作與
+記憶體內 history 不會續跑。
+推論輸出必須成功複製到對話圖庫才會標成「已顯示」；若圖庫無法寫入，
+回覆會改標失敗、保留原始輸出路徑，不會把沒交付的圖報成功。
 skill 選單只在 `/claude` 或 `/codex` 模式有內容（auto 模式請先切到後端）。
 滑鼠**預設開啟**：滾輪捲動、**拖曳選取放開就複製**、點一下展開那一段思考。
 框選是 ccb 自己做的（終端機原生的框選在滑鼠回報開著時本來就會失效），
@@ -391,6 +424,9 @@ skill 選單只在 `/claude` 或 `/codex` 模式有內容（auto 模式請先切
 | `/model` | `[名稱]` | | 設定模型（空白＝該後端預設） |
 | `/again` | `[後端]` | `/retry` | 換一個 AI 重答上一題——ccb 的招牌動作 |
 | `/rewind` | | `/undo` | 撤回上一輪，問題放回輸入框 |
+| `/image` | `<描述>` | `/img` | 提交本機 Qwen-Image 工作 |
+| `/jobs` | | | 查看圖片工作佇列、步數與耗時 |
+| `/cancel` | `[job-id\|latest]` | | 取消指定或最近的圖片工作 |
 | `/stop` | | | 停止進行中的回覆 |
 | `/new` | | `/clear`、`/reset` | 開一個新對話（沿用目前的 AI） |
 | `/resume` | | `/conv` | 切換到其他對話 |
@@ -426,7 +462,6 @@ skill 選單只在 `/claude` 或 `/codex` 模式有內容（auto 模式請先切
 | `/route` | | | 自動模式的路由表（為什麼沒選到 Qwen） |
 | `/prompt` | `[名稱\|off]` | | 切換 AI 的取向（自訂提示詞設定檔） |
 | `/bias` | `[取向]` | | 自動路由取向：balanced/local/quality/fast |
-| `/image` | `<描述>` | `/img` | 本機生圖（Qwen-Image，約兩分鐘） |
 | `/mouse` | | | 切換滑鼠（預設開：滾輪＋拖曳複製＋點開思考） |
 
 #### 其他
@@ -841,10 +876,11 @@ ccb --version / --help
 
   // 本機 Qwen 的工具層 / harness（ccb/agent/）
   "qwen_tools": true,                    // false = 退回純聊天模式
-  "qwen_dynamic_tools": true,            // 依任務只注入 chat/read/coding/image 工具包
+  "qwen_dynamic_tools": true,            // 依任務只注入 chat/read/coding/image/web 工具包
   "qwen_permission": "workspace-write",  // read-only / workspace-write / full-access
   "qwen_allow_network": false,           // true 才放行 curl / git clone / pip install 等
-  "qwen_tool_names": [],                 // 只開放清單內工具，空 = 權限允許的 15 個註冊工具
+  "qwen_web_access": false,              // 受控公開 HTTPS 搜尋／讀頁／下載；不放行 shell 網路
+  "qwen_tool_names": [],                 // 空 = 權限與 capability 允許的工具（registry 共 18 個）
   "qwen_bash_denylist": [],              // 專案自訂指令黑名單（正規表示式）
   "qwen_project_memory": true,           // 是否載入 CLAUDE.md / AGENTS.md / QWEN.md
   "qwen_max_iterations": 20,             // 一回合最多幾輪「模型→工具→模型」
@@ -976,7 +1012,8 @@ Codex、其他→Claude 預設），所以自動模式永遠不會用到本機�
 
 **Q：怎麼用本機生圖？**
 `/image 一隻橘貓坐在木窗台上，午後逆光，淺景深，寫實攝影`。1328×1328 一張約
-兩分鐘，中途可以 `/stop`。完成後以 `🖼 圖片：<路徑>` 呈現，`Ctrl+O` 開圖。
+兩分鐘；送出後用 `/jobs` 看 id／排隊／步數，中途可 `/cancel <job-id>`，`/stop`
+則停止正在跑的圖片。完成後以 `🖼 圖片：<路徑>` 呈現，`Ctrl+O` 開圖。
 
 **圖上要出現字就用「」框起來**，例如
 `/image 木質招牌，毛筆寫著「靜心茶寮」，午後陽光斜射，淺景深`。偵測到文字類
@@ -1037,7 +1074,12 @@ Codex、其他→Claude 預設），所以自動模式永遠不會用到本機�
 它繞太多圈才收斂，把 `.ai-shared/config.json` 的 `qwen_max_iterations`
 （預設 12）調小，逼它更早進入最後一輪、關閉工具、直接給答案。
 
-**Q：想讓 Qwen 能連網（下載套件、`git clone` 之類）？**
+**Q：只想讓 Qwen 搜尋／讀公開網頁？**
+把 `qwen_web_access` 設成 `true`。搜尋詞與讀取的公開頁會離開本機，但 shell 仍然
+離線；下載只會建立工作區內的新檔，不覆寫、不解壓、不執行。若要求最新資訊而
+這個能力關閉，Qwen 會明說未查證，不用模型記憶冒充搜尋結果。
+
+**Q：想讓 Qwen 能跑任意網路指令（下載套件、`git clone` 之類）？**
 把 `qwen_allow_network` 設成 `true`。**這會破壞「Qwen 的對話不會離開這台
 Mac」的離線保證**——`curl` / `git clone` / `pip install` 等網路指令會被
 放行，請只在你信任的專案裡開。
@@ -1130,11 +1172,14 @@ Codex 沒有專案層級的 turn-end hook。替代方案：`ccb watch`（輪詢�
 - 交接檔只收**你和 AI 的對話文字**，不含工具執行過程與思考過程
   （這是刻意的：那些雜訊很大，且對方 AI 可以自己重看程式碼）。
 - 子代理（subagent）對話一律略過，避免重複與噪音。
-- Qwen 現在有 15 個註冊工具，依任務動態注入檔案、patch、Git、測試、shell、
-  規劃、探索或圖片能力；但沒有 Claude/Codex 的內建 skill 選單整合（`Ctrl+K` skill
+- Qwen 現在有 18 個註冊工具，依任務動態注入檔案、patch、Git、測試、shell、
+  規劃、探索、圖片或受控 Web 能力；但沒有 Claude/Codex 的內建 skill 選單整合（`Ctrl+K` skill
   選單只在 `/claude` 或 `/codex` 模式有內容）；工具的存取範圍僅限專案
   目錄，且受 `qwen_permission` 限制。
 - Windows 未測試（路徑代稱規則與擴充套件路徑不同）。
+- 圖片工作目前是**單一 ccb process 內 serial 執行**；沒有跨重啟續跑、遮罩式局部
+  inpainting、逐步預覽或同時跑兩張。Qwen-Image-Edit 本身沒有 mask conditioning，
+  所以只能用原圖＋文字條件做 edit，不能把它標成真正的 masked inpainting。
 
 
 ### 一邊跑 LLM 一邊生圖

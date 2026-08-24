@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -44,6 +45,9 @@ HEARTBEAT_SECONDS = 15
 _STEP = re.compile(rb"(\d{1,4})/(\d{1,4})")
 # 失敗時回報多少行輸出（mflux 的 traceback 重點在最後面）
 ERROR_TAIL_LINES = 12
+# 使用者停止時先讓 runner 正常清理；仍未退出才收掉整個 process group。
+_TERMINATE_GRACE_SECONDS = 2.0
+_KILL_GRACE_SECONDS = 5.0
 
 # 會讓「文字渲染」變成成敗關鍵的字眼。命中就走 16 步不掛 LoRA（README 第 7 節）。
 _TEXT_HINTS = (
@@ -153,7 +157,8 @@ def output_path(out_dir, stamp: str | None = None) -> Path:
 
 def generate(cfg: dict, prompt: str, *, text_mode: bool | None = None,
              free_memory=None,
-             on_activity=None, should_stop=None) -> tuple[Path | None, str | None]:
+             on_activity=None, should_stop=None,
+             on_progress=None) -> tuple[Path | None, str | None]:
     """跑一次生圖。回傳 (圖片路徑, 錯誤訊息)，兩者必有一個是 None。
 
     **不讀子行程的輸出來報進度**：mflux 用 tqdm，進度條是用 `\\r` 蓋回去的，
@@ -181,11 +186,12 @@ def generate(cfg: dict, prompt: str, *, text_mode: bool | None = None,
         cfg, root, cmd, out, started_message=started_message,
         progress_label="生圖", timeout_key="image_timeout",
         on_activity=on_activity, should_stop=should_stop,
-        free_memory=free_memory)
+        free_memory=free_memory, on_progress=on_progress)
 
 
 def edit(cfg: dict, prompt: str, source_paths, *, free_memory=None,
-         on_activity=None, should_stop=None) -> tuple[Path | None, str | None]:
+         on_activity=None, should_stop=None,
+         on_progress=None) -> tuple[Path | None, str | None]:
     """用 Qwen Image Edit 修改原圖，保留未要求變更的內容。"""
     prompt = (prompt or "").strip()
     if not prompt:
@@ -219,13 +225,13 @@ def edit(cfg: dict, prompt: str, source_paths, *, free_memory=None,
                          f"原圖 {len(sources)} 張）"),
         progress_label="改圖", timeout_key="image_edit_timeout",
         on_activity=on_activity, should_stop=should_stop,
-        free_memory=free_memory)
+        free_memory=free_memory, on_progress=on_progress)
 
 
 def _run_command(cfg: dict, root: Path, cmd: list[str], out: Path, *,
                  started_message: str, progress_label: str, timeout_key: str,
                  on_activity=None, should_stop=None,
-                 free_memory=None) -> tuple[Path | None, str | None]:
+                 free_memory=None, on_progress=None) -> tuple[Path | None, str | None]:
     """執行一個 mflux 命令；生圖與改圖共用停止、逾時、心跳與錯誤處理。"""
     def say(text: str) -> None:
         if on_activity:
@@ -235,6 +241,21 @@ def _run_command(cfg: dict, root: Path, cmd: list[str], out: Path, *,
                 pass
 
     say(started_message)
+    total_steps = 0
+    try:
+        total_steps = int(cmd[cmd.index("--steps") + 1])
+    except (ValueError, IndexError):
+        pass
+
+    def report_progress(step: int | None, elapsed: float) -> None:
+        if on_progress is None:
+            return
+        try:
+            on_progress(step, total_steps or None, max(0.0, elapsed))
+        except Exception:                       # noqa: BLE001 —— UI/job callback 不拖垮推論
+            pass
+
+    report_progress(None, 0.0)
 
     # 先把 LLM 的權重放掉再開跑。兩顆 MLX 疊在一起會競爭記憶體頻寬並推進 swap；
     # 後續乾淨重跑證明 30-step 改圖本身也很慢（1328² 實測 2063 秒），所以這不是
@@ -249,8 +270,13 @@ def _run_command(cfg: dict, root: Path, cmd: list[str], out: Path, *,
 
     try:
         # 不要 text=True：底下要用 os.read() 逐塊讀原始位元組
-        proc = subprocess.Popen(cmd, cwd=str(root), stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(
+            cmd, cwd=str(root), stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            # mflux 入口可能再啟動 Python/MLX 子孫。POSIX 下把整棵 runner
+            # 放進獨立 session，取消時才不會只收掉最外層 shell。
+            start_new_session=(os.name == "posix"),
+        )
     except OSError as exc:
         return None, f"啟動生圖失敗：{exc}"
 
@@ -286,45 +312,116 @@ def _run_command(cfg: dict, root: Path, cmd: list[str], out: Path, *,
             except (OSError, ValueError):
                 pass
 
-    threading.Thread(target=drain, daemon=True).start()
+    drain_thread = threading.Thread(target=drain, daemon=True)
+    drain_thread.start()
 
     timeout = int(cfg.get(timeout_key) or cfg.get("image_timeout") or 1800)
     started = time.time()
     beat = started
+    last_structured_step = ""
     while proc.poll() is None:
         time.sleep(0.5)
         now = time.time()
         if should_stop is not None and should_stop():
             _kill(proc)
+            drain_thread.join(timeout=_KILL_GRACE_SECONDS)
+            report_progress(_step_number(progress["step"]), now - started)
             return None, "已由使用者停止"
         if now - started > timeout:
             _kill(proc)
+            drain_thread.join(timeout=_KILL_GRACE_SECONDS)
+            report_progress(_step_number(progress["step"]), now - started)
             return None, f"{progress_label}超過 {timeout} 秒仍未完成，已中止"
+        if progress["step"] and progress["step"] != last_structured_step:
+            last_structured_step = progress["step"]
+            report_progress(_step_number(last_structured_step), now - started)
         if now - beat >= HEARTBEAT_SECONDS:
             beat = now
             step = progress["step"]
             say(f"{progress_label}中…" + (f" 第 {step} 步" if step else "")
                 + f"（已 {int(now - started)} 秒）")
+            report_progress(_step_number(step), now - started)
 
+    drain_thread.join(timeout=1.0)
     if proc.returncode != 0:
         tail = "\n".join(collected[-ERROR_TAIL_LINES:]) or "（沒有輸出）"
         return None, f"{progress_label}失敗（退出碼 {proc.returncode}）：\n{tail}"
     if not out.is_file():
         return None, f"{progress_label}結束但找不到輸出檔：{out}"
-    say(f"完成，耗時 {int(time.time() - started)} 秒")
+    elapsed = time.time() - started
+    report_progress(total_steps or _step_number(progress["step"]), elapsed)
+    say(f"完成，耗時 {int(elapsed)} 秒")
     return out, None
 
 
-def _kill(proc) -> None:
-    """先禮後兵：terminate 收不掉就 kill。
+def _step_number(value: str) -> int | None:
+    try:
+        return int(str(value).split("/", 1)[0]) if value else None
+    except (TypeError, ValueError):
+        return None
 
-    留著一個吃 39 GB 的孤兒行程比什麼都糟——使用者按了停止就是要它馬上放手。
+
+def _kill(proc) -> None:
+    """先禮後兵地收掉 runner 與其子孫，回傳前完成 bounded cleanup。
+
+    POSIX 的 ``Popen`` 會建立獨立 session，因此 process-group id 固定等於
+    runner pid。即使最外層 shell 先收到 SIGTERM 退出，也仍要觀察那個 group，
+    必要時送 SIGKILL；否則忽略 TERM 的 MLX 孫行程會繼續佔用記憶體，而圖片
+    manager 已誤以為可以開始下一件工作。非 POSIX 平台保留直接 child fallback。
     """
+    if os.name == "posix":
+        pgid = proc.pid
+        _signal_group(pgid, signal.SIGTERM)
+        if not _wait_process_tree(proc, pgid, _TERMINATE_GRACE_SECONDS):
+            _signal_group(pgid, signal.SIGKILL)
+            _wait_process_tree(proc, pgid, _KILL_GRACE_SECONDS)
+        return
+
     try:
         proc.terminate()
-        proc.wait(timeout=5)
+        proc.wait(timeout=_TERMINATE_GRACE_SECONDS)
     except (subprocess.TimeoutExpired, OSError):
         try:
             proc.kill()
-        except OSError:
+            proc.wait(timeout=_KILL_GRACE_SECONDS)
+        except (subprocess.TimeoutExpired, OSError):
             pass
+
+
+def _signal_group(pgid: int, sig: int) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _wait_process_tree(proc, pgid: int, timeout: float) -> bool:
+    """等 direct child 被 reap 且 process group 消失；不被 parent 提早退出騙過。"""
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        direct_done = proc.poll() is not None
+        group_done = not _group_exists(pgid)
+        if direct_done and group_done:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        if not direct_done:
+            try:
+                proc.wait(timeout=min(0.05, remaining))
+                continue
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        time.sleep(min(0.05, remaining))

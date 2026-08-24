@@ -40,6 +40,11 @@ class ToolEvent:
     tests_passed: int | None = None
     tests_failed: int | None = None
     tests_skipped: int | None = None
+    source_id: str | None = None
+    url: str | None = None
+    content_type: str | None = None
+    byte_count: int | None = None
+    sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +52,8 @@ class CompletionContract:
     require_mutation: bool = False
     require_tests: bool = False
     require_image: bool = False
+    require_web_source: bool = False
+    require_download: bool = False
     tests_opted_out: bool = False
 
     @property
@@ -58,6 +65,10 @@ class CompletionContract:
             effects.append("tests")
         if self.require_image:
             effects.append("image")
+        if self.require_web_source:
+            effects.append("web_source")
+        if self.require_download:
+            effects.append("download")
         return tuple(effects)
 
     @property
@@ -87,6 +98,79 @@ _READ_ONLY = re.compile(
 _TEST_OPT_OUT = re.compile(
     r"(?:不要|不用|不必|無需|跳過).{0,8}(?:跑|執行|運行)?(?:任何|全部|所有)?測試|"
     r"(?:do\s+not|don't|dont)\s+(?:run\s+)?tests?|skip\s+(?:the\s+)?tests?",
+    re.IGNORECASE,
+)
+
+_WEB_SOURCE_REQUEST = re.compile(
+    r"(?:搜尋|查詢|查一下|找一下|上網|瀏覽).{0,12}(?:網路|網頁|網站|官網|官方|"
+    r"最新|目前|現在|來源)|(?:最新|目前|今天|現任|即時).{0,18}(?:資訊|消息|版本|"
+    r"價格|規則|文件|狀態|新聞)|(?:附上|提供|列出|引用).{0,10}(?:來源|連結|出處)|"
+    r"(?:search|browse|look\s+up).{0,12}(?:web|online|official|latest|"
+    r"current)|(?:latest|current|today(?:'s)?).{0,16}(?:version|docs?|"
+    r"information|news|price|status)",
+    re.IGNORECASE,
+)
+
+_ENGLISH_SEARCH_REQUEST = re.compile(
+    r"(?:^|[.!?;\n]\s*|\b(?:please|kindly)\s+|"
+    r"\b(?:can|could|would|will)\s+you\s+(?:please\s+)?|"
+    r"\bi\s+(?:need|want)\s+you\s+to\s+)"
+    r"(?:search|browse|look\s+up)\b", re.IGNORECASE)
+_CHINESE_SEARCH_REQUEST = re.compile(
+    r"(?:^|[。！？；\n]\s*)"
+    r"(?:(?:請(?:幫我)?|幫我|麻煩(?:幫我)?|替我)\s*)?"
+    r"(?:搜尋|查詢|查一下|找一下)", re.IGNORECASE)
+_ENGLISH_SOURCE_REQUEST = re.compile(
+    r"\b(?:cite|provide|list|find|show(?:\s+me)?|give(?:\s+me)?)\b"
+    r"[^.!?\n]{0,28}"
+    r"\b(?:sources?|links?|references?)\b"
+    r"(?!\.[A-Za-z0-9])(?!\s+(?:files?|code|paths?|directories|folders)\b)|"
+    r"\b(?:i|we)\s+(?:need|want)\b[^.!?\n]{0,24}"
+    r"\b(?:sources?|links?|references?)\b"
+    r"(?!\.[A-Za-z0-9])(?!\s+(?:files?|code|paths?|directories|folders)\b)|"
+    r"\b(?:what|which)(?:\s+are)?(?:\s+the)?\s+"
+    r"(?:sources?|links?|references?)\b"
+    r"(?!\.[A-Za-z0-9])(?!\s+(?:files?|code|paths?|directories|folders)\b)|"
+    r"\bwhere\s+(?:are\s+(?:the\s+)?|can\s+(?:i|we)\s+find\s+)"
+    r"(?:sources?|links?|references?)\b"
+    r"(?!\.[A-Za-z0-9])(?!\s+(?:files?|code|paths?|directories|folders)\b)|"
+    r"\b(?:sources?|links?|references?)\b"
+    r"(?!\.[A-Za-z0-9])(?!\s+(?:files?|code|paths?|directories|folders)\b)"
+    r"(?:\s+for\b|[^.!?\n]{0,24}"
+    r"\b(?:cite|provide|list|find|show|give)\b)", re.IGNORECASE)
+_CHINESE_SOURCE_REQUEST = re.compile(
+    r"(?:請\s*)?(?:附(?:上)?|給我|提供|列出|引用).{0,16}"
+    r"(?:資料來源|來源|參考連結|參考資料|連結|出處)|"
+    r"(?:有哪些|哪些|是什麼).{0,12}"
+    r"(?:資料來源|來源|參考連結|參考資料|出處)|"
+    r"(?:資料來源|來源|參考連結|參考資料|出處).{0,12}"
+    r"(?:有哪些|哪些|是什麼|在哪(?:裡|里)?)|"
+    r"(?:資料來源|(?:這個)?說法.{0,4}來源|來源)(?=\s*[？?]|\s*$)",
+    re.IGNORECASE)
+_STRONG_WEB_CUE = re.compile(
+    r"(?:網路|網頁|網站|官網|官方|上網|網際網路)|"
+    r"\b(?:web|online|internet|latest|current|official|github|gitlab|"
+    r"pypi|npm|stackoverflow)\b", re.IGNORECASE)
+_LOCAL_SEARCH_TARGET = re.compile(
+    r"\b(?:workspace|project|repository|repo|codebase|directory|folder|"
+    r"files?|paths?|config|configuration|settings?)\b|"
+    r"\b[\w.-]+\.(?:py|js|ts|go|rs|swift|md|json|ya?ml|toml|sh|html?|css|"
+    r"rb|php|java|kt|c|cpp|h|cs|sql)\b|"
+    r"\b(?:readme|license|makefile|dockerfile)\b|"
+    r"(?:工作區|專案|儲存庫|程式碼|目錄|資料夾|檔案|路徑|設定|功能)",
+    re.IGNORECASE)
+
+_HTTPS_URL_REQUEST = re.compile(r"https://\S+", re.IGNORECASE)
+_WEB_PAGE_READ_REQUEST = re.compile(
+    r"(?:讀取|閱讀|查看|看看|開啟|打開|摘要|整理|說明).{0,24}https://|"
+    r"https://\S+.{0,24}(?:摘要|內容|說明)|"
+    r"https://\S+.{0,48}\b(?:summari[sz]e|explain|inspect|read)\b|"
+    r"(?:read|open|inspect|summari[sz]e|explain).{0,24}https://",
+    re.IGNORECASE)
+
+_DOWNLOAD_REQUEST = re.compile(
+    r"(?:下載|抓下來|存下來|儲存|保存|另存).{0,24}(?:檔案|資料|頁面|https?://|到|為)|"
+    r"(?:download|save).{0,20}(?:file|dataset|page|https?://|\bto\b)",
     re.IGNORECASE,
 )
 
@@ -146,6 +230,31 @@ def infer_contract(text: str, tool_names: Iterable[str], *,
         or re.search(r"make\s+(?:all\s+)?tests?\s+pass", body, re.IGNORECASE)
     ) and not read_only
 
+    download_requested = bool(_DOWNLOAD_REQUEST.search(body))
+    english_search = bool(_ENGLISH_SEARCH_REQUEST.search(body))
+    chinese_search = bool(_CHINESE_SEARCH_REQUEST.search(body))
+    english_source = bool(_ENGLISH_SOURCE_REQUEST.search(body))
+    chinese_source = bool(_CHINESE_SOURCE_REQUEST.search(body))
+    strong_web = bool(_STRONG_WEB_CUE.search(body)
+                      or _HTTPS_URL_REQUEST.search(body))
+    local_target = bool(_LOCAL_SEARCH_TARGET.search(body))
+    english_web = english_search and (
+        not local_target or strong_web or english_source)
+    chinese_web = chinese_search and (not local_target or strong_web)
+    english_source_web = english_source and (not local_target or strong_web)
+    chinese_source_web = chinese_source and (not local_target or strong_web)
+    base_research = bool(_WEB_SOURCE_REQUEST.search(body))
+    guarded_research = base_research and (not local_target or strong_web)
+    web_requested = bool(
+        guarded_research
+        or english_web
+        or chinese_web
+        or english_source_web
+        or chinese_source_web
+        or _WEB_PAGE_READ_REQUEST.search(body)
+        or (_HTTPS_URL_REQUEST.search(body) and not download_requested)
+    )
+
     # 圖片編輯是獨立效果，不把它誤算成程式檔案 mutation。
     require_image = image_requested and "generate_image" in names and not read_only
     require_mutation = mutation_requested and bool(
@@ -155,7 +264,10 @@ def infer_contract(text: str, tool_names: Iterable[str], *,
     require_tests = (tests_requested or
                      (mutation_requested and "run_tests" in names)) \
         and can_test and not tests_opted_out
+    require_web_source = web_requested and "read_webpage" in names
+    require_download = download_requested and "download_file" in names
     return CompletionContract(require_mutation, require_tests, require_image,
+                              require_web_source, require_download,
                               tests_opted_out=bool(mutation_requested
                                                    and tests_opted_out))
 
@@ -249,10 +361,18 @@ def satisfied_effects(contract: CompletionContract,
                        and e.changed is not False]
     image_events = [e for e in items if e.ok and e.tool == "generate_image"
                     and e.artifact and _artifact_exists(e.artifact)]
+    source_events = [e for e in items if e.ok and e.tool == "read_webpage"
+                     and e.source_id and e.url]
+    download_events = [e for e in items if e.ok and e.tool == "download_file"
+                       and e.artifact and _artifact_exists(e.artifact)]
     if mutation_events:
         satisfied.add("mutation")
     if image_events:
         satisfied.add("image")
+    if source_events:
+        satisfied.add("web_source")
+    if download_events:
+        satisfied.add("download")
 
     last_change = max((e.sequence for e in mutation_events + image_events), default=0)
     if any(e.tool in ("run_bash", "run_tests")
@@ -279,7 +399,7 @@ def derive_phase(contract: CompletionContract,
     successful = [event for event in items if event.ok]
     if not successful:
         return TaskPhase.UNDERSTAND
-    if "mutation" in missing or "image" in missing:
+    if {"mutation", "image", "web_source", "download"} & missing:
         if successful[-1].tool == "todo":
             return TaskPhase.PLAN
         return TaskPhase.ACT
@@ -291,6 +411,8 @@ def missing_labels(effects: Iterable[str]) -> list[str]:
         "mutation": "尚未成功修改檔案",
         "tests": "尚未在最後修改後跑出退出碼 0 的測試",
         "image": "尚未產生存在於磁碟的圖片輸出",
+        "web_source": "尚未成功讀取可引用的網頁來源",
+        "download": "尚未下載並保存存在於工作區的檔案",
     }
     return [labels.get(effect, effect) for effect in effects]
 
@@ -321,6 +443,12 @@ def build_metrics(contract: CompletionContract, events: Iterable[ToolEvent], *,
         "tests_opted_out": bool(contract.tests_opted_out),
         "repair_attempts": max(0, int(repair_attempts)),
         "resumed": bool(resumed),
+        "web_sources_read": len({e.source_id for e in items
+                                  if e.ok and e.tool == "read_webpage"
+                                  and e.source_id}),
+        "downloads_persisted": len({e.artifact for e in items
+                                     if e.ok and e.tool == "download_file"
+                                     and e.artifact and _artifact_exists(e.artifact)}),
         "image_edit_target_hit": None,
         "image_preservation": None,
     }
@@ -331,3 +459,74 @@ def _artifact_exists(value: str) -> bool:
         return Path(value).expanduser().is_file()
     except (OSError, ValueError):
         return False
+
+
+_MARKDOWN_HTTPS_LINK = re.compile(
+    r"\[([^\]\n]+)\]\((https://[^\s<>\"'()]+)\)", re.IGNORECASE)
+_BARE_HTTPS_URL = re.compile(r"https://[^\s<>\"'()]+", re.IGNORECASE)
+
+
+def _transform_outside_code(text: str, transform) -> str:
+    """Transform prose while preserving fenced and inline code byte-for-byte."""
+    fenced = str(text).split("```")
+    for fence_index in range(0, len(fenced), 2):
+        inline = re.split(r"(`[^`\n]*`)", fenced[fence_index])
+        for inline_index in range(0, len(inline), 2):
+            inline[inline_index] = transform(inline[inline_index])
+        fenced[fence_index] = "".join(inline)
+    return "```".join(fenced)
+
+
+def _prose_only(text: str) -> str:
+    fenced = str(text).split("```")
+    return "".join(re.sub(r"`[^`\n]*`", "", fenced[index])
+                   for index in range(0, len(fenced), 2))
+
+
+def append_source_footer(text: str, sources: Iterable[dict]) -> str:
+    """Keep only registered HTTPS citations and append any missing sources."""
+    registered: list[tuple[str, str, str]] = []
+    allowed_urls: set[str] = set()
+    for index, item in enumerate(sources, start=1):
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        if not url.startswith("https://") or url in allowed_urls:
+            continue
+        allowed_urls.add(url)
+        source_id = str(item.get("source_id") or f"S{index}").strip()[:20]
+        title = re.sub(r"[\[\]\r\n]+", " ",
+                       str(item.get("title") or url)).strip()[:200]
+        registered.append((source_id or f"S{index}", title or url, url))
+
+    body = str(text or "").rstrip()
+
+    # The model can see search candidates and can also hallucinate URLs.  Once a
+    # source registry exists, neither may be rendered with the same citation
+    # affordance as an actually-read page.
+    def sanitize_markdown(match: re.Match) -> str:
+        if match.group(2) in allowed_urls:
+            return match.group(0)
+        return f"{match.group(1)}（未讀來源連結已移除）"
+
+    def sanitize_prose(prose: str) -> str:
+        prose = _MARKDOWN_HTTPS_LINK.sub(sanitize_markdown, prose)
+        return _BARE_HTTPS_URL.sub(
+            lambda match: (match.group(0) if match.group(0) in allowed_urls
+                           else "（未讀來源連結已移除）"),
+            prose,
+        )
+
+    body = _transform_outside_code(body, sanitize_prose)
+    cited_prose = _prose_only(body)
+
+    missing: list[tuple[str, str, str]] = []
+    for source_id, title, url in registered:
+        if url in cited_prose:
+            continue
+        missing.append((source_id, title, url))
+    if not missing:
+        return body
+    footer = "\n".join(f"- [{source_id} {title}]({url})"
+                       for source_id, title, url in missing)
+    return body + ("\n\n" if body else "") + "來源：\n" + footer

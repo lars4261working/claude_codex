@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ccb import imagegen
+from ccb import imagegen, imagejobs
 from ccb.config import DEFAULTS
 
 
@@ -34,6 +34,16 @@ def _cfg(root: Path, **over) -> dict:
     cfg["image_root"] = str(root)
     cfg.update(over)
     return cfg
+
+
+def _pid_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
 
 
 class TextModeTest(unittest.TestCase):
@@ -205,6 +215,57 @@ class GenerateTest(unittest.TestCase):
         self.assertIsNone(path)
         self.assertIn("停止", error)
         self.assertLess(time.time() - started, 10, "應該馬上收掉，不是等它跑完")
+
+    @unittest.skipUnless(os.name == "posix", "process-group regression 只適用 POSIX")
+    def test_cancel_kills_descendants_before_the_next_job_starts(self):
+        """外層 shell 先退出也不能留下 MLX 孫行程，讓 FIFO 誤開第二件。"""
+        root = _fake_root(r'''
+            PIDFILE="$(cd "$(dirname "$0")/../.." && pwd)/child.pid"
+            /bin/sh -c 'trap "" TERM
+              printf "%s\n" "$$" > "$1"
+              while true; do sleep 30; done' child "$PIDFILE" &
+            wait
+        ''')
+        pidfile = root / "child.pid"
+        manager = imagejobs.ImageJobManager()
+        second_observations: list[bool] = []
+        second_output = root / "second.png"
+
+        def first_runner(cancel_event, progress):
+            return imagegen.generate(
+                _cfg(root, image_timeout=30), "first",
+                should_stop=cancel_event.is_set, on_progress=progress)
+
+        def second_runner(cancel_event, progress):
+            child_pid = int(pidfile.read_text(encoding="utf-8").strip())
+            second_observations.append(_pid_exists(child_pid))
+            second_output.write_bytes(b"done")
+            return second_output, None
+
+        try:
+            first = manager.submit(mode="generate", prompt="first",
+                                   runner=first_runner)
+            deadline = time.monotonic() + 3
+            while (not pidfile.is_file() or not pidfile.read_text(
+                    encoding="utf-8").strip()) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(pidfile.is_file() and pidfile.read_text(
+                encoding="utf-8").strip(), "fake runner 必須先啟動孫行程")
+            child_pid = int(pidfile.read_text(encoding="utf-8").strip())
+            self.assertTrue(_pid_exists(child_pid))
+
+            second = manager.submit(mode="generate", prompt="second",
+                                    runner=second_runner)
+            self.assertTrue(manager.cancel(first.id))
+            self.assertEqual(manager.wait(first.id, 12).state,
+                             imagejobs.CANCELLED)
+            self.assertEqual(manager.wait(second.id, 5).state,
+                             imagejobs.SUCCEEDED)
+            self.assertEqual(second_observations, [False],
+                             "下一 job 啟動前，前一 job 的 descendant 必須已消失")
+            self.assertFalse(_pid_exists(child_pid))
+        finally:
+            manager.shutdown(timeout=5)
 
     def test_timeout_is_enforced(self):
         root = _fake_root("sleep 30")

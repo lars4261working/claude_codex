@@ -197,7 +197,8 @@ def _cmd_status(project: Project) -> None:
     tools_on = bool(cfg.get("qwen_tools", True))
     print(f"Qwen 工具層       {'啟用' if tools_on else '關閉'}  "
           f"權限={cfg.get('qwen_permission', 'workspace-write')}  "
-          f"網路={'允許' if cfg.get('qwen_allow_network') else '禁止'}"
+          f"Web={'允許' if cfg.get('qwen_web_access') else '禁止'}  "
+          f"shell網路={'允許' if cfg.get('qwen_allow_network') else '禁止'}"
           f"（細節見 ccb tools）")
 
 
@@ -214,6 +215,7 @@ def _cmd_tools(project: Project) -> None:
     enabled = bool(cfg.get("qwen_tools", True))
     permission = str(cfg.get("qwen_permission") or "workspace-write")
     allow_network = bool(cfg.get("qwen_allow_network", False))
+    allow_web = bool(cfg.get("qwen_web_access", False))
     names = cfg.get("qwen_tool_names") or None
 
     print(f"專案根目錄        {project.root}")
@@ -222,7 +224,8 @@ def _cmd_tools(project: Project) -> None:
         warn(f"qwen_permission 值 {permission!r} 無效，執行時會退回 workspace-write")
         permission = "workspace-write"
     print(f"權限模式          {permission}")
-    print(f"網路              {'允許（已關閉離線保證）' if allow_network else '禁止（預設，對話不出本機）'}")
+    print(f"受控 Web          {'允許（公開 HTTPS 搜尋／讀取／下載）' if allow_web else '禁止（預設）'}")
+    print(f"shell 網路        {'允許（curl / remote Git / 安裝；離線保證失效）' if allow_network else '禁止（預設）'}")
     print(f"每回合上限        {cfg.get('qwen_max_iterations', 12)} 輪 / "
           f"{cfg.get('qwen_turn_timeout', 900)} 秒 / "
           f"工具輸出 {cfg.get('qwen_tool_budget_chars', 120000)} 字元")
@@ -230,20 +233,25 @@ def _cmd_tools(project: Project) -> None:
     if not enabled:
         return
     workspace = Workspace(project.root, permission=permission,
-                          allow_network=allow_network)
+                          allow_network=allow_network, allow_web=allow_web)
     active = {spec.name for spec in available_tools(
         workspace, [str(n) for n in names] if isinstance(names, list) and names else None)}
     print("\n工具：")
     for spec in TOOL_SPECS:
         mark = "✓" if spec.name in active else "✗"
         reason = "" if spec.name in active else (
-            "（權限不足）" if not workspace.allows(spec.need) else "（不在 qwen_tool_names 白名單）")
+            "（權限不足）" if not workspace.allows(spec.need) else
+            "（qwen_web_access 關閉）" if spec.requires_web and not allow_web else
+            "（不在 qwen_tool_names 白名單）")
         gist = spec.description.split("。", 1)[0] + "。"   # 只取第一句，別把整段描述倒出來
         print(f"  {mark} {spec.name:<12} {gist}{reason}")
 
     if allow_network:
         warn("qwen_allow_network=true：模型可以執行 curl / git clone 等指令，"
              "「對話不離開這台 Mac」的保證已不成立。")
+    if allow_web:
+        warn("qwen_web_access=true：搜尋詞與讀取的公開網頁會離開本機；"
+             "shell 網路權限仍維持獨立。")
     if permission == "full-access":
         warn("qwen_permission=full-access：路徑邊界與危險指令攔截全部解除，"
              "等同把 shell 交給模型，只在你信任的專案裡開。")

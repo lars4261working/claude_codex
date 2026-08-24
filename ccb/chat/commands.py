@@ -293,6 +293,14 @@ def _cmd_image(ctl, arg):
     ctl.generate_image(arg.strip())
 
 
+def _cmd_jobs(ctl, arg):
+    ctl.notify_many(ctl.image_job_lines())
+
+
+def _cmd_cancel(ctl, arg):
+    ctl.cancel_image_job(arg.strip() or "latest")
+
+
 def _cmd_unload(ctl, arg):
     """卸載本機模型釋放記憶體。要跑別的 MLX 工作（生圖等）時用。"""
     ctl.unload_qwen()
@@ -365,6 +373,9 @@ COMMANDS: tuple[Command, ...] = (
             ("/undo",)),
     Command("/image", "做事", "本機生圖（Qwen-Image，約兩分鐘）", _cmd_image,
             "<描述>", ("/img",)),
+    Command("/jobs", "做事", "查看本機圖片工作佇列與進度", _cmd_jobs),
+    Command("/cancel", "做事", "取消指定或最近的圖片工作", _cmd_cancel,
+            "[job-id|latest]"),
     Command("/stop", "做事", "停止進行中的回覆", _cmd_stop),
     Command("/new", "做事", "開一個新對話（沿用目前的 AI）", _cmd_new, "",
             ("/clear", "/reset")),

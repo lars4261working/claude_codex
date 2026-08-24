@@ -2,11 +2,13 @@
 
 import json
 import sys
+import tempfile
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -154,6 +156,178 @@ class QwenBackendTest(unittest.TestCase):
         self.assertIn("apply_patch", names)
         self.assertIn("run_tests", names)
         self.assertEqual(result["completion"]["tool_pack"], "full")
+
+    def test_web_intent_is_honest_when_capability_is_disabled(self):
+        request_count = len(_FakeQwenHandler.requests)
+        with mock.patch("ccb.chat.backends._QWEN_MANAGER.ensure",
+                        side_effect=AssertionError("must not load MLX")):
+            result = QwenBackend().run(
+                "請搜尋網路最新 Python 版本並附來源", None, None, ".",
+                self._options(qwen_dynamic_tools=True, qwen_web_access=False),
+                lambda *_: None)
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(_FakeQwenHandler.requests), request_count,
+                         "Web 不可用時不應讓模型用記憶假裝查過")
+        self.assertEqual(result["completion"]["tool_pack"], "web-disabled")
+        self.assertIn("沒有呼叫模型", result["error"])
+        self.assertTrue(any("qwen_web_access" in item
+                            for item in result.get("activities", [])))
+
+    def test_english_web_intents_fail_before_model_when_disabled(self):
+        requests = (
+            "Search Python packaging documentation",
+            "Please browse MDN for fetch examples",
+            "Could you look up Qwen benchmarks?",
+            "Provide links for this recommendation",
+            "Show sources for this answer",
+            "Give me links for this claim",
+            "I need references for this answer",
+            "What sources support this?",
+            "Where are the sources?",
+            "Where can I find sources?",
+            "Sources for this claim",
+            "Sources: please list them",
+            "Search app.py and provide a source link for this API",
+            "Download https://example.com/page.html and summarize it.",
+        )
+        request_count = len(_FakeQwenHandler.requests)
+        with mock.patch("ccb.chat.backends._QWEN_MANAGER.ensure",
+                        side_effect=AssertionError("must not load MLX")):
+            for text in requests:
+                with self.subTest(text=text):
+                    result = QwenBackend().run(
+                        text, None, None, ".",
+                        self._options(qwen_dynamic_tools=True,
+                                      qwen_web_access=False),
+                        lambda *_: None)
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(result["completion"]["tool_pack"],
+                                     "web-disabled")
+                    self.assertIn("qwen_web_access", result["error"])
+        self.assertEqual(len(_FakeQwenHandler.requests), request_count,
+                         "disabled English Web requests must not invoke Qwen")
+
+    def test_chinese_web_intents_fail_before_model_when_disabled(self):
+        requests = (
+            "幫我搜尋 Qwen Image Edit LoRA",
+            "請查一下 PEP 8",
+            "找一下 Qwen benchmark",
+            "請給我這個說法的來源",
+            "請附來源",
+            "PEP 8 有哪些參考連結？",
+            "給我參考資料",
+            "列出參考資料",
+            "提供參考資料",
+            "資料來源？",
+            "這個說法的來源？",
+            "來源在哪裡？",
+        )
+        request_count = len(_FakeQwenHandler.requests)
+        with mock.patch("ccb.chat.backends._QWEN_MANAGER.ensure",
+                        side_effect=AssertionError("must not load MLX")):
+            for text in requests:
+                with self.subTest(text=text):
+                    result = QwenBackend().run(
+                        text, None, None, ".",
+                        self._options(qwen_dynamic_tools=True,
+                                      qwen_web_access=False),
+                        lambda *_: None)
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(result["completion"]["tool_pack"],
+                                     "web-disabled")
+                    self.assertIn("qwen_web_access", result["error"])
+        self.assertEqual(len(_FakeQwenHandler.requests), request_count,
+                         "disabled Chinese Web requests must not invoke Qwen")
+
+    def test_local_english_search_uses_read_pack_with_web_disabled(self):
+        requests = (
+            "Search app.py for TODO",
+            "List references in README.md",
+            "Find links in app.py",
+            "List source files in the project",
+            "Show source files in app.py",
+            "Sources for README.md",
+            "搜尋目前 config 設定",
+            "查詢目前 app.py 內容",
+            "搜尋檔案中的來源",
+            "搜尋 app.py 的 TODO",
+            "查一下工作區 config",
+            "搜尋功能",
+            "列出專案來源檔案",
+            "列出工作區的 source files",
+        )
+        for text in requests:
+            with self.subTest(text=text):
+                result = QwenBackend().run(
+                    text, None, None, ".",
+                    self._options(qwen_dynamic_tools=True,
+                                  qwen_web_access=False),
+                    lambda *_: None)
+                self.assertTrue(result["ok"], result.get("error"))
+                self.assertEqual(result["completion"]["tool_pack"], "read")
+                names = self._tool_names(_FakeQwenHandler.requests[-1])
+                self.assertIn("search_text", names)
+                self.assertNotIn("web_search", names)
+                self.assertNotIn("read_webpage", names)
+
+    def test_web_opt_in_sends_minimal_pack_and_injection_rules(self):
+        result = QwenBackend().run(
+            "請搜尋網路最新 Python 版本並附來源", None, None, ".",
+            self._options(qwen_dynamic_tools=True, qwen_web_access=True),
+            lambda *_: None)
+        self.assertFalse(result["ok"], "假模型沒讀來源，完成契約應拒絕成功")
+        request = _FakeQwenHandler.requests[-1]
+        self.assertTrue({"web_search", "read_webpage"} <= self._tool_names(request))
+        self.assertNotIn("run_bash", self._tool_names(request))
+        self.assertIn("不受信任", request["messages"][0]["content"])
+        self.assertEqual(result["completion"]["tool_pack"], "web")
+
+    def test_explicit_download_pack_does_not_add_research_tools(self):
+        result = QwenBackend().run(
+            "請下載 https://example.com/data.bin 到 artifacts/data.bin",
+            None, None, ".",
+            self._options(qwen_dynamic_tools=True, qwen_web_access=True),
+            lambda *_: None)
+        self.assertFalse(result["ok"], "假模型沒有下載，完成契約必須拒絕成功")
+        names = self._tool_names(_FakeQwenHandler.requests[-1])
+        self.assertIn("download_file", names)
+        self.assertNotIn("read_webpage", names)
+        self.assertNotIn("web_search", names)
+        self.assertEqual(result["completion"]["tool_pack"], "web")
+
+    def test_manual_allowlist_cannot_fake_an_unavailable_web_task(self):
+        request_count = len(_FakeQwenHandler.requests)
+        result = QwenBackend().run(
+            "請搜尋最新 Python 版本並附來源", None, None, ".",
+            self._options(qwen_dynamic_tools=True, qwen_web_access=True,
+                          qwen_tool_names=["read_file"]),
+            lambda *_: None)
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(_FakeQwenHandler.requests), request_count)
+        self.assertEqual(result["completion"]["tool_pack"], "web-disabled")
+        self.assertIn("allowlist", result["error"])
+
+    def test_image_edit_is_not_offered_when_only_generate_runner_exists(self):
+        with tempfile.TemporaryDirectory(prefix="ccb-edit-cap-") as raw:
+            source = Path(raw) / "source.png"
+            source.write_bytes(b"png")
+            options = self._options(qwen_dynamic_tools=True)
+            options["image"] = {"image_root": raw}
+            request_count = len(_FakeQwenHandler.requests)
+            with mock.patch("ccb.chat.backends.imagegen.find_runner",
+                            return_value=Path(raw) / "mflux-generate-qwen"), \
+                    mock.patch("ccb.chat.backends.imagegen.find_edit_runner",
+                               return_value=None):
+                result = QwenBackend().run(
+                    f"請把 {source} 裡的裙子改成褲子",
+                    None, None, ".", options, lambda *_: None)
+
+        self.assertFalse(result["ok"], "附圖改圖做不到時不得假裝成功")
+        self.assertEqual(len(_FakeQwenHandler.requests), request_count,
+                         "明知 edit runner 不存在時連模型都不應先跑")
+        self.assertIn("mflux-generate-qwen-edit", result["error"])
+        self.assertTrue(any("Qwen-Image-Edit runner" in item
+                            for item in result.get("activities", [])))
 
     def test_stop_interrupts_stream_without_unloading_service(self):
         _FakeQwenHandler.delay = 0.4
