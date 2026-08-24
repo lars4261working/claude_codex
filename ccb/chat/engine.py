@@ -8,12 +8,15 @@
 事件型別：
     user_message{text} / routing{} / route{backend,model,reason}
     assistant_start{backend,model} / delta{payload} / activity{payload}
-    image{payload=相對路徑} / assistant_done{backend,model,text,ok,error,activities,images}
+    image{payload=相對路徑}
+    image_preview{payload={image,job_id,seq,step,total}}
+    assistant_done{backend,model,text,ok,error,activities,images}
 """
 
 from __future__ import annotations
 
 import difflib
+import re
 import threading
 from pathlib import Path
 
@@ -22,6 +25,12 @@ from ..config import Project
 from .backends import BACKEND_CLASSES
 from .conversation import Conversation
 from .router import classify
+
+
+_PREVIEW_MAX_BYTES = 32 * 1024 * 1024
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_END = b"IEND\xaeB`\x82"
+_IMAGE_JOB_ID = re.compile(r"img-[0-9a-f]{12}\Z")
 
 
 class TurnControl:
@@ -56,6 +65,79 @@ def store_image(images_dir: Path, cid: str, src_path: str) -> str | None:
             dest.write_bytes(src.read_bytes())
         return f"{cid}/{src.name}"
     except OSError:
+        return None
+
+
+def store_preview_image(images_dir: Path, cid: str, payload) -> dict | None:
+    """原子複製一張中間預覽，回傳不含本機路徑的前端 payload。
+
+    預覽是暫時 UI 狀態，不會進 Conversation。來源只能是 agent 內部產生的 opaque
+    job id 與完整 PNG；每個 job 只覆寫一個檔案，並限制近期檔案數，避免 stepwise
+    output 把聊天圖庫無限撐大。
+    """
+    if not isinstance(payload, dict):
+        return None
+    job_id = str(payload.get("job_id") or "")
+    if _IMAGE_JOB_ID.fullmatch(job_id) is None:
+        return None
+    try:
+        seq = int(payload.get("seq"))
+    except (TypeError, ValueError):
+        return None
+    if seq < 1:
+        return None
+    try:
+        src = Path(str(payload.get("path") or ""))
+        if src.suffix.lower() != ".png" or not src.is_file():
+            return None
+        data = src.read_bytes()
+        if (not data.startswith(_PNG_SIGNATURE) or not data.endswith(_PNG_END)
+                or len(data) > _PREVIEW_MAX_BYTES):
+            return None
+        dest_dir = images_dir / cid / ".previews"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / f"{job_id}.png"
+        temp = dest.with_name(
+            f".{dest.name}.{threading.get_ident()}.{seq}.tmp")
+        try:
+            temp.write_bytes(data)
+            temp.replace(dest)
+        finally:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        # 當前檔一定保留，再保留最近七個其他 job；預覽不是對話附件。
+        others = []
+        for candidate in dest_dir.glob("img-*.png"):
+            if candidate == dest or not candidate.is_file():
+                continue
+            try:
+                others.append((candidate.stat().st_mtime, candidate))
+            except OSError:
+                continue
+        for _mtime, old in sorted(others, reverse=True)[7:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+
+        def positive_int(value):
+            try:
+                parsed = int(value)
+            except (TypeError, ValueError):
+                return None
+            return parsed if parsed > 0 else None
+
+        return {
+            "image": f"{cid}/.previews/{job_id}.png",
+            "job_id": job_id,
+            "seq": seq,
+            "step": positive_int(payload.get("step")),
+            "total": positive_int(payload.get("total")),
+        }
+    except (OSError, ValueError):
         return None
 
 
@@ -209,6 +291,7 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
     cid = conv.id
     stored_images: list[str] = []
     image_store_failures: list[str] = []
+    preview_store_warned = False
     # 按發生順序記錄，渲染層才有辦法把「思考 → 工具 → 說明」交錯畫出來
     parts: list[dict] = []
 
@@ -219,6 +302,7 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
         parts.append({"t": kind, "v": value})
 
     def on_ev(kind, payload):
+        nonlocal preview_store_warned
         if kind == "image":
             rel = store_image(images_dir, cid, payload)
             if rel:
@@ -229,6 +313,16 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
                 raw_path = str(payload or "(unknown)")
                 image_store_failures.append(raw_path)
                 note = f"⚠ 圖片無法複製到對話圖庫：{raw_path}"
+                _append_part("act", note)
+                emit({"type": "activity", "payload": note})
+            return
+        if kind == "image_preview":
+            preview = store_preview_image(images_dir, cid, payload)
+            if preview:
+                emit({"type": "image_preview", "payload": preview})
+            elif not preview_store_warned:
+                preview_store_warned = True
+                note = "⚠ 逐步預覽暫時無法顯示；最終圖片工作仍會繼續"
                 _append_part("act", note)
                 emit({"type": "activity", "payload": note})
             return
@@ -280,6 +374,9 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
                 "image_timeout", "image_edit_model", "image_edit_lora",
                 "image_edit_lora_scale", "image_edit_steps",
                 "image_edit_guidance", "image_edit_timeout",
+                "image_fill_steps", "image_fill_guidance",
+                "image_fill_quantize", "image_fill_timeout",
+                "image_preview_enabled",
             )
         }
         # 前端（/qperm）可以就這一回合覆寫權限，不必去改 config.json

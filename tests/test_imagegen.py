@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -147,6 +148,22 @@ class EditCommandTest(unittest.TestCase):
             Path("/tmp/edited.png"))
         self.assertNotIn("--width", cmd)
         self.assertNotIn("--height", cmd)
+
+
+class FillCommandTest(unittest.TestCase):
+    def test_fill_receives_source_mask_and_source_dimensions(self):
+        cmd = imagegen.build_fill_command(
+            Path("/x/mflux-generate-fill"), DEFAULTS, "換成黑色長褲",
+            Path("/tmp/source.png"), Path("/tmp/mask.png"),
+            Path("/tmp/out.png"), width=464, height=448)
+        self.assertEqual(cmd[cmd.index("--image-path") + 1], "/tmp/source.png")
+        self.assertEqual(cmd[cmd.index("--masked-image-path") + 1], "/tmp/mask.png")
+        self.assertEqual(cmd[cmd.index("--width") + 1], "464")
+        self.assertEqual(cmd[cmd.index("--height") + 1], "448")
+        self.assertEqual(cmd[cmd.index("--steps") + 1], "20")
+        self.assertEqual(cmd[cmd.index("--guidance") + 1], "30.0")
+        self.assertEqual(cmd[cmd.index("--quantize") + 1], "8")
+        self.assertNotIn("qwen-image-edit", " ".join(cmd).lower())
 
 
 class OutputPathTest(unittest.TestCase):
@@ -317,6 +334,184 @@ class GenerateTest(unittest.TestCase):
             _cfg(root), "換裝", [root / "missing.png"])
         self.assertIsNone(path)
         self.assertIn("找不到原圖", error)
+
+    def test_fill_never_falls_back_when_the_native_runner_is_missing(self):
+        root = Path(tempfile.mkdtemp(prefix="ccb-fill-missing-"))
+        source = root / "source.png"
+        mask = root / "mask.png"
+        source.write_bytes(b"source")
+        mask.write_bytes(b"mask")
+        path, error = imagegen.fill(_cfg(root), "換裝", source, mask)
+        self.assertIsNone(path)
+        self.assertIn(imagegen.FILL_RUNNER_NAME, error)
+        self.assertIn("不會退回", error)
+
+    def test_fill_uses_prepared_inputs_and_preservation_fence(self):
+        root = _fake_root("""
+            while [[ $# -gt 0 ]]; do
+              [[ "$1" == "--image-path" ]] && SOURCE="$2"
+              [[ "$1" == "--masked-image-path" ]] && MASK="$2"
+              [[ "$1" == "--output" ]] && OUT="$2"
+              shift
+            done
+            printf '%s\n%s' "$SOURCE" "$MASK" > "$OUT"
+        """, runner_name=imagegen.FILL_RUNNER_NAME)
+        source = root / "source.jpg"
+        mask = root / "mask.jpg"
+        source.write_bytes(b"source")
+        mask.write_bytes(b"mask")
+        calls = []
+
+        def helper(_root, *args):
+            calls.append(args)
+            if args[0] == "prepare":
+                Path(args[3]).parent.mkdir(parents=True, exist_ok=True)
+                Path(args[3]).write_bytes(b"prepared source")
+                Path(args[4]).write_bytes(b"prepared mask")
+                return {"width": 464, "height": 448,
+                        "original_width": 454, "original_height": 446}, None
+            Path(args[4]).write_bytes(b"pixel-exact composite")
+            return {"width": 454, "height": 446}, None
+
+        with mock.patch.object(imagegen, "_mask_helper", side_effect=helper):
+            path, error = imagegen.fill(_cfg(root), "只把裙子改成長褲", source, mask)
+        self.assertIsNone(error)
+        self.assertEqual(path.read_bytes(), b"pixel-exact composite")
+        self.assertEqual([call[0] for call in calls], ["prepare", "composite"])
+        self.assertEqual(calls[1][-2:], ("454", "446"))
+        self.assertFalse((root / "output" / ".ccb-fill").exists())
+        generated = Path(calls[1][3])
+        # The private generated path was consumed before staging cleanup.
+        self.assertIn("generated.png", calls[1][3])
+
+    def test_fill_mask_validation_happens_before_the_expensive_runner(self):
+        root = _fake_root("exit 91", runner_name=imagegen.FILL_RUNNER_NAME)
+        source = root / "source.png"
+        mask = root / "mask.png"
+        source.write_bytes(b"source")
+        mask.write_bytes(b"mask")
+        with mock.patch.object(
+                imagegen, "_mask_helper",
+                return_value=(None, "遮罩驗證失敗：dimensions differ")):
+            path, error = imagegen.fill(_cfg(root), "換裝", source, mask)
+        self.assertIsNone(path)
+        self.assertIn("dimensions differ", error)
+
+    def test_pre_cancel_never_spawns_the_expensive_runner(self):
+        root = _fake_root("exit 91")
+        with mock.patch.object(imagegen.subprocess, "Popen") as popen:
+            path, error = imagegen.generate(
+                _cfg(root), "一隻貓", should_stop=lambda: True)
+        self.assertIsNone(path)
+        self.assertEqual(error, "已由使用者停止")
+        popen.assert_not_called()
+
+    def test_fill_stopped_after_prepare_never_spawns_flux(self):
+        root = _fake_root("exit 91", runner_name=imagegen.FILL_RUNNER_NAME)
+        source = root / "source.png"
+        mask = root / "mask.png"
+        source.write_bytes(b"source")
+        mask.write_bytes(b"mask")
+
+        def prepare(_root, *args):
+            Path(args[3]).parent.mkdir(parents=True, exist_ok=True)
+            Path(args[3]).write_bytes(b"source")
+            Path(args[4]).write_bytes(b"mask")
+            return {"width": 16, "height": 16}, None
+
+        with mock.patch.object(imagegen, "_mask_helper", side_effect=prepare), \
+                mock.patch.object(imagegen.subprocess, "Popen") as popen:
+            path, error = imagegen.fill(
+                _cfg(root), "換裝", source, mask, should_stop=lambda: True)
+        self.assertIsNone(path)
+        self.assertEqual(error, "已由使用者停止")
+        popen.assert_not_called()
+        self.assertFalse((root / "output" / ".ccb-fill").exists())
+
+
+class StepwisePreviewTest(unittest.TestCase):
+    def test_preview_history_is_bounded_without_pruning_a_live_job(self):
+        parent = Path(tempfile.mkdtemp(prefix="ccb-preview-history-"))
+        preserve = parent / "ccb-current"
+        preserve.mkdir()
+        active = parent / "ccb-other-live"
+        active.mkdir()
+        (active / imagegen._PREVIEW_ACTIVE).write_text(
+            str(os.getpid()), encoding="ascii")
+        for index in range(imagegen._PREVIEW_HISTORY_LIMIT + 5):
+            directory = parent / f"ccb-old-{index:03d}"
+            directory.mkdir()
+            (directory / "step.png").write_bytes(b"old")
+
+        imagegen._prune_preview_history(parent, preserve=preserve)
+        terminal = [path for path in parent.iterdir()
+                    if path not in {preserve, active}]
+        self.assertLessEqual(len(terminal), imagegen._PREVIEW_HISTORY_LIMIT - 1)
+        self.assertTrue(preserve.is_dir())
+        self.assertTrue(active.is_dir())
+
+    def test_preview_is_opt_in(self):
+        root = _fake_root("""
+            while [[ $# -gt 0 ]]; do
+              [[ "$1" == "--stepwise-image-output-dir" ]] && exit 88
+              [[ "$1" == "--output" ]] && OUT="$2"
+              shift
+            done
+            printf x > "$OUT"
+        """)
+        path, error = imagegen.generate(_cfg(root), "貓")
+        self.assertIsNone(error)
+        self.assertTrue(path.is_file())
+
+    def test_only_complete_monotonic_step_files_are_published(self):
+        root = _fake_root(r'''
+            while [[ $# -gt 0 ]]; do
+              [[ "$1" == "--stepwise-image-output-dir" ]] && PREVIEW="$2"
+              [[ "$1" == "--output" ]] && OUT="$2"
+              shift
+            done
+            mkdir -p "$PREVIEW"
+            printf '\211PNG\r\n\032\npartial' > "$PREVIEW/seed_1_step1of8.png"
+            printf 'not a step' > "$PREVIEW/seed_1_composite.png"
+            sleep 0.7
+            printf '\211PNG\r\n\032\nbody\000\000\000\000IEND\256B\140\202' > "$PREVIEW/seed_1_step2of8.png"
+            sleep 0.7
+            printf x > "$OUT"
+        ''')
+        previews = []
+        path, error = imagegen.generate(
+            _cfg(root, image_preview_enabled=True), "貓",
+            on_preview=lambda p, s, t, e: previews.append((p.name, s, t)))
+        self.assertIsNone(error)
+        self.assertTrue(path.is_file())
+        self.assertEqual(previews, [("seed_1_step2of8.png", 2, 8)])
+        preview_dirs = list((root / "output" / ".ccb-previews").iterdir())
+        self.assertEqual(len(preview_dirs), 1)
+        self.assertEqual([item.name for item in preview_dirs[0].iterdir()],
+                         ["seed_1_step2of8.png"])
+
+    def test_preview_observer_failure_does_not_fail_final_image(self):
+        root = _fake_root(r'''
+            while [[ $# -gt 0 ]]; do
+              [[ "$1" == "--stepwise-image-output-dir" ]] && PREVIEW="$2"
+              [[ "$1" == "--output" ]] && OUT="$2"
+              shift
+            done
+            mkdir -p "$PREVIEW"
+            printf '\211PNG\r\n\032\nbody\000\000\000\000IEND\256B\140\202' > "$PREVIEW/seed_1_step1of8.png"
+            sleep 0.7
+            printf x > "$OUT"
+        ''')
+        calls = []
+        def fail_preview(*_args):
+            calls.append(1)
+            raise RuntimeError("UI broken")
+        path, error = imagegen.generate(
+            _cfg(root, image_preview_enabled=True), "貓",
+            on_preview=fail_preview)
+        self.assertIsNone(error)
+        self.assertTrue(path.is_file())
+        self.assertEqual(calls, [1], "同一步 observer 失敗不可每 0.5 秒重試")
 
 
 class ProgressAndMemoryTest(unittest.TestCase):

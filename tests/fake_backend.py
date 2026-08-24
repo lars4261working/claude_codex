@@ -17,6 +17,7 @@ def make_fake(reply: str = "假回覆", delay: float = 0.0, ok: bool = True,
               activities: list[str] | None = None,
               deltas: list[str] | None = None,
               images: list[str] | None = None,
+              events: list[tuple[str, object]] | None = None,
               usage: dict | None = None,
               rate_limit: dict | None = None,
               completion: dict | None = None,
@@ -53,6 +54,8 @@ def make_fake(reply: str = "假回覆", delay: float = 0.0, ok: bool = True,
                 on_event("delta", chunk)
             for note in (activities or []):
                 on_event("activity", note)
+            for kind, payload in (events or []):
+                on_event(kind, payload)
             for img in (images or []):
                 on_event("image", img)
             return {

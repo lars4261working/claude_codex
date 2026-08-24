@@ -19,6 +19,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from ccb import imagejobs
 
 
+PREVIEW_PNG = (b"\x89PNG\r\n\x1a\npreview"
+               b"\x00\x00\x00\x00IEND\xaeB\x60\x82")
+
+
 def _wait_for_state(manager: imagejobs.ImageJobManager, job_id: str,
                     states: str | set[str], timeout: float = 3.0):
     wanted = {states} if isinstance(states, str) else set(states)
@@ -83,7 +87,7 @@ class FifoAndIdentityTest(ManagerCase):
         first = manager.submit(mode="generate", prompt="first",
                                runner=make_runner("one"))
         _wait_for_state(manager, first.id, imagejobs.RUNNING)
-        second = manager.submit(mode="edit", prompt="second", source_count=1,
+        second = manager.submit(mode="fill", prompt="second", source_count=1,
                                 runner=make_runner("two"))
         third = manager.submit(mode="generate", prompt="third",
                                runner=make_runner("three"))
@@ -294,6 +298,77 @@ class OutcomesAndProgressTest(ManagerCase):
         self.assertIn(current.state, {imagejobs.QUEUED, imagejobs.RUNNING})
         release.set()
         self.assertEqual(manager.wait(job.id, 2).state, imagejobs.SUCCEEDED)
+
+    def test_previews_are_monotonic_private_and_never_final_evidence(self):
+        updates: list[imagejobs.ImageJobSnapshot] = []
+        manager = self.manager(on_update=updates.append)
+        first = self.root / "preview-1.png"
+        second = self.root / "preview-2.png"
+        first.write_bytes(PREVIEW_PNG)
+        second.write_bytes(PREVIEW_PNG)
+        reporter = []
+
+        def runner(cancel, progress):
+            reporter.append(progress)
+            progress.preview(first, 1, 8, 0.1)
+            progress.preview(first, 1, 8, 0.2)  # duplicate
+            progress.preview(second, 2, 8, 0.3)
+            progress.preview(first, 1, 4, 0.4)  # backwards
+            return None, "推論最後失敗"
+
+        job = manager.submit(mode="fill", prompt="masked", source_count=1,
+                             runner=runner)
+        terminal = manager.wait(job.id, 2)
+        self.assertEqual(terminal.state, imagejobs.FAILED)
+        self.assertEqual(terminal.preview_path, str(second.resolve()))
+        self.assertEqual(terminal.preview_step, 2)
+        self.assertEqual(terminal.preview_total, 8)
+        self.assertEqual(terminal.preview_seq, 2)
+        public = terminal.as_dict()
+        self.assertTrue(public["preview_available"])
+        self.assertNotIn("preview_path", public)
+        self.assertNotIn("output", public)
+        self.assertFalse(public["output_available"])
+        self.assertIsNone(terminal.output,
+                          "preview must never become the final artifact")
+
+        before = terminal.as_dict()
+        reporter[0].preview(first, 7, 8, 99)
+        self.assertEqual(manager.get(job.id).as_dict(), before,
+                         "terminal snapshots ignore late previews")
+        preview_updates = [item for item in updates if item.preview_seq]
+        self.assertEqual([item.preview_seq for item in preview_updates[:2]], [1, 2])
+
+    def test_preview_rejects_missing_non_png_and_cancel_requested_files(self):
+        manager = self.manager()
+        release = threading.Event()
+        received = threading.Event()
+        png = self.root / "current.png"
+        broken = self.root / "broken.png"
+        other = self.root / "current.jpg"
+        png.write_bytes(PREVIEW_PNG)
+        broken.write_bytes(b"partial png")
+        other.write_bytes(b"jpg")
+
+        def runner(cancel, progress):
+            progress.preview(self.root / "missing.png", 1, 8, 0.1)
+            progress.preview(broken, 1, 8, 0.1)
+            progress.preview(other, 2, 8, 0.2)
+            received.set()
+            while not cancel.wait(0.01):
+                if release.is_set():
+                    break
+            progress.preview(png, 3, 8, 0.3)
+            return None, imagejobs.USER_STOPPED_ERROR
+
+        job = manager.submit(mode="fill", prompt="cancel preview",
+                             source_count=1, runner=runner)
+        self.assertTrue(received.wait(1))
+        self.assertFalse(manager.get(job.id).as_dict()["preview_available"])
+        self.assertTrue(manager.cancel(job.id))
+        terminal = manager.wait(job.id, 2)
+        self.assertEqual(terminal.state, imagejobs.CANCELLED)
+        self.assertFalse(terminal.as_dict()["preview_available"])
 
 
 class ShutdownAndHistoryTest(ManagerCase):

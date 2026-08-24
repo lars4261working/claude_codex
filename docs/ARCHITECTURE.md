@@ -151,8 +151,9 @@ TUI 切換流的交接單位是「整個 session」；統一對話介面把交�
   `mlx_vlm` 載完整權重（看得了圖，實測 51.4 GB）。兩者的 OpenAI 端點幾乎相容，
   差異集中在 `client.to_vlm_sampling()`（思考開關的位置）與 `model` 欄位的意思
   ——兩個都是**送錯不會報錯**的那種差異，細節見規格 `qwen-vision.md`。
-- **本機圖片任務**（`imagegen.py` + `imagejobs.py`）：mflux + MLX 跑
-  Qwen-Image-2512／Qwen-Image-Edit-2511。`/image`、Qwen `generate_image` 與自動
+- **本機圖片任務**（`imagegen.py` + `image_mask.py` + `imagejobs.py`）：mflux + MLX
+  跑 Qwen-Image-2512、Qwen-Image-Edit-2511 與 FLUX.1-Fill。`/image`、`/inpaint`、
+  Qwen `generate_image` 與自動
   路由的 image 類都先交給同一個 **process-local、single-worker FIFO**
   manager；每件有穩定 job id、queue position、step/total/elapsed 與終態快照。
   因此同一行程最多只有一個 MLX 圖片推論，但 TUI 與 Web 都能繼續
@@ -161,13 +162,33 @@ TUI 切換流的交接單位是「整個 session」；統一對話介面把交�
   只在成功且輸出檔仍存在時記錄「已改圖／已生圖」證據。POSIX runner 會自成
   process group；取消時整組 TERM→KILL，確認 descendants 消失後 FIFO 才啟動下一件。
 
-  runner 仍共用頂層 `image_*` 設定；圖片走 `image` 事件 →
+  runner 仍共用頂層 `image_*` 設定；最終圖片走 `image` 事件 →
   `engine.store_image`。掛 LoRA 時 `--no-bake-lora` 與 `--guidance 1.0`
   同進同出；文字／海報拿掉 LoRA 改跑 16 步。有附圖時改走 edit runner，
   若只安裝生圖 runner 就在接任務前誠實拒絕；預設掛 edit 專用
   8-step Lightning（guidance 1.0），也可清空 LoRA 退回 30 步／2.5。
-  manager 狀態不跨重啟，也不假裝能續跑 denoising；目前沒有 mask、局部
-  重繪預覽或中間預覽。理由與實測見 `local-imagegen.md`。
+
+  遮罩任務不把 Qwen whole-image edit 後裁切冒充 inpainting：`image_mask.py` 先把
+  EXIF 方向正規化、驗證 source/mask 同尺寸，以 128 門檻轉成白改黑留的二值遮罩，
+  再把非 16 倍數尺寸向右／下補邊；FLUX.1-Fill 在 denoising 每一步都接收 source
+  與 mask latents。推論後再用同一遮罩合成，使黑區逐像素等於原圖，最後裁回原始
+  大小。Qwen schema 只接收本回合兩張附圖中的 one-based `mask_image_index`，不讓
+  模型自由提供任意本機路徑。缺 fill runner／驗證失敗都 fail closed。
+
+  `image_preview_enabled` 開啟時，各 runner 使用 job 專屬 stepwise 目錄；
+  `imagegen` 只發布符合 step 命名、PNG signature/IEND 完整且單調遞增的檔案。
+  manager snapshot 的私有 `preview_path` 不進 `as_dict()`，公開面只有
+  available/step/total/revision。direct Web job 經 owner + opaque id + exact revision 的
+  `/api/image/jobs/<id>/preview` 服務並加 `no-store`／`nosniff`；Qwen 工具事件則由
+  `engine.store_preview_image` 原子複製到有界的對話預覽目錄，再只送相對路徑。
+  預覽不進 Conversation、不能滿足 completion evidence，失敗也不改變最終 job。
+  runner 終態會刪除 composite 與舊 step，只留最新可服務 PNG；terminal preview
+  目錄上限 100，另一個仍存活 ccb process 的 active marker 不會被 pruning。
+  `.ccb-fill` 的 prepared source/mask/generated 工作檔在成功、失敗、取消後都清除，
+  只有 `output/ccb-*.png` 最終圖保留。
+  mflux 0.19 的 stepwise handler 每步額外 full-res VAE decode 並重建 composite，故
+  預設 opt-in。manager 狀態不跨重啟，也不假裝能續跑 denoising；使用與實測限制見
+  `docs/USAGE.md` 的本機生圖／已知限制。
   terminal conversation 落盤即使失敗也會在 `finally` 解除 owner busy、回滾
   記憶體內未保存的訊息，並由 TUI notice／Web SSE 明確回報，不會永久卡住。
   多個 terminal callback 的 snapshot/save/rollback 會序列化，避免一件失敗

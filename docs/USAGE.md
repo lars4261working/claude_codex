@@ -420,6 +420,26 @@ ccb tui（↑↓ 選，Enter 確定，Esc 直接開始）
 elapsed。`/jobs` 查看、`/cancel <job-id>` 取消指定工作，`/stop` 取消目前正在跑的
 那一張並等整個 runner process group（含子孫行程）清理完成。重開 ccb 後工作與
 記憶體內 history 不會續跑。
+
+真正遮罩局部重繪使用：
+
+```text
+/inpaint "/path/source photo.png" "/path/mask.png" -- 只把裙子改成黑色寬褲
+```
+
+原圖和遮罩在 EXIF 方向正規化後必須同尺寸；遮罩會以 128 為界二值化，**白色區域
+重繪、黑色區域保留**。ccb 把兩張圖送進 FLUX.1-Fill 做真正的 mask-conditioned
+denoising，完成後再以同一遮罩逐像素合回黑區。尺寸不是 16 倍數時只在右／下方補邊，
+最後裁回原始大小，不會縮放使用者像素。第一次使用 FLUX.1-Fill 會另外下載約 34 GB
+權重；runner／權重不可用時會明確失敗，不會退回整圖 edit 冒充 inpainting。
+
+`image_preview_enabled: true` 可讓生圖、Qwen 改圖與 FLUX Fill 在工作進行中更新
+逐步預覽；Web 會原位刷新縮圖，TUI 顯示可點的 `逐步預覽 n/N`（或按 `Ctrl+O`）。
+預覽只存在暫態 UI，不進對話附件，也不能當成完成證據。mflux 0.19 會在每一步額外
+做全尺寸 VAE decode 並重建 composite，可能大幅增加時間、記憶體與磁碟使用，故預設
+關閉；這是可觀測性開關，不是 Lightning／Turbo 加速。工作終態只保留最新 preview，
+舊 step/composite 與 FLUX Fill 的 prepared 工作檔會清除，terminal preview 最多保留
+100 個 job。
 推論輸出必須成功複製到對話圖庫才會標成「已顯示」；若圖庫無法寫入，
 回覆會改標失敗、保留原始輸出路徑，不會把沒交付的圖報成功。
 skill 選單只在 `/claude` 或 `/codex` 模式有內容（auto 模式請先切到後端）。
@@ -458,6 +478,7 @@ skill 選單只在 `/claude` 或 `/codex` 模式有內容（auto 模式請先切
 | `/again` | `[後端]` | `/retry` | 換一個 AI 重答上一題——ccb 的招牌動作 |
 | `/rewind` | | `/undo` | 撤回上一輪，問題放回輸入框 |
 | `/image` | `<描述>` | `/img` | 提交本機 Qwen-Image 工作 |
+| `/inpaint` | `<原圖> <遮罩> -- <描述>` | | 真正遮罩局部重繪（白改黑留） |
 | `/jobs` | | | 查看圖片工作佇列、步數與耗時 |
 | `/cancel` | `[job-id\|latest]` | | 取消指定或最近的圖片工作 |
 | `/stop` | | | 停止進行中的回覆 |
@@ -907,6 +928,11 @@ ccb --version / --help
   "image_edit_steps": 8,          // 2511 Lightning 建議值
   "image_edit_guidance": 1.0,     // CFG-distilled LoRA 必須使用 1.0
   "image_edit_timeout": 3600,     // 也容許下方 30-step fallback 跑完
+  "image_fill_steps": 20,         // FLUX.1-Fill 原生遮罩推論
+  "image_fill_guidance": 30.0,
+  "image_fill_quantize": 8,
+  "image_fill_timeout": 3600,
+  "image_preview_enabled": false, // opt-in；mflux 0.19 每步都做 full-res VAE decode
   "image_unload_qwen": true,      // /image 之前先卸載 LLM，把記憶體頻寬讓出來
 
   // Qwen 用哪個推論後端跑（看不看得了圖差在這裡）
@@ -979,6 +1005,8 @@ ccb --version / --help
 改圖預設使用 Qwen-Image-Edit-2511 專用的 8-step Lightning LoRA。若要退回較慢的
 基礎模型，把 `image_edit_lora` 設成空字串，並將 `image_edit_steps`／
 `image_edit_guidance` 改成 `30`／`2.5`；1328×1328 實測約需 2063 秒。
+遮罩重繪是另一套 FLUX.1-Fill backend，不能使用 Qwen Edit Lightning LoRA；
+`image_fill_*` 的 timeout 也獨立，避免誤退回生圖的 1800 秒上限。
 
 > **關於預設權限**：互動版 `claude`/`codex` 每個動作都會問你才執行，所以能安全地
 > 預設就改檔。ccb 的 chat/tui 是自動化模式、沒有逐一批准的關卡，但為了貼近原生
@@ -1054,6 +1082,11 @@ Codex、其他→Claude 預設），所以自動模式永遠不會用到本機�
 `/image 一隻橘貓坐在木窗台上，午後逆光，淺景深，寫實攝影`。1328×1328 一張約
 兩分鐘；送出後用 `/jobs` 看 id／排隊／步數，中途可 `/cancel <job-id>`，`/stop`
 則停止正在跑的圖片。完成後以 `🖼 圖片：<路徑>` 呈現，`Ctrl+O` 開圖。
+
+要指定只改某一區，先準備和原圖同尺寸的黑白遮罩，再用
+`/inpaint <原圖> <遮罩> -- <修改描述>`。白色是要重繪的範圍，黑色保留；路徑含
+空白時用引號包起來。Qwen 工具路徑則要求同一則訊息剛好附原圖、遮罩兩張，模型以
+一開始算起的 `mask_image_index` 指定哪張是遮罩，不能自行讀任意本機 mask 路徑。
 
 **圖上要出現字就用「」框起來**，例如
 `/image 木質招牌，毛筆寫著「靜心茶寮」，午後陽光斜射，淺景深`。偵測到文字類
@@ -1218,9 +1251,13 @@ Codex 沒有專案層級的 turn-end hook。替代方案：`ccb watch`（輪詢�
   選單只在 `/claude` 或 `/codex` 模式有內容）；工具的存取範圍僅限專案
   目錄，且受 `qwen_permission` 限制。
 - Windows 未測試（路徑代稱規則與擴充套件路徑不同）。
-- 圖片工作目前是**單一 ccb process 內 serial 執行**；沒有跨重啟續跑、遮罩式局部
-  inpainting、逐步預覽或同時跑兩張。Qwen-Image-Edit 本身沒有 mask conditioning，
-  所以只能用原圖＋文字條件做 edit，不能把它標成真正的 masked inpainting。
+- 圖片工作目前是**單一 ccb process 內 serial 執行**；沒有跨重啟續跑或同時跑
+  兩張。一般自然語言改圖仍由 Qwen-Image-Edit 負責，它本身沒有 mask conditioning；
+  `/inpaint` 因此改走獨立的 FLUX.1-Fill，不能共用 Qwen Edit Lightning LoRA。
+- 逐步預覽使用 mflux 0.19 的 experimental stepwise handler。它每一步都做一次
+  full-resolution VAE decode，並反覆重建包含所有步驟的 composite；目前沒有 stride
+  設定，尚未完成 preview on/off 真機 benchmark，所以 `image_preview_enabled` 預設
+  `false`。開啟後中間圖可能比最終圖更早顯示，但整體推論也可能明顯變慢。
 
 
 ### 一邊跑 LLM 一邊生圖

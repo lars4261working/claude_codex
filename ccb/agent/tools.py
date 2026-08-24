@@ -92,7 +92,7 @@ class ToolContext:
     explore: Callable[[str, str], str] | None = None
     # 本機生圖的入口，同樣由 loop 注入。子代理不會有（它只該找事實，不該花
     # 兩分鐘畫圖），所以它的 ctx 這一格是 None。
-    image: Callable[[str, str, str], str] | None = None
+    image: Callable[[str, str, str, str], str] | None = None
     # 這個回合的待辦清單（R-H24）。放在 ctx 而不是全域：一個回合就是一份計畫。
     todos: list[dict] = field(default_factory=list)
     # 問使用者（R-H25）。由 loop 注入，會**擋住**直到有答案或逾時。
@@ -1267,7 +1267,8 @@ def _do_generate_image(ctx: ToolContext, args: dict) -> str:
         raise ToolError("這個回合不能生圖。請告訴使用者可以自己打 "
                         "`/image <描述>`，或切到 /codex 用它的 imagegen")
     return ctx.image(prompt, _arg(args, "text_mode"),
-                     _arg(args, "edit_source"))
+                     _arg(args, "edit_source"),
+                     _arg(args, "mask_image_index"))
 
 
 # --------------------------------------------------------------- 受控 Web
@@ -1853,7 +1854,8 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="generate_image",
         description=(
-            "用本機 Qwen-Image 從零生圖，或用 Qwen-Image-Edit 修改附圖，"
+            "用本機 Qwen-Image 從零生圖、用 Qwen-Image-Edit 修改整張附圖，"
+            "或以 FLUX.1-Fill 對附圖做真正 mask-conditioned 局部重繪，"
             "存檔後直接顯示給使用者。**訊息裡有附圖時預設是精準改圖：原圖會真的"
             "傳給 edit 模型；不要聲稱只能重畫，也不要為是否具備改圖能力詢問使用者。**"
             "**一張要花約兩分鐘**，所以只有在使用者確實要一張圖時才呼叫，"
@@ -1876,6 +1878,14 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
                     "description": "有附圖且使用者要修改它時設 true。留空時只要"
                                    "訊息有附圖就自動為 true；只有明確要忽略附圖、"
                                    "從零創作時才設 false",
+                },
+                "mask_image_index": {
+                    "type": "string",
+                    "description": (
+                        "真正遮罩局部重繪時必填：遮罩是本回合第幾張附圖（從 1 "
+                        "開始）。必須剛好附原圖與遮罩兩張；白色區域重繪、黑色"
+                        "區域逐像素保留。不要填本機路徑。未填時保持既有整圖 edit。"
+                    ),
                 },
             },
             "required": ["prompt"],

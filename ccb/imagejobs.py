@@ -43,6 +43,8 @@ TERMINAL_STATES = frozenset({SUCCEEDED, FAILED, CANCELLED})
 DEFAULT_HISTORY_LIMIT = 100
 PROMPT_SUMMARY_LIMIT = 160
 USER_STOPPED_ERROR = "已由使用者停止"
+_PNG_HEADER = b"\x89PNG\r\n\x1a\n"
+_PNG_END = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
 
 _ALLOWED_TRANSITIONS = {
     QUEUED: frozenset({RUNNING, CANCELLED}),
@@ -58,6 +60,9 @@ class ProgressCallback(Protocol):
 
     def __call__(self, step: int | None, total: int | None,
                  elapsed: float) -> None: ...
+
+    def preview(self, path: Path | str, step: int, total: int | None,
+                elapsed: float) -> None: ...
 
 
 class ImageRunner(Protocol):
@@ -98,6 +103,12 @@ class ImageJobSnapshot:
     output: str | None
     error: str | None
     cancel_requested: bool
+    # Defaults keep direct snapshot fixtures/backwards integrations source-
+    # compatible; manager-created snapshots always fill these explicitly.
+    preview_path: str | None = None
+    preview_step: int | None = None
+    preview_total: int | None = None
+    preview_seq: int = 0
 
     def as_dict(self) -> dict:
         """Return a plain mapping suitable for JSON/SSE responses."""
@@ -115,7 +126,16 @@ class ImageJobSnapshot:
             "elapsed": self.elapsed,
             "step": self.step,
             "total": self.total,
-            "output": self.output,
+            # Absolute runner paths stay process-private.  Web/TUI consumers get
+            # path-free metadata and retrieve by opaque job id + revision.
+            "preview_available": bool(self.preview_path),
+            "preview_step": self.preview_step,
+            "preview_total": self.preview_total,
+            "preview_seq": self.preview_seq,
+            # Final delivery is performed by the trusted controller using the
+            # private snapshot. Browser JSON/SSE only needs availability and
+            # must not learn an absolute runner output path.
+            "output_available": bool(self.output),
             "error": self.error,
             "cancel_requested": self.cancel_requested,
         }
@@ -139,6 +159,10 @@ class ImageJob:
     reported_elapsed: float = 0.0
     step: int | None = None
     total: int | None = None
+    preview_path: str | None = None
+    preview_step: int | None = None
+    preview_total: int | None = None
+    preview_seq: int = 0
     output: str | None = None
     error: str | None = None
     cancel_requested: bool = False
@@ -150,6 +174,24 @@ class ImageJob:
     # submit() publishes the initial queued callback before allowing the worker
     # to start.  This keeps one subscriber's lifecycle causally ordered.
     announced: bool = field(default=False, repr=False)
+
+
+class _JobReporter:
+    """Backwards-compatible callable progress channel with optional previews."""
+
+    def __init__(self, manager: "ImageJobManager", job_id: str):
+        self._manager = manager
+        self._job_id = job_id
+
+    def __call__(self, step: int | None = None, total: int | None = None,
+                 elapsed: float = 0.0) -> None:
+        self._manager._report_progress(
+            self._job_id, step=step, total=total, elapsed=elapsed)
+
+    def preview(self, path: Path | str, step: int, total: int | None = None,
+                elapsed: float = 0.0) -> None:
+        self._manager._report_preview(
+            self._job_id, path=path, step=step, total=total, elapsed=elapsed)
 
 
 class ImageJobManager:
@@ -198,8 +240,8 @@ class ImageJobManager:
                on_update: UpdateCallback | None = None) -> ImageJobSnapshot:
         """Queue one image runner and return its initial frozen snapshot."""
         normalized_mode = str(mode or "").strip().lower()
-        if normalized_mode not in {"generate", "edit"}:
-            raise ValueError("mode 必須是 generate 或 edit")
+        if normalized_mode not in {"generate", "edit", "fill"}:
+            raise ValueError("mode 必須是 generate、edit 或 fill")
         if not callable(runner):
             raise TypeError("runner 必須可呼叫")
         try:
@@ -435,42 +477,74 @@ class ImageJobManager:
         return self._transition_locked(job, SUCCEEDED, output=str(path))
 
     def _progress_callback(self, job_id: str) -> ProgressCallback:
-        def report(step: int | None = None, total: int | None = None,
-                   elapsed: float = 0.0) -> None:
-            with self._lock:
-                job = self._jobs.get(job_id)
-                if job is None or job.state != RUNNING:
-                    return
+        return _JobReporter(self, job_id)
 
-                changed = False
-                next_step = _non_negative_int(step)
-                if next_step is not None and (
-                        job.step is None or next_step > job.step):
-                    job.step = next_step
-                    changed = True
-                next_total = _positive_int(total)
-                if next_total is not None and (
-                        job.total is None or next_total > job.total):
-                    job.total = next_total
-                    changed = True
-                if job.step is not None and job.total is not None \
-                        and job.total < job.step:
-                    job.total = job.step
-                    changed = True
-                try:
-                    next_elapsed = max(0.0, float(elapsed))
-                except (TypeError, ValueError):
-                    next_elapsed = job.reported_elapsed
-                if next_elapsed > job.reported_elapsed:
-                    job.reported_elapsed = next_elapsed
-                    changed = True
-                if not changed:
-                    return
-                job.updated_at = time.time()
-                snapshot = self._snapshot_locked(job)
-            self._notify(job, snapshot)
+    def _report_progress(self, job_id: str, *, step=None, total=None,
+                         elapsed=0.0) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.state != RUNNING:
+                return
 
-        return report
+            changed = False
+            next_step = _non_negative_int(step)
+            if next_step is not None and (
+                    job.step is None or next_step > job.step):
+                job.step = next_step
+                changed = True
+            next_total = _positive_int(total)
+            if next_total is not None and (
+                    job.total is None or next_total > job.total):
+                job.total = next_total
+                changed = True
+            if job.step is not None and job.total is not None \
+                    and job.total < job.step:
+                job.total = job.step
+                changed = True
+            next_elapsed = _elapsed_value(elapsed, job.reported_elapsed)
+            if next_elapsed > job.reported_elapsed:
+                job.reported_elapsed = next_elapsed
+                changed = True
+            if not changed:
+                return
+            job.updated_at = time.time()
+            snapshot = self._snapshot_locked(job)
+        self._notify(job, snapshot)
+
+    def _report_preview(self, job_id: str, *, path, step, total=None,
+                        elapsed=0.0) -> None:
+        """Publish one verified, strictly newer PNG preview for a running job."""
+        next_step = _non_negative_int(step)
+        if next_step is None:
+            return
+        try:
+            candidate = Path(path).expanduser().resolve()
+            valid = _complete_png(candidate)
+        except (OSError, TypeError, ValueError):
+            return
+        if not valid:
+            return
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None or job.state != RUNNING or job.cancel_requested:
+                return
+            if job.preview_step is not None and next_step <= job.preview_step:
+                return
+            next_total = _positive_int(total)
+            if next_total is not None and next_total < next_step:
+                next_total = next_step
+            job.preview_path = str(candidate)
+            job.preview_step = next_step
+            if next_total is not None and (
+                    job.preview_total is None or next_total > job.preview_total):
+                job.preview_total = next_total
+            job.preview_seq += 1
+            next_elapsed = _elapsed_value(elapsed, job.reported_elapsed)
+            if next_elapsed > job.reported_elapsed:
+                job.reported_elapsed = next_elapsed
+            job.updated_at = time.time()
+            snapshot = self._snapshot_locked(job)
+        self._notify(job, snapshot)
 
     def _transition_locked(self, job: ImageJob, state: str, *,
                            output: str | None = None,
@@ -511,6 +585,10 @@ class ImageJobManager:
             elapsed=elapsed,
             step=job.step,
             total=job.total,
+            preview_path=job.preview_path,
+            preview_step=job.preview_step,
+            preview_total=job.preview_total,
+            preview_seq=job.preview_seq,
             output=job.output,
             error=job.error,
             cancel_requested=job.cancel_requested,
@@ -598,6 +676,30 @@ def _non_negative_int(value) -> int | None:
 def _positive_int(value) -> int | None:
     result = _non_negative_int(value)
     return result if result is not None and result > 0 else None
+
+
+def _elapsed_value(value, fallback: float) -> float:
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def _complete_png(path: Path) -> bool:
+    """Cheaply reject bogus/partial preview callbacks at the manager boundary."""
+    try:
+        if path.is_symlink() or not path.is_file() or path.suffix.lower() != ".png":
+            return False
+        stat = path.stat()
+        if stat.st_size < len(_PNG_HEADER) + len(_PNG_END):
+            return False
+        with path.open("rb") as handle:
+            if handle.read(len(_PNG_HEADER)) != _PNG_HEADER:
+                return False
+            handle.seek(-len(_PNG_END), 2)
+            return handle.read(len(_PNG_END)) == _PNG_END
+    except (OSError, ValueError):
+        return False
 
 
 _default_lock = threading.Lock()

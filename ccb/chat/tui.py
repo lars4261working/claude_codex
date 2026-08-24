@@ -1079,11 +1079,19 @@ class _View:
 
     def _open_latest_image(self) -> None:
         snap = self.ctl.snapshot()
-        rel = None
-        for msg in reversed(snap["messages"]):
-            if msg.get("images"):
-                rel = msg["images"][-1]
-                break
+        pending = snap.get("pending") or {}
+        preview = pending.get("preview") if isinstance(pending, dict) else None
+        rel = (preview.get("image")
+               if isinstance(preview, dict) else None)
+        if not rel:
+            direct_preview = snap.get("image_preview")
+            rel = (direct_preview.get("image")
+                   if isinstance(direct_preview, dict) else None)
+        if not rel:
+            for msg in reversed(snap["messages"]):
+                if msg.get("images"):
+                    rel = msg["images"][-1]
+                    break
         if not rel:
             self.ctl.notices.append("目前沒有可開啟的圖片")
             self.dirty.set()

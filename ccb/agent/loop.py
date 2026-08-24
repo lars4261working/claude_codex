@@ -519,7 +519,8 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         note(f"使用者回答：{limits.clip(str(answer), 80)}")
         return f"使用者回答：{answer}"
 
-    def run_image(prompt: str, text_mode: str, edit_source: str) -> str:
+    def run_image(prompt: str, text_mode: str, edit_source: str,
+                  mask_image_index: str) -> str:
         """本機生圖／改圖。生完直接發 image 事件，UI 就會把圖顯示出來。
 
         **回合中途也會先放掉 LLM 的權重**（`config.free_memory`）。以前這裡不敢
@@ -537,17 +538,41 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         raw_edit = str(edit_source).strip().lower()
         use_source = (raw_edit in ("true", "1", "yes", "y", "是", "on")
                       if raw_edit else bool(source_images))
+        raw_mask_index = str(mask_image_index).strip()
+        mask_path: Path | None = None
+        fill_source: Path | None = None
+        if raw_mask_index:
+            if raw_edit in ("false", "0", "no", "n", "否", "off"):
+                return "錯誤：mask_image_index 與 edit_source=false 互相矛盾。"
+            try:
+                selected = int(raw_mask_index)
+            except ValueError:
+                return "錯誤：mask_image_index 必須是從 1 開始的附圖編號。"
+            if selected < 1 or selected > len(source_images):
+                return (f"錯誤：mask_image_index={selected} 超出範圍；"
+                        f"這回合共有 {len(source_images)} 張附圖。")
+            remaining = [path for index, path in enumerate(source_images, 1)
+                         if index != selected]
+            if len(source_images) != 2 or len(remaining) != 1:
+                return ("錯誤：遮罩重繪必須剛好附兩張圖：一張原圖、一張遮罩，"
+                        "再用 mask_image_index 指定遮罩。")
+            mask_path = source_images[selected - 1]
+            fill_source = remaining[0]
+            use_source = True
         if use_source and not source_images:
             return ("錯誤：要求改圖，但這個回合沒有附上可用原圖。"
                     "請告訴使用者把圖片拖進訊息後重試。")
 
-        verb = "編輯" if use_source else "生成"
+        use_fill = mask_path is not None and fill_source is not None
+        verb = "遮罩重繪" if use_fill else ("編輯" if use_source else "生成")
         last_notice: tuple | None = None
+        last_preview_seq = 0
 
         def job_update(snapshot: imagejobs.ImageJobSnapshot) -> None:
-            nonlocal last_notice
+            nonlocal last_notice, last_preview_seq
             signature = (snapshot.state, snapshot.queue_position, snapshot.step,
-                         snapshot.total, snapshot.cancel_requested)
+                         snapshot.total, snapshot.preview_seq,
+                         snapshot.cancel_requested)
             if signature == last_notice:
                 return
             last_notice = signature
@@ -562,26 +587,51 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                          f"{snapshot.elapsed:.0f} 秒")
                 elif snapshot.started_at:
                     note(f"圖片工作 {snapshot.id} 開始{verb}")
+                if snapshot.preview_seq > last_preview_seq \
+                        and snapshot.preview_step is not None:
+                    last_preview_seq = snapshot.preview_seq
+                    suffix = (f"/{snapshot.preview_total}"
+                              if snapshot.preview_total else "")
+                    note(f"圖片工作 {snapshot.id}：逐步預覽 "
+                         f"{snapshot.preview_step}{suffix} 已更新")
+                    if snapshot.preview_path:
+                        emit("image_preview", {
+                            "path": snapshot.preview_path,
+                            "job_id": snapshot.id,
+                            "seq": snapshot.preview_seq,
+                            "step": snapshot.preview_step,
+                            "total": snapshot.preview_total,
+                        })
 
         def runner(cancel_event, progress):
             stopped = lambda: is_stopped() or cancel_event.is_set()
+            preview = getattr(progress, "preview", None)
+            if use_fill:
+                return imagegen.fill(
+                    config.image_config, prompt, fill_source, mask_path,
+                    on_activity=note, on_progress=progress,
+                    on_preview=preview, should_stop=stopped,
+                    free_memory=config.free_memory)
             if use_source:
                 return imagegen.edit(
                     config.image_config, prompt, source_images,
-                    on_activity=note, on_progress=progress,
+                    on_activity=note, on_progress=progress, on_preview=preview,
                     should_stop=stopped, free_memory=config.free_memory)
             return imagegen.generate(
                 config.image_config, prompt, text_mode=mode,
-                on_activity=note, on_progress=progress,
+                on_activity=note, on_progress=progress, on_preview=preview,
                 should_stop=stopped, free_memory=config.free_memory)
 
         manager = imagejobs.default_manager()
-        note("本機改圖工作準備中——原圖會交給 Qwen-Image-Edit"
-             if use_source else "本機生圖工作準備中——將由 serial FIFO 執行")
+        note("本機遮罩重繪工作準備中——原圖與遮罩會交給 FLUX.1-Fill"
+             if use_fill else
+             ("本機改圖工作準備中——原圖會交給 Qwen-Image-Edit"
+              if use_source else "本機生圖工作準備中——將由 serial FIFO 執行"))
         try:
             submitted = manager.submit(
-                mode="edit" if use_source else "generate", prompt=prompt,
-                source_count=len(source_images) if use_source else 0,
+                mode="fill" if use_fill else ("edit" if use_source else "generate"),
+                prompt=prompt,
+                source_count=1 if use_fill else (len(source_images) if use_source else 0),
                 runner=runner, on_update=job_update)
         except Exception as exc:  # noqa: BLE001 — scheduler boundary
             return f"錯誤：無法建立圖片工作：{exc}"

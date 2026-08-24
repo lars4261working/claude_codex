@@ -186,6 +186,9 @@ class FrontendImageJobTest(unittest.TestCase):
         send_start = html.index("async function send()")
         send_end = html.index("// ---------------- SSE ----------------", send_start)
         cls.send_source = html[send_start:send_end]
+        preview_start = html.index("function pendingPreview(data)")
+        preview_end = html.index("function thinkBlockNode()", preview_start)
+        cls.pending_preview_source = html[preview_start:preview_end]
 
     @staticmethod
     def run_node(script):
@@ -209,12 +212,14 @@ class Element {
   }
   get innerHTML() { return this._innerHTML; }
   appendChild(child) { this.children.push(child); return child; }
+  prepend(child) { this.children.unshift(child); return child; }
   querySelector(selector) {
     return selector === ".jobPrompt" ? this.promptNode : null;
   }
 }
 const tray = new Element("div");
 const document = { createElement: tag => new Element(tag) };
+const window = { opened: [], open: value => window.opened.push(value) };
 function $(id) { if (id === "imageJobs") return tray; throw new Error(id); }
 function esc(value) {
   return String(value == null ? "" : value)
@@ -236,12 +241,21 @@ function setBusy(on, label) { busyCalls.push({ on, label }); }
     { id: "img-queued", state: "queued", submitted_at: 2,
       prompt_summary: "排隊圖", queue_position: 2, elapsed: 0 },
     { id: "img-running", state: "running", submitted_at: 3,
-      prompt_summary: "進度圖", step: 3, total: 8, elapsed: 12.6 },
+      prompt_summary: "進度圖", step: 3, total: 8, elapsed: 12.6,
+      preview_available: true, preview_step: 2, preview_total: 8,
+      preview_seq: 4, updated_at: 4 },
     { id: "img-stopping", state: "running", submitted_at: 4,
       prompt_summary: "停止圖", cancel_requested: true, elapsed: 14 },
   ]);
+  // A slower /api/state response must not roll an SSE revision backwards.
+  renderImageJobs([
+    { id: "img-running", state: "running", submitted_at: 3,
+      prompt_summary: "舊進度", step: 1, total: 8, elapsed: 2,
+      preview_available: true, preview_step: 1, preview_total: 8,
+      preview_seq: 1, updated_at: 1 },
+  ]);
   const byId = id => tray.children.find(card => card.innerHTML.includes(id));
-  await byId("img-running").children[0].onclick();
+  await byId("img-running").children[byId("img-running").children.length - 1].onclick();
   const output = {
     queued: byId("img-queued").innerHTML,
     running: byId("img-running").innerHTML,
@@ -251,6 +265,10 @@ function setBusy(on, label) { busyCalls.push({ on, label }); }
       .map(id => byId(id).children.length),
     doneButtons: byId("img-done").children.length,
     apiCalls,
+    preview: {
+      src: byId("img-running").children[0].src,
+      alt: byId("img-running").children[0].alt,
+    },
     trayOn: tray.toggles.on,
     busy: busyCalls[busyCalls.length - 1],
   };
@@ -259,15 +277,19 @@ function setBusy(on, label) { busyCalls.push({ on, label }); }
 """
         output = self.run_node(prelude + self.jobs_source + exercise)
         self.assertIn("排隊第 2 位", output["queued"])
-        self.assertIn("3/8 步 · 13s", output["running"])
+        self.assertIn("3/8 步 · 預覽 2/8 · 13s", output["running"])
         self.assertIn("停止並清理中", output["stopping"])
         self.assertIn("完成", output["done"])
-        self.assertEqual(output["activeButtons"], [1, 1, 1])
+        self.assertEqual(output["activeButtons"], [1, 2, 1])
         self.assertEqual(output["doneButtons"], 0)
         self.assertEqual(output["apiCalls"], [{
             "path": "/api/image/jobs/img-running/cancel", "body": {}}])
         self.assertTrue(output["trayOn"])
         self.assertTrue(output["busy"]["on"])
+        self.assertEqual(
+            output["preview"]["src"],
+            "/api/image/jobs/img-running/preview?v=4")
+        self.assertEqual(output["preview"]["alt"], "逐步預覽 2/8")
 
     def test_image_slash_shortcut_posts_trimmed_prompt_and_renders_job(self):
         prelude = r"""
@@ -303,6 +325,46 @@ function alert(message) { alerts.push(message); }
         self.assertEqual(output["value"], "")
         self.assertEqual(output["height"], "auto")
 
+    def test_qwen_tool_preview_updates_one_transient_image_with_revision(self):
+        prelude = r"""
+class Element {
+  constructor(tag) { this.tag = tag; this.children = []; this.className = "";
+                     this.textContent = ""; this.src = ""; this.alt = ""; }
+  append(...children) { this.children.push(...children); }
+  appendChild(child) { this.children.push(child); return child; }
+  querySelector(selector) {
+    if (selector === ".caption") return this.children.find(x => x.className === "caption");
+    if (selector === "img") return this.children.find(x => x.tag === "img");
+    return null;
+  }
+}
+const imgs = new Element("div");
+let pendingBubble = { div: { querySelector: selector => selector === ".imgs" ? imgs : null } };
+const document = { createElement: tag => new Element(tag) };
+const window = { open: () => {} };
+const streamMeta = { backend: "qwen", model: "Q" };
+function startPending() { throw new Error("pending bubble should already exist"); }
+function scrollBottom() {}
+"""
+        exercise = r"""
+pendingPreview({ image: "c/.previews/img-012345abcdef.png", seq: 1,
+                 step: 1, total: 8 });
+pendingPreview({ image: "c/.previews/img-012345abcdef.png", seq: 3,
+                 step: 3, total: 8 });
+const holder = imgs.children[0];
+process.stdout.write(JSON.stringify({
+  holderCount: imgs.children.length,
+  caption: holder.querySelector(".caption").textContent,
+  src: holder.querySelector("img").src,
+}));
+"""
+        output = self.run_node(prelude + self.pending_preview_source + exercise)
+        self.assertEqual(output["holderCount"], 1)
+        self.assertEqual(output["caption"], "逐步預覽 3/8")
+        self.assertEqual(
+            output["src"],
+            "/api/image?p=c%2F.previews%2Fimg-012345abcdef.png&v=3")
+
 
 @unittest.skipUnless(shutil.which("node"), "需要 Node.js 執行設定面板前端回歸")
 class FrontendSettingsTest(unittest.TestCase):
@@ -324,7 +386,7 @@ class FrontendSettingsTest(unittest.TestCase):
             capture_output=True, text=True, timeout=5)
         return json.loads(result.stdout)
 
-    def test_writable_worker_toggle_renders_and_posts_boolean_patch(self):
+    def test_worker_and_preview_toggles_render_and_post_boolean_patches(self):
         prelude = f"""
 class Element {{
   constructor(id) {{
@@ -358,29 +420,42 @@ async function api(path, body) {{
 (async () => {
   const settings = {
     profiles: [], routes: {}, route_bias: "balanced",
-    qwen_writable_workers: true,
+    qwen_writable_workers: true, image_preview_enabled: true,
   };
   renderSettings(settings);
   const worker = $("setWorkers");
+  const preview = $("setImagePreview");
   const initialOn = worker.value;
+  const previewOn = preview.value;
 
-  renderSettings({ ...settings, qwen_writable_workers: false });
+  renderSettings({ ...settings, qwen_writable_workers: false,
+                   image_preview_enabled: false });
   const initialOff = worker.value;
+  const previewOff = preview.value;
 
   worker.value = "on";
   await worker.onchange({ target: worker });
   worker.value = "off";
   await worker.onchange({ target: worker });
+  preview.value = "on";
+  await preview.onchange({ target: preview });
+  preview.value = "off";
+  await preview.onchange({ target: preview });
 
-  process.stdout.write(JSON.stringify({ initialOn, initialOff, apiCalls }));
+  process.stdout.write(JSON.stringify({ initialOn, initialOff,
+                                       previewOn, previewOff, apiCalls }));
 })().catch(error => { console.error(error); process.exit(1); });
 """
         output = self.run_node(prelude + self.settings_source + exercise)
         self.assertEqual(output["initialOn"], "on")
         self.assertEqual(output["initialOff"], "off")
+        self.assertEqual(output["previewOn"], "on")
+        self.assertEqual(output["previewOff"], "off")
         self.assertEqual(output["apiCalls"], [
             {"path": "/api/settings", "body": {"qwen_writable_workers": True}},
             {"path": "/api/settings", "body": {"qwen_writable_workers": False}},
+            {"path": "/api/settings", "body": {"image_preview_enabled": True}},
+            {"path": "/api/settings", "body": {"image_preview_enabled": False}},
         ])
 
 
@@ -626,6 +701,61 @@ class ImageJobApiTest(unittest.TestCase):
         self.assertIn(imagejobs.RUNNING, snapshots)
         self.assertEqual(snapshots[-1], imagejobs.SUCCEEDED)
 
+    def test_preview_metadata_is_path_free_and_png_route_is_revision_bound(self):
+        base, hub = start_server({"claude": make_fake(), "codex": make_fake()})
+        image_root = hub.project.root / "image-root"
+        preview = (image_root / "output" / ".ccb-previews"
+                   / "test" / "seed_1_step2of8.png")
+        preview.parent.mkdir(parents=True)
+        preview_bytes = (b"\x89PNG\r\n\x1a\npreview"
+                         b"\x00\x00\x00\x00IEND\xaeB\x60\x82")
+        hub.project.update_config({
+            "image_unload_qwen": False,
+            "image_root": str(image_root),
+        })
+        output = hub.project.root / "server-preview-final.png"
+
+        def fake_generate(cfg, prompt, **kwargs):
+            preview.write_bytes(preview_bytes)
+            kwargs["on_preview"](preview, 2, 8, 0.2)
+            output.write_bytes(b"final")
+            return output, None
+
+        with mock.patch.object(server_mod.imagegen, "generate",
+                               side_effect=fake_generate):
+            accepted = api(base, "/api/image/jobs", {"prompt": "有逐步預覽"})
+            job_id = accepted["job"]["id"]
+            wait_idle(base)
+
+        job = next(item for item in api(base, "/api/image/jobs")["jobs"]
+                   if item["id"] == job_id)
+        self.assertTrue(job["preview_available"])
+        self.assertEqual(job["preview_step"], 2)
+        self.assertEqual(job["preview_total"], 8)
+        self.assertEqual(job["preview_seq"], 1)
+        self.assertNotIn("preview_path", job)
+        self.assertNotIn("output", job)
+        self.assertTrue(job["output_available"])
+        self.assertNotIn(str(preview), json.dumps(job, ensure_ascii=False))
+        self.assertNotIn(str(output), json.dumps(job, ensure_ascii=False))
+
+        request = urllib.request.Request(
+            f"{base}/api/image/jobs/{job_id}/preview?v=1")
+        with urllib.request.urlopen(request, timeout=5) as response:
+            self.assertEqual(response.read(), preview_bytes)
+            self.assertEqual(response.headers["Content-Type"], "image/png")
+            self.assertEqual(response.headers["Cache-Control"], "no-store")
+            self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
+        for suffix in (
+            f"/api/image/jobs/{job_id}/preview?v=2",
+            f"/api/image/jobs/{job_id}/preview?v=1&p=/etc/passwd",
+            "/api/image/jobs/img-not-owned/preview?v=1",
+        ):
+            with self.subTest(suffix=suffix), self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(base + suffix, timeout=5)
+            self.assertEqual(caught.exception.code, 404)
+            caught.exception.close()
+
     def test_cancel_endpoint_targets_exact_running_job(self):
         base, hub = start_server({"claude": make_fake(), "codex": make_fake()})
         hub.project.update_config({"image_unload_qwen": False})
@@ -781,6 +911,8 @@ class SettingsApiTest(unittest.TestCase):
         self.assertFalse(data["qwen_web_access"])
         self.assertIn("qwen_writable_workers", data)
         self.assertTrue(data["qwen_writable_workers"])
+        self.assertIn("image_preview_enabled", data)
+        self.assertFalse(data["image_preview_enabled"])
         names = [p["name"] for p in data["profiles"]]
         self.assertIn("簡潔", names, "內建範例要出現在可選清單裡")
         self.assertTrue(all(p["builtin"] for p in data["profiles"]))
@@ -807,6 +939,15 @@ class SettingsApiTest(unittest.TestCase):
         rejected = self.post({"qwen_writable_workers": "false"})
         self.assertIn("JSON boolean", rejected.get("error", ""))
         self.assertFalse(api(self.base, "/api/settings")["qwen_writable_workers"])
+
+    def test_image_preview_toggle_is_opt_in_and_type_checked(self):
+        res = self.post({"image_preview_enabled": True})
+        self.assertTrue(res.get("ok"), res)
+        self.assertTrue(res["settings"]["image_preview_enabled"])
+
+        rejected = self.post({"image_preview_enabled": "true"})
+        self.assertIn("JSON boolean", rejected.get("error", ""))
+        self.assertTrue(api(self.base, "/api/settings")["image_preview_enabled"])
 
     def test_prompt_profile_writes_memory_files(self):
         res = self.post({"prompt_profile": "嚴謹"})

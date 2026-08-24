@@ -125,6 +125,13 @@ def image_line(rel: str, clickable: bool) -> str:
     return f"🖼 圖片：{rel}（{how}）"
 
 
+def preview_line(rel: str, step, total, clickable: bool) -> str:
+    """進行中 stepwise 預覽；和最終圖片使用相同的安全開圖入口。"""
+    count = str(step or "?") + (f"/{total}" if total else "")
+    how = "點一下開啟" if clickable else "Ctrl+O 開啟"
+    return f"🖼 逐步預覽 {count}：{rel}（{how}）"
+
+
 def activity_key(msg: dict, ordinal: int) -> str:
     """一則活動的識別鍵。跟思考共用同一個「已展開」集合，用 `a` 區隔序號。"""
     ts = msg.get("ts")
@@ -330,4 +337,20 @@ def build_lines_with_hits(
             add(f"🧭 {p['route']}", "meta", indent="  ")
         _render_body(add, p, snapshot.get("expand_thinking", False), live=True,
                      expanded=expanded, clickable=clickable)
+        preview = p.get("preview")
+        if isinstance(preview, dict) and preview.get("image"):
+            rel = str(preview["image"])
+            add(preview_line(rel, preview.get("step"), preview.get("total"),
+                             clickable),
+                "img", indent="  ", hit=IMAGE_HIT_PREFIX + rel)
+    direct_preview = snapshot.get("image_preview")
+    pending_preview = p.get("preview") if isinstance(p, dict) else None
+    if (isinstance(direct_preview, dict) and direct_preview.get("image")
+            and (not isinstance(pending_preview, dict)
+                 or pending_preview.get("image") != direct_preview.get("image"))):
+        rel = str(direct_preview["image"])
+        add("圖片工作進行中：", "meta")
+        add(preview_line(rel, direct_preview.get("step"),
+                         direct_preview.get("total"), clickable),
+            "img", indent="  ", hit=IMAGE_HIT_PREFIX + rel)
     return out, hits

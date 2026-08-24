@@ -362,6 +362,31 @@ class QwenBackendTest(unittest.TestCase):
         self.assertTrue(any("Qwen-Image-Edit runner" in item
                             for item in result.get("activities", [])))
 
+    def test_masked_edit_fails_preflight_without_fill_runner(self):
+        with tempfile.TemporaryDirectory(prefix="ccb-fill-cap-") as raw:
+            source = Path(raw) / "source.png"
+            mask = Path(raw) / "mask.png"
+            source.write_bytes(b"png")
+            mask.write_bytes(b"png")
+            options = self._options(qwen_dynamic_tools=True)
+            options["image"] = {"image_root": raw}
+            request_count = len(_FakeQwenHandler.requests)
+            with mock.patch("ccb.chat.backends.imagegen.find_runner",
+                            return_value=Path(raw) / "mflux-generate-qwen"), \
+                    mock.patch("ccb.chat.backends.imagegen.find_edit_runner",
+                               return_value=Path(raw) / "mflux-generate-qwen-edit"), \
+                    mock.patch("ccb.chat.backends.imagegen.find_fill_runner",
+                               return_value=None):
+                result = QwenBackend().run(
+                    f"請用第二張遮罩做局部重繪：原圖 {source} 遮罩 {mask}",
+                    None, None, ".", options, lambda *_: None)
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(len(_FakeQwenHandler.requests), request_count)
+        self.assertIn("mflux-generate-fill", result["error"])
+        self.assertTrue(any("不會用整圖改圖" in item
+                            for item in result.get("activities", [])))
+
     def test_stop_interrupts_stream_without_unloading_service(self):
         _FakeQwenHandler.delay = 0.4
         _FakeQwenHandler.chunks = tuple("abcdefghij")

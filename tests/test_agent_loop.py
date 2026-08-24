@@ -785,7 +785,9 @@ class ImageToolTest(LoopTestBase):
 
     @staticmethod
     def _job_snapshot(state, *, output=None, error=None, step=None,
-                      total=None, cancel_requested=False):
+                      total=None, cancel_requested=False,
+                      preview_path=None, preview_step=None,
+                      preview_total=None, preview_seq=0):
         now = time.time()
         return imagejobs.ImageJobSnapshot(
             id="img-scripted", mode="generate", prompt_summary="一隻橘貓",
@@ -797,7 +799,10 @@ class ImageToolTest(LoopTestBase):
             finished_at=(now if state in imagejobs.TERMINAL_STATES else None),
             updated_at=now, elapsed=0.5, step=step, total=total,
             output=str(output) if output is not None else None, error=error,
-            cancel_requested=cancel_requested)
+            cancel_requested=cancel_requested,
+            preview_path=(str(preview_path) if preview_path else None),
+            preview_step=preview_step, preview_total=preview_total,
+            preview_seq=preview_seq)
 
     class _ScriptedManager:
         def __init__(self, snapshots):
@@ -864,10 +869,15 @@ class ImageToolTest(LoopTestBase):
         self.assertIn("image", result.completion["satisfied_effects"])
 
     def test_failed_job_never_emits_or_satisfies_an_image_effect(self):
+        preview = self.root / "failed-preview.png"
+        preview.write_bytes(b"preview")
         manager = self._ScriptedManager([
             self._job_snapshot(imagejobs.QUEUED),
-            self._job_snapshot(imagejobs.RUNNING),
-            self._job_snapshot(imagejobs.FAILED, error="runner exploded"),
+            self._job_snapshot(imagejobs.RUNNING, preview_path=preview,
+                               preview_step=2, preview_total=8, preview_seq=1),
+            self._job_snapshot(imagejobs.FAILED, error="runner exploded",
+                               preview_path=preview, preview_step=2,
+                               preview_total=8, preview_seq=1),
         ])
         with mock.patch("ccb.agent.loop.imagejobs.default_manager",
                         return_value=manager):
@@ -879,6 +889,11 @@ class ImageToolTest(LoopTestBase):
 
         self.assertFalse([payload for kind, payload in self.events
                           if kind == "image"])
+        previews = [payload for kind, payload in self.events
+                    if kind == "image_preview"]
+        self.assertEqual(len(previews), 1)
+        self.assertEqual(previews[0]["step"], 2)
+        self.assertEqual(previews[0]["seq"], 1)
         self.assertFalse(result.completion["task_completed"])
         self.assertIn("image", result.completion["missing_effects"])
         tool_text = "\n".join(str(message.get("content") or "")
@@ -959,7 +974,65 @@ class ImageToolTest(LoopTestBase):
         schema = next(t["function"] for t in tools
                       if t["function"]["name"] == "generate_image")
         self.assertIn("edit_source", schema["parameters"]["properties"])
+        self.assertIn("mask_image_index", schema["parameters"]["properties"])
         self.assertIn("附圖", schema["description"])
+
+    def test_mask_index_routes_two_attachments_to_native_fill(self):
+        source = self.root / "source.png"
+        mask = self.root / "mask.png"
+        output = self.root / "filled.png"
+        source.write_bytes(b"source")
+        mask.write_bytes(b"mask")
+        output.write_bytes(b"filled")
+        messages = [
+            {"role": "system", "content": "系統"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "只重繪白色遮罩區"},
+                {"type": "image_url", "image_url": {"url": str(source)}},
+                {"type": "image_url", "image_url": {"url": str(mask)}},
+            ]},
+        ]
+        script = [turn(tool_calls=[("generate_image", {
+            "prompt": "只把裙子改成黑色直筒長褲，其他不變",
+            "mask_image_index": "2",
+        })]), turn(text="遮罩重繪完成。")]
+        with mock.patch("ccb.agent.loop.imagegen.fill",
+                        return_value=(output, None)) as fill_call:
+            result = self.run_loop(
+                script, image_config=self._fake_env(), messages=messages)
+        args = fill_call.call_args.args
+        self.assertEqual(args[2], source.resolve())
+        self.assertEqual(args[3], mask.resolve())
+        self.assertEqual(fill_call.call_args.kwargs["on_preview"].__name__,
+                         "preview")
+        self.assertTrue(result.completion["task_completed"])
+        self.assertEqual([payload for kind, payload in self.events
+                          if kind == "image"], [str(output)])
+
+    def test_invalid_mask_index_fails_before_job_submission(self):
+        source = self.root / "only-source.png"
+        source.write_bytes(b"source")
+        messages = [
+            {"role": "system", "content": "系統"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "請把這張圖片用遮罩重繪"},
+                {"type": "image_url", "image_url": {"url": str(source)}},
+            ]},
+        ]
+        manager = self._ScriptedManager([self._job_snapshot(imagejobs.QUEUED)])
+        with mock.patch("ccb.agent.loop.imagejobs.default_manager",
+                        return_value=manager):
+            result = self.run_loop(
+                [turn(tool_calls=[("generate_image", {
+                    "prompt": "換裝", "mask_image_index": "2",
+                })]), turn(text="無法執行。")],
+                image_config=self._fake_env(), messages=messages)
+        self.assertEqual(manager.submissions, [])
+        tool_text = "\n".join(str(item.get("content") or "")
+                               for item in result.messages
+                               if item.get("role") == "tool")
+        self.assertIn("超出範圍", tool_text)
+        self.assertFalse(result.completion["task_completed"])
 
     def test_without_configuration_it_says_what_to_do_instead(self):
         result = self.run_loop(self.SCRIPT)      # image_config 預設是空的
@@ -1391,6 +1464,50 @@ class PartsRecordingTest(unittest.TestCase):
         self.assertEqual(msg["text"], "完整回答")
         self.assertEqual(msg["activities"], ["list_dir ."])
         self.assertEqual(msg["completion"], metrics)
+
+    def test_engine_copies_preview_without_persisting_it_as_a_final_image(self):
+        import tempfile as _tf
+        import ccb.chat.engine as engine_mod
+        from ccb.chat.conversation import Conversation
+        from ccb.chat.engine import TurnControl, resolve_image, run_turn
+        from ccb.config import Project
+        from tests.fake_backend import make_fake
+
+        root = Path(_tf.mkdtemp(prefix="ccb-preview-event-"))
+        shared = root / ".ai-shared"
+        shared.mkdir()
+        images_dir = shared / "chat" / "images"
+        source = root / "private-step.png"
+        source.write_bytes(b"\x89PNG\r\n\x1a\nstep-IEND\xaeB`\x82")
+        conv = Conversation.new(shared / "chat")
+        fake = make_fake(
+            reply="尚未產生最終圖片",
+            events=[("image_preview", {
+                "path": str(source), "job_id": "img-012345abcdef",
+                "seq": 3, "step": 3, "total": 8,
+            })])
+        emitted = []
+        original = engine_mod.BACKEND_CLASSES
+        engine_mod.BACKEND_CLASSES = {"qwen": fake}
+        try:
+            run_turn(Project(root), conv, images_dir, "qwen", "", "問題", {},
+                     emitted.append, TurnControl())
+        finally:
+            engine_mod.BACKEND_CLASSES = original
+
+        previews = [event for event in emitted
+                    if event.get("type") == "image_preview"]
+        self.assertEqual(len(previews), 1)
+        payload = previews[0]["payload"]
+        self.assertNotIn(str(source), json.dumps(payload))
+        self.assertEqual(payload["seq"], 3)
+        stored = resolve_image(images_dir, payload["image"])
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored.read_bytes(), source.read_bytes())
+        assistant = conv.messages[-1]
+        self.assertFalse(assistant.get("images"))
+        self.assertFalse([part for part in assistant.get("parts", [])
+                          if part.get("t") == "img"])
 
 
 class ImageConfigPlumbingTest(unittest.TestCase):

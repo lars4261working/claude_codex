@@ -114,6 +114,8 @@
     max-width: min(360px, 100%); max-height: 420px; border-radius: 10px;
     border: 1px solid var(--border); cursor: zoom-in; background: var(--panel2);
   }
+  .live-preview { display: flex; flex-direction: column; gap: 4px; }
+  .live-preview .caption { color: var(--dim); font-size: 12px; }
   /* ---------- 設定面板 ---------- */
   /* 跟「＋ 新對話」用同一組尺寸，兩顆按鈕在側欄上方成對出現。
      不能用 width:100%——側欄是 flex column，那會撐出左右 12px 的留白。 */
@@ -176,6 +178,10 @@
   }
   .jobCard .jobPrompt { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .jobCard .jobState { color: var(--text); white-space: nowrap; }
+  .jobCard .jobPreview {
+    width: 64px; height: 64px; object-fit: cover; border-radius: 6px;
+    border: 1px solid var(--border); cursor: pointer; flex: 0 0 auto;
+  }
   .jobCard button { border: 0; border-radius: 6px; background: var(--err); color: #fff;
                     padding: 3px 8px; cursor: pointer; }
   #textInput {
@@ -342,6 +348,15 @@
           <option value="off">不顯示</option>
         </select>
       </div>
+      <div class="row">
+        <label for="setImagePreview">逐步圖片預覽</label>
+        <select id="setImagePreview">
+          <option value="off">關（預設，不增加 VAE decode 成本）</option>
+          <option value="on">開（實驗性，每步預覽會變慢）</option>
+        </select>
+      </div>
+      <div class="row"><div class="note">Qwen 生圖、整圖改圖與 FLUX Fill 共用；
+        mflux 0.19 會為預覽額外解碼並寫檔，請先用短步數工作量測。</div></div>
       <div class="row"><div class="note">思考只有在「思考模式」開啟時才會產生；
         關著的話模型仍會在呼叫工具前用一句話說明它要找什麼。</div></div>
       <div class="row">
@@ -561,6 +576,29 @@ function pendingImage(rel) {
   pendingBubble.div.querySelector(".imgs").appendChild(img);
   scrollBottom();
 }
+function pendingPreview(data) {
+  if (!data || !data.image) return;
+  if (!pendingBubble) startPending(streamMeta.backend, streamMeta.model);
+  let holder = pendingBubble.previewHolder;
+  if (!holder) {
+    holder = document.createElement("div");
+    holder.className = "live-preview";
+    const caption = document.createElement("div");
+    caption.className = "caption";
+    const img = document.createElement("img");
+    img.alt = "逐步預覽";
+    img.onclick = () => window.open(img.src);
+    holder.append(caption, img);
+    pendingBubble.div.querySelector(".imgs").appendChild(holder);
+    pendingBubble.previewHolder = holder;
+  }
+  const count = `${data.step || "?"}${data.total ? "/" + data.total : ""}`;
+  holder.querySelector(".caption").textContent = `逐步預覽 ${count}`;
+  const img = holder.querySelector("img");
+  img.src = "/api/image?p=" + encodeURIComponent(data.image)
+          + "&v=" + encodeURIComponent(data.seq || 0);
+  scrollBottom();
+}
 function thinkBlockNode() {
   // 預設收合。Qwen 開了思考模式會吐幾十上百行，全部攤開會把對話推出畫面；
   // 用原生 <details> 就能點一下展開，不必自己寫展開邏輯。
@@ -661,14 +699,31 @@ function jobStateText(job) {
   if (job.state === "queued") return `排隊第 ${job.queue_position || 1} 位`;
   if (job.state === "running") {
     if (job.cancel_requested) return "停止並清理中";
-    if (job.step != null && job.total) return `${job.step}/${job.total} 步 · ${Math.round(job.elapsed || 0)}s`;
+    const preview = job.preview_available && job.preview_step != null
+      ? ` · 預覽 ${job.preview_step}/${job.preview_total || "?"}` : "";
+    if (job.step != null && job.total) return `${job.step}/${job.total} 步${preview} · ${Math.round(job.elapsed || 0)}s`;
+    if (preview) return `執行中${preview} · ${Math.round(job.elapsed || 0)}s`;
     return `執行中 · ${Math.round(job.elapsed || 0)}s`;
   }
   return ({ succeeded: "完成", failed: "失敗", cancelled: "已取消" })[job.state] || job.state;
 }
 
+function imageJobIsNewer(previous, next) {
+  if (!previous) return true;
+  const previousAt = Number(previous.updated_at || 0);
+  const nextAt = Number(next.updated_at || 0);
+  if (nextAt !== previousAt) return nextAt > previousAt;
+  const previousSeq = Number(previous.preview_seq || 0);
+  const nextSeq = Number(next.preview_seq || 0);
+  if (nextSeq !== previousSeq) return nextSeq > previousSeq;
+  const rank = { queued: 0, running: 1, succeeded: 2, failed: 2, cancelled: 2 };
+  return (rank[next.state] || 0) >= (rank[previous.state] || 0);
+}
+
 function renderImageJobs(rows) {
-  (rows || []).forEach(job => imageJobs.set(job.id, job));
+  (rows || []).forEach(job => {
+    if (imageJobIsNewer(imageJobs.get(job.id), job)) imageJobs.set(job.id, job);
+  });
   const tray = $("imageJobs");
   const jobs = [...imageJobs.values()].sort((a, b) => b.submitted_at - a.submitted_at).slice(0, 6);
   tray.innerHTML = "";
@@ -678,6 +733,14 @@ function renderImageJobs(rows) {
     card.innerHTML = `<span class="jobState">${esc(jobStateText(job))}</span>` +
       `<span class="jobPrompt">${esc(job.id)} · ${esc(job.prompt_summary || "")}</span>`;
     card.querySelector(".jobPrompt").title = job.prompt_summary || "";
+    if (job.preview_available && job.preview_seq > 0) {
+      const preview = document.createElement("img");
+      preview.className = "jobPreview";
+      preview.alt = `逐步預覽 ${job.preview_step || ""}/${job.preview_total || "?"}`;
+      preview.src = `/api/image/jobs/${encodeURIComponent(job.id)}/preview?v=${encodeURIComponent(job.preview_seq)}`;
+      preview.onclick = () => window.open(preview.src);
+      card.prepend(preview);
+    }
     if (job.state === "queued" || job.state === "running") {
       const cancel = document.createElement("button");
       cancel.textContent = "取消";
@@ -849,6 +912,8 @@ function connectSSE() {
       pendingActivity(ev.payload);
     } else if (ev.type === "image") {
       pendingImage(ev.payload);
+    } else if (ev.type === "image_preview") {
+      pendingPreview(ev.payload);
     } else if (ev.type === "assistant_done") {
       finishPending(ev);
       setBusy(false);
@@ -931,6 +996,7 @@ function renderSettings(s) {
   $("setThink").value = s.qwen_enable_thinking ? "on" : "off";
   $("setEffort").value = s.qwen_reasoning_effort || "low";
   $("setShowThink").value = s.qwen_show_thinking ? "on" : "off";
+  $("setImagePreview").value = s.image_preview_enabled ? "on" : "off";
   $("setEffort").disabled = !s.qwen_enable_thinking;
   $("setIters").value = s.qwen_max_iterations || 12;
   $("setCtx").value = s.qwen_context_chars || 80000;
@@ -991,6 +1057,7 @@ $("setMemory").onchange = (e) => applySetting({ qwen_project_memory: e.target.va
 $("setThink").onchange = (e) => applySetting({ qwen_enable_thinking: e.target.value === "on" });
 $("setEffort").onchange = (e) => applySetting({ qwen_reasoning_effort: e.target.value });
 $("setShowThink").onchange = (e) => applySetting({ qwen_show_thinking: e.target.value === "on" });
+$("setImagePreview").onchange = (e) => applySetting({ image_preview_enabled: e.target.value === "on" });
 $("setIters").onchange = (e) => applySetting({ qwen_max_iterations: e.target.value });
 $("setCtx").onchange = (e) => applySetting({ qwen_context_chars: e.target.value });
 $("setAutoCompact").onchange = (e) => applySetting({ auto_compact: e.target.value === "on" });

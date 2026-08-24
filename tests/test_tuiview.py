@@ -82,6 +82,31 @@ class BuildLinesTest(unittest.TestCase):
         self.assertIn("🧭 自動路由 → Claude", flat)
         self.assertIn("串流中", flat)
 
+    def test_pending_preview_is_clickable_but_not_a_final_attachment(self):
+        rel = "c/.previews/img-012345abcdef.png"
+        pending = {"backend": "qwen", "model": "Q", "text": "",
+                   "activities": [], "images": [], "parts": [],
+                   "route": None,
+                   "preview": {"image": rel, "seq": 4,
+                               "step": 4, "total": 8}}
+        snap = self._snap(pending=pending, mouse=True)
+        lines, hits = build_lines_with_hits(snap, 100)
+        match = [(text, hit) for (text, _style), hit in zip(lines, hits)
+                 if "逐步預覽 4/8" in text]
+        self.assertEqual(len(match), 1)
+        self.assertEqual(match[0][1], IMAGE_HIT_PREFIX + rel)
+
+    def test_direct_image_job_preview_is_visible_and_clickable(self):
+        rel = "c/.previews/img-fedcba987654.png"
+        snap = self._snap(
+            mouse=True,
+            image_preview={"image": rel, "seq": 2, "step": 2, "total": 20})
+        lines, hits = build_lines_with_hits(snap, 100)
+        match = [(text, hit) for (text, _style), hit in zip(lines, hits)
+                 if "逐步預覽 2/20" in text]
+        self.assertEqual(match, [(f"  🖼 逐步預覽 2/20：{rel}（點一下開啟）",
+                                  IMAGE_HIT_PREFIX + rel)])
+
     def test_qwen_message_has_own_label_and_style(self):
         snap = self._snap(messages=[
             {"role": "assistant", "backend": "qwen", "model": "Qwen3.8-27B",

@@ -8,6 +8,7 @@ API：
     GET  /api/events      SSE 事件流（delta / activity / assistant_done…）
     GET  /api/settings    設定面板需要的完整狀態
     GET  /api/image/jobs  這個行程的圖片工作快照
+    GET  /api/image/jobs/<id>/preview?v=<revision> 目前逐步預覽
     POST /api/settings    套用設定變更（只接受白名單內的 key）
     POST /api/send        {text, backend, model, permission, sandbox}
     POST /api/image/jobs  {prompt} 排入圖片工作
@@ -28,7 +29,7 @@ import queue
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from .. import imagegen, imagejobs
 from ..config import Project
@@ -37,6 +38,9 @@ from .conversation import BACKENDS, Conversation
 from .engine import TurnControl, resolve_image, run_turn, store_image
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
+_PREVIEW_MAX_BYTES = 32 * 1024 * 1024
+_PNG_HEADER = b"\x89PNG\r\n\x1a\n"
+_PNG_END = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
 
 
 class ChatServer:
@@ -104,7 +108,8 @@ class ChatServer:
     _BOOLS = ("qwen_tools", "qwen_writable_workers",
               "qwen_allow_network", "qwen_web_access",
               "qwen_project_memory",
-              "qwen_enable_thinking", "qwen_show_thinking", "auto_compact")
+              "qwen_enable_thinking", "qwen_show_thinking", "auto_compact",
+              "image_preview_enabled")
 
     def settings(self) -> dict:
         """給設定面板的完整狀態。"""
@@ -236,6 +241,29 @@ class ChatServer:
         rows = [manager.get(job_id) for job_id in reversed(self._image_job_owned)]
         return [row.as_dict() for row in rows if row is not None]
 
+    def image_preview_path(self, job_id: str, revision: int) -> Path | None:
+        """Resolve an owned current preview without accepting a filesystem path."""
+        if job_id not in self._image_job_owned or revision < 1:
+            return None
+        snapshot = imagejobs.default_manager().get(job_id)
+        if (snapshot is None or snapshot.preview_seq != revision
+                or not snapshot.preview_path):
+            return None
+        try:
+            path = Path(snapshot.preview_path).expanduser().resolve()
+            preview_root = (
+                Path(str(self.project.config.get("image_root") or "")).expanduser()
+                / "output" / ".ccb-previews"
+            ).resolve()
+            path.relative_to(preview_root)
+            stat = path.stat()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return None
+        if (not path.is_file() or path.suffix.lower() != ".png"
+                or stat.st_size < 1 or stat.st_size > _PREVIEW_MAX_BYTES):
+            return None
+        return path
+
     def submit_image(self, prompt: str) -> tuple[dict | None, str]:
         prompt = str(prompt or "").strip()
         if not prompt:
@@ -261,6 +289,7 @@ class ChatServer:
                     say(f"已卸載本機 LLM，釋放約 {freed:.1f} GB")
             return imagegen.generate(
                 cfg, prompt, on_activity=say, on_progress=progress,
+                on_preview=getattr(progress, "preview", None),
                 should_stop=cancel_event.is_set)
 
         def updated(snapshot: imagejobs.ImageJobSnapshot) -> None:
@@ -492,6 +521,9 @@ def serve(project: Project, port: int = 8765, open_browser: bool = True) -> None
                 self._json(hub.settings())
             elif self.path == "/api/image/jobs":
                 self._json({"jobs": hub.image_jobs(), "busy": hub.busy})
+            elif (urlsplit(self.path).path.startswith("/api/image/jobs/")
+                  and urlsplit(self.path).path.endswith("/preview")):
+                self._serve_image_preview()
             elif self.path == "/api/events":
                 self._serve_sse()
             elif self.path.startswith("/api/image?"):
@@ -514,6 +546,35 @@ def serve(project: Project, port: int = 8765, open_browser: bool = True) -> None
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "max-age=86400")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _serve_image_preview(self) -> None:
+            parsed = urlsplit(self.path)
+            prefix = "/api/image/jobs/"
+            job_id = parsed.path[len(prefix):-len("/preview")].strip("/")
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            if set(query) != {"v"}:
+                return self._json({"error": "not found"}, 404)
+            values = query.get("v") or []
+            if len(values) != 1 or not values[0].isdigit():
+                return self._json({"error": "not found"}, 404)
+            path = hub.image_preview_path(job_id, int(values[0]))
+            if path is None:
+                return self._json({"error": "not found"}, 404)
+            try:
+                data = path.read_bytes()
+            except OSError:
+                return self._json({"error": "not found"}, 404)
+            if (len(data) > _PREVIEW_MAX_BYTES
+                    or not data.startswith(_PNG_HEADER)
+                    or not data.endswith(_PNG_END)):
+                return self._json({"error": "not found"}, 404)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(data)
 

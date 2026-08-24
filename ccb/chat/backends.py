@@ -1000,12 +1000,24 @@ class QwenBackend:
             # 問不了就不要把工具端出去，不然它會問了以後拿到一句錯誤
             specs = [spec for spec in specs if spec.name != "ask_user"]
         selection_text = resume_state.question if resume_state else prompt
+        mask_requested = bool(has_image_context and re.search(
+            r"(?:遮罩|蒙版|mask(?:ed)?|inpaint|局部重繪|局部重画)",
+            selection_text, re.IGNORECASE))
         edit_requested = bool(has_image_context and re.search(
             r"(?:改成|換成|修改|編輯|重繪|移除|加上|保留|edit|retouch|replace|remove)",
             selection_text, re.IGNORECASE))
         generate_ready = bool(imagegen.find_runner(image_cfg.get("image_root") or ""))
         edit_ready = bool(imagegen.find_edit_runner(image_cfg.get("image_root") or ""))
-        if edit_requested and not edit_ready:
+        fill_ready = bool(imagegen.find_fill_runner(image_cfg.get("image_root") or ""))
+        if mask_requested and not fill_ready:
+            activity("這則訊息要求真正遮罩局部重繪，但找不到 FLUX Fill runner；"
+                     "不會用整圖改圖再裁切來冒充")
+            return _fail(
+                "這個專案找不到 mflux-generate-fill，無法執行真正的遮罩局部重繪。"
+                "請確認 image_root 內已安裝 mflux 0.19+；不會退回 Qwen 整圖改圖。",
+                activities=activities,
+            )
+        if edit_requested and not mask_requested and not edit_ready:
             activity("這則訊息要求編輯附圖，但找不到 Qwen-Image-Edit runner；"
                      "不會把重畫一張說成已在原圖上修改")
             return _fail(
@@ -1014,7 +1026,8 @@ class QwenBackend:
                 "純文字重畫不會被當成已改圖。",
                 activities=activities,
             )
-        elif not generate_ready and not (has_image_context and edit_ready):
+        elif not generate_ready and not (
+                has_image_context and (edit_ready or fill_ready)):
             specs = [spec for spec in specs if spec.name != "generate_image"]
             image_cfg = {}
         if not tools_on:

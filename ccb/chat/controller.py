@@ -20,7 +20,7 @@ from . import commands as commands_mod
 from . import compact as compact_mod
 from . import skills as skills_mod
 from .conversation import BACKENDS, Conversation
-from .engine import TurnControl, run_turn, store_image
+from .engine import TurnControl, run_turn, store_image, store_preview_image
 
 _MODES = ("auto", *BACKENDS)   # auto / claude / codex / qwen
 
@@ -130,6 +130,7 @@ class TuiController:
         # 這兩份集合只記錄「這個 TUI 提交的」job，避免取消到 Web/Qwen 的工作。
         self._image_job_ids: set[str] = set()
         self._image_job_owned: list[str] = []
+        self._image_previews: dict[str, dict] = {}
         # queued cancel callback 可在呼叫者執行緒觸發，同時 running job 也可能在
         # worker 結束；terminal pair 的 snapshot/add/save/rollback 必須序列化。
         self._image_finalize_lock = threading.Lock()
@@ -557,6 +558,22 @@ class TuiController:
 
     # ------------------------------------------------------------ 本機生圖
 
+    def _publish_image_preview(self, conv: Conversation,
+                               snapshot: imagejobs.ImageJobSnapshot) -> None:
+        if (not snapshot.preview_path or snapshot.preview_seq < 1
+                or self._image_previews.get(snapshot.id, {}).get("seq", 0)
+                >= snapshot.preview_seq):
+            return
+        preview = store_preview_image(self.images_dir, conv.id, {
+            "path": snapshot.preview_path,
+            "job_id": snapshot.id,
+            "seq": snapshot.preview_seq,
+            "step": snapshot.preview_step,
+            "total": snapshot.preview_total,
+        })
+        if preview:
+            self._image_previews[snapshot.id] = preview
+
     def generate_image(self, prompt: str) -> None:
         """`/image`：提交一個可查詢／可取消的 serial FIFO 圖片工作。"""
         prompt = (prompt or "").strip()
@@ -587,11 +604,13 @@ class TuiController:
                     say(f"已卸載本機 LLM，釋放約 {freed:.1f} GB")
             return imagegen.generate(
                 cfg, prompt, on_activity=say, on_progress=progress,
+                on_preview=getattr(progress, "preview", None),
                 should_stop=cancel_event.is_set)
 
         def updated(snapshot: imagejobs.ImageJobSnapshot) -> None:
             if snapshot.id not in self._image_job_owned:
                 self._image_job_owned.append(snapshot.id)
+            self._publish_image_preview(conv, snapshot)
             if snapshot.state not in imagejobs.TERMINAL_STATES:
                 self._image_job_ids.add(snapshot.id)
             if snapshot.state == imagejobs.QUEUED:
@@ -603,6 +622,10 @@ class TuiController:
                 elif snapshot.step is not None and snapshot.total:
                     self.status = (f"圖片 {snapshot.id}：{snapshot.step}/"
                                    f"{snapshot.total} 步 · {snapshot.elapsed:.0f} 秒")
+                elif snapshot.preview_step is not None:
+                    self.status = (f"圖片 {snapshot.id}：預覽 "
+                                   f"{snapshot.preview_step}/"
+                                   f"{snapshot.preview_total or '?'}")
                 else:
                     self.status = f"圖片 {snapshot.id} 生成中…"
             elif not finalized.is_set():
@@ -624,9 +647,106 @@ class TuiController:
         self.notify(f"已提交圖片工作 {submitted.id}；用 /jobs 查看，/cancel {submitted.id} 取消")
         self._touch()
 
+    def inpaint_image(self, source_raw: str, mask_raw: str, prompt: str) -> None:
+        """Submit a native FLUX Fill job from source, mask and prompt."""
+        prompt = (prompt or "").strip()
+        try:
+            source = Path(source_raw).expanduser().resolve()
+            mask = Path(mask_raw).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.notify(f"遮罩重繪路徑無法解析：{exc}")
+            return
+        if not source.is_file():
+            self.notify(f"找不到原圖：{source}")
+            return
+        if not mask.is_file():
+            self.notify(f"找不到遮罩：{mask}")
+            return
+        if not prompt:
+            self.notify("用法：/inpaint <原圖路徑> <遮罩路徑> -- <要重繪的內容>")
+            return
+        with self.busy_lock:
+            if self.busy and not self._image_job_ids:
+                self.notify("上一件事還在處理中，請稍候或 /stop")
+                return
+            self.busy = True
+
+        cfg = self.project.config
+        conv = self.conv
+        activities: list[str] = []
+        finalized = threading.Event()
+
+        def say(text: str) -> None:
+            activities.append(str(text))
+            self.status = str(text)
+            self._touch()
+
+        def runner(cancel_event, progress):
+            if cfg.get("image_unload_qwen", True):
+                from .backends import qwen_status, unload_qwen
+                if qwen_status()["running"]:
+                    freed = unload_qwen()["rss"] / 1024 ** 3
+                    say(f"已卸載本機 LLM，釋放約 {freed:.1f} GB")
+            return imagegen.fill(
+                cfg, prompt, source, mask, on_activity=say,
+                on_progress=progress,
+                on_preview=getattr(progress, "preview", None),
+                should_stop=cancel_event.is_set)
+
+        command = f"/inpaint {source} {mask} -- {prompt}"
+
+        def updated(snapshot: imagejobs.ImageJobSnapshot) -> None:
+            if snapshot.id not in self._image_job_owned:
+                self._image_job_owned.append(snapshot.id)
+            self._publish_image_preview(conv, snapshot)
+            if snapshot.state not in imagejobs.TERMINAL_STATES:
+                self._image_job_ids.add(snapshot.id)
+            if snapshot.state == imagejobs.QUEUED:
+                self.status = (f"遮罩重繪 {snapshot.id} 排隊中（第 "
+                               f"{snapshot.queue_position or 1} 位）")
+            elif snapshot.state == imagejobs.RUNNING:
+                if snapshot.cancel_requested:
+                    self.status = f"遮罩重繪 {snapshot.id} 停止並清理中…"
+                elif snapshot.preview_step is not None:
+                    self.status = (f"遮罩重繪 {snapshot.id}：預覽 "
+                                   f"{snapshot.preview_step}/"
+                                   f"{snapshot.preview_total or '?'} · "
+                                   f"{snapshot.elapsed:.0f} 秒")
+                elif snapshot.step is not None and snapshot.total:
+                    self.status = (f"遮罩重繪 {snapshot.id}：{snapshot.step}/"
+                                   f"{snapshot.total} 步 · {snapshot.elapsed:.0f} 秒")
+                else:
+                    self.status = f"遮罩重繪 {snapshot.id} 執行中…"
+            elif not finalized.is_set():
+                finalized.set()
+                self._finalize_image_job(
+                    conv, prompt, activities, snapshot,
+                    user_text=command,
+                    success_text=f"遮罩重繪完成：{prompt}",
+                    model="FLUX.1-Fill-dev")
+            self._touch()
+
+        try:
+            submitted = imagejobs.default_manager().submit(
+                mode="fill", prompt=prompt, source_count=1,
+                runner=runner, on_update=updated)
+        except Exception as exc:  # noqa: BLE001 — scheduler boundary
+            with self.busy_lock:
+                self.busy = bool(self._image_job_ids)
+            self.status = ""
+            self.notify(f"建立遮罩重繪工作失敗：{exc}")
+            self._touch()
+            return
+        self.notify(f"已提交遮罩重繪工作 {submitted.id}；"
+                    f"用 /jobs 查看，/cancel {submitted.id} 取消")
+        self._touch()
+
     def _finalize_image_job(self, conv: Conversation, prompt: str,
                             activities: list[str],
-                            snapshot: imagejobs.ImageJobSnapshot) -> None:
+                            snapshot: imagejobs.ImageJobSnapshot, *,
+                            user_text: str | None = None,
+                            success_text: str | None = None,
+                            model: str = "Qwen-Image-2512") -> None:
         """只在 manager 宣告 terminal 後，把一組完整 user/assistant pair 落盤。"""
         acts = list(activities)
         parts = [{"t": "act", "v": item} for item in acts]
@@ -636,26 +756,26 @@ class TuiController:
         original_updated = conv.updated
         terminal_note = ""
         try:
-            conv.add_user(f"/image {prompt}")
+            conv.add_user(user_text or f"/image {prompt}")
             if snapshot.state == imagejobs.SUCCEEDED and snapshot.output \
                     and Path(snapshot.output).is_file():
                 rel = store_image(self.images_dir, conv.id, snapshot.output)
                 if rel:
                     parts.append({"t": "img", "v": rel})
                     conv.add_assistant(
-                        "qwen", "Qwen-Image-2512", f"已生成：{prompt}", True,
+                        "qwen", model, success_text or f"已生成：{prompt}", True,
                         activities=acts, images=[rel], parts=parts)
                     terminal_note = f"圖片工作 {snapshot.id} 完成"
                 else:
                     error = ("圖片推論已完成，但無法複製到對話圖片目錄；"
                              f"原始輸出仍在 {snapshot.output}")
                     conv.add_assistant(
-                        "qwen", "Qwen-Image-2512", "", False,
+                        "qwen", model, "", False,
                         error=error, activities=acts, parts=parts)
                     terminal_note = f"圖片工作 {snapshot.id}：{error}"
             else:
                 error = snapshot.error or f"圖片工作 {snapshot.state}"
-                conv.add_assistant("qwen", "Qwen-Image-2512", "", False,
+                conv.add_assistant("qwen", model, "", False,
                                    error=error, activities=acts, parts=parts)
                 terminal_note = f"圖片工作 {snapshot.id}：{error}"
             conv.save()
@@ -692,10 +812,14 @@ class TuiController:
         for row in rows[:20]:
             progress = (f" {row.step}/{row.total} 步" if row.step is not None
                         and row.total else "")
+            preview = (f"　預覽 {row.preview_step}/"
+                       f"{row.preview_total or '?'} {row.preview_path}"
+                       if row.preview_path and row.preview_step is not None else "")
             queue = (f" 第 {row.queue_position} 位" if row.state == imagejobs.QUEUED
                      and row.queue_position else "")
-            lines.append(f"{row.id}　{labels.get(row.state, row.state)}{queue}{progress}　"
-                         f"{row.elapsed:.0f}s　{row.prompt_summary}")
+            lines.append(f"{row.id}　{row.mode}　{labels.get(row.state, row.state)}"
+                         f"{queue}{progress}　{row.elapsed:.0f}s　"
+                         f"{row.prompt_summary}{preview}")
         return lines
 
     def cancel_image_job(self, job_id: str = "latest") -> None:
@@ -1200,6 +1324,12 @@ class TuiController:
             if self.pending:
                 self.pending["images"].append(ev["payload"])
                 self._add_part("img", ev["payload"])
+        elif etype == "image_preview":
+            payload = ev.get("payload")
+            if self.pending and isinstance(payload, dict) and payload.get("image"):
+                # 暫態預覽只更新同一格；不加入 parts/images，避免 assistant_done
+                # 時被誤存成最終附件。
+                self.pending["preview"] = dict(payload)
         elif etype == "assistant_done":
             # conv 內已有這則 assistant 訊息（engine 於 done 前寫入），清掉串流緩衝
             self._promote_thinking_keys()
@@ -1361,6 +1491,11 @@ class TuiController:
     def snapshot(self) -> dict:
         pending = self.pending          # 一次讀取：避免與串流執行緒的 pending=None 競態
         """檢視層渲染所需的完整狀態（唯讀複本語意）。"""
+        image_preview = next(
+            (dict(self._image_previews[job_id])
+             for job_id in reversed(self._image_job_owned)
+             if job_id in self._image_job_ids and job_id in self._image_previews),
+            None)
         return {
             "mode": self.mode,
             "model": self.model,
@@ -1377,6 +1512,7 @@ class TuiController:
             "messages": list(self.conv.messages),
             "pending": dict(pending) if pending else None,
             "pending_user": self.pending_user,
+            "image_preview": image_preview,
             "notices": list(self.notices),
             "session": dict(self.session),
             "elapsed": int(time.time() - self.started_at),

@@ -47,6 +47,41 @@ def terminal_snapshot(job_id: str, error: str = "runner failed"):
 
 
 class ControllerTest(unittest.TestCase):
+    def test_direct_job_preview_is_copied_into_clickable_tui_state(self):
+        ctl = make_controller({"claude": make_fake(), "codex": make_fake()})
+        source = ctl.project.root / "runner-step.png"
+        source.write_bytes(b"\x89PNG\r\n\x1a\nstep-IEND\xaeB`\x82")
+        now = time.time()
+        snapshot = imagejobs.ImageJobSnapshot(
+            id="img-012345abcdef", mode="fill", prompt_summary="局部重繪",
+            source_count=1, state=imagejobs.RUNNING, queue_position=0,
+            submitted_at=now - 1, started_at=now - 0.5,
+            finished_at=None, updated_at=now, elapsed=0.5,
+            step=2, total=20, output=None, error=None,
+            cancel_requested=False, preview_path=str(source),
+            preview_step=2, preview_total=20, preview_seq=1)
+        ctl._image_job_owned.append(snapshot.id)
+        ctl._image_job_ids.add(snapshot.id)
+        ctl._publish_image_preview(ctl.conv, snapshot)
+
+        preview = ctl.snapshot()["image_preview"]
+        self.assertEqual(preview["step"], 2)
+        self.assertNotIn(str(source), str(preview))
+        self.assertTrue(ctl.image_abspath(preview["image"]).is_file())
+
+    def test_preview_event_updates_transient_pending_state_only(self):
+        ctl = make_controller({"claude": make_fake(), "codex": make_fake()})
+        ctl.pending = {"backend": "qwen", "model": "Q", "text": "",
+                       "activities": [], "images": [], "parts": [],
+                       "route": None}
+        payload = {"image": "c/.previews/img-012345abcdef.png",
+                   "job_id": "img-012345abcdef", "seq": 2,
+                   "step": 2, "total": 8}
+        ctl._emit({"type": "image_preview", "payload": payload})
+        self.assertEqual(ctl.pending["preview"], payload)
+        self.assertEqual(ctl.pending["images"], [])
+        self.assertEqual(ctl.pending["parts"], [])
+
     def test_final_text_corrections_reconcile_parts_without_losing_activities(self):
         parts = [
             {"t": "text", "v": "先看 https://guess.example/"},
@@ -376,6 +411,47 @@ class ImageJobControllerTest(unittest.TestCase):
         self.assertTrue(any("完成" in line and "2/2" in line for line in lines))
         self.ctl.handle_input("/jobs")
         self.assertTrue(any("img-" in note for note in self.ctl.notices))
+
+    def test_inpaint_command_routes_source_mask_and_exposes_preview(self):
+        source = self.ctl.project.root / "source image.png"
+        mask = self.ctl.project.root / "mask image.png"
+        preview = self.ctl.project.root / "preview.png"
+        output = self.ctl.project.root / "filled.png"
+        source.write_bytes(b"source")
+        mask.write_bytes(b"mask")
+
+        def fake_fill(cfg, prompt, received_source, received_mask, **kwargs):
+            self.assertEqual(received_source, source.resolve())
+            self.assertEqual(received_mask, mask.resolve())
+            preview.write_bytes(b"\x89PNG\r\n\x1a\npreview"
+                                b"\x00\x00\x00\x00IEND\xaeB\x60\x82")
+            kwargs["on_preview"](preview, 2, 20, 0.2)
+            kwargs["on_progress"](2, 20, 0.2)
+            output.write_bytes(b"filled")
+            return output, None
+
+        command = (f'/inpaint "{source}" "{mask}" -- '
+                   "只把裙子改成黑色直筒長褲")
+        with mock.patch.object(controller_mod.imagegen, "fill",
+                               side_effect=fake_fill):
+            self.ctl.handle_input(command)
+            wait_idle(self.ctl)
+
+        job = imagejobs.default_manager().list()[0]
+        self.assertEqual(job.mode, "fill")
+        self.assertEqual(job.preview_step, 2)
+        self.assertEqual(job.preview_path, str(preview.resolve()))
+        lines = self.ctl.image_job_lines()
+        self.assertTrue(any("fill" in line and "預覽 2/20" in line
+                            and str(preview.resolve()) in line for line in lines))
+        self.assertTrue(self.ctl.conv.messages[-1]["ok"])
+        self.assertEqual(self.ctl.conv.messages[-1]["model"], "FLUX.1-Fill-dev")
+        self.assertIn("/inpaint", self.ctl.conv.messages[-2]["text"])
+
+    def test_inpaint_syntax_error_does_not_submit_a_job(self):
+        self.ctl.handle_input("/inpaint only-one-path")
+        self.assertTrue(any("用法：/inpaint" in note for note in self.ctl.notices))
+        self.assertEqual(imagejobs.default_manager().list(), [])
 
     def test_stop_cancels_exact_running_job_after_cleanup(self):
         started = threading.Event()

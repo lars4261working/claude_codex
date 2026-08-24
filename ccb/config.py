@@ -201,6 +201,15 @@ DEFAULTS = {
     "image_edit_guidance": 1.0,
     # 仍保留 3600 秒，讓使用者切回 30-step 基礎模型時不會在第 28 步自殺。
     "image_edit_timeout": 3600,
+    # 真正遮罩式局部重繪（FLUX.1-Fill-dev）。mflux 的 fill runner 固定選用
+    # 官方 Fill 模型；第一次使用會另外下載約 34 GB，不能退化成整圖 edit 再裁切。
+    "image_fill_steps": 20,
+    "image_fill_guidance": 30.0,
+    "image_fill_quantize": 8,
+    "image_fill_timeout": 3600,
+    # mflux 0.19 每個預覽都額外做 full-resolution VAE decode，內建 handler 還會
+    # 重建 composite；真機 benchmark 前採 opt-in，避免默默把 30-step 工作拖垮。
+    "image_preview_enabled": False,
     # 生圖前先卸載本機 LLM。兩顆 MLX 同時載入是 50+39 GB，塞得下但會互搶記憶體
     # 頻寬（實測慢 61%）。只影響快慢不影響結果，但預設還是讓路。
     "image_unload_qwen": True,

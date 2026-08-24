@@ -63,6 +63,10 @@ shell 網路後，搜尋詞／公開網頁或網路指令才會離開這台機�
   一張約兩分鐘，中文字渲染精準。圖片工作有 id、serial FIFO 與 step/elapsed 進度，
   可用 `/jobs` 查詢、`/cancel` 精準取消；TUI、Web 與 Qwen 工具共用同一個
   process-local manager；取消會清除整個 runner process group，才輪到下一件。
+  `/inpaint <原圖> <遮罩> -- <描述>` 走 FLUX.1-Fill 的原生 mask conditioning：
+  **白色重繪、黑色逐像素保留**，一般非 16 倍數照片會先補邊、完成後裁回原尺寸。
+  `image_preview_enabled` 可選擇開啟逐步 PNG 預覽；mflux 0.19 每一步都會額外做
+  全尺寸 VAE decode 並重建 composite，所以在完成真機效能基準前預設關閉。
   自動路由判定「要生圖」時也走本機——
   **畫圖也不必離開這台電腦**。環境在 `image_root`（預設 `~/Desktop/qwen_2512`）。預設權限 `workspace-write`（限制在專案目錄內，破壞性與網路
   指令一律擋下）、預設離線（連網指令一律擋下，維持「對話不離開這台 Mac」
@@ -189,7 +193,7 @@ ccb sync --recent        # 重新匯入最近一個 session
 
 ### ccb tui 的斜線指令
 
-`ccb tui` 內建 35 個以 `/` 開頭的斜線指令，依用途分「做事 / 上下文 / 輸出 /
+`ccb tui` 內建 40 個以 `/` 開頭的斜線指令，依用途分「做事 / 上下文 / 輸出 /
 設定 / 其他」五組；輸入時提示列會列出候選，`Tab` 補全，打錯字會提示
 「你是不是要打…」。常用的幾個：
 
@@ -204,13 +208,14 @@ ccb sync --recent        # 重新匯入最近一個 session
 | `/scope [目錄\|clear]` | 把專案外的目錄加進 Qwen 唯讀範圍 |
 | `/unload` | 卸載本機模型釋放記憶體（下次用會自動重載） |
 | `/image` | 本機生圖（Qwen-Image，約兩分鐘；別名 `/img`） |
+| `/inpaint` | 真正遮罩局部重繪（`<原圖> <遮罩> -- <描述>`） |
 | `/jobs` | 查看本機圖片工作佇列、步數與耗時 |
 | `/cancel [job-id\|latest]` | 取消指定或最近的圖片工作 |
 | `/mouse` | 切換滑鼠（預設開啟：滾輪、拖曳選取即複製、點一下展開思考） |
 | `/route` | 檢查自動模式的路由表 |
 | `/help` | 顯示完整指令說明 |
 
-完整 39 個指令、參數與別名的表格見
+完整 40 個指令、參數與別名的表格見
 [docs/USAGE.md](docs/USAGE.md#ccb-tui-的斜線指令)。
 
 ## 在 VSCode 使用
@@ -327,7 +332,8 @@ claude_codex/
 │   │   ├── prompt.py        #     系統提示詞、專案記憶、代理狀態列
 │   │   ├── client.py        #     mlx_lm server 串流客戶端 + tool_call 解析
 │   │   └── loop.py          #     agentic 迴圈（約束 / 驗證 / 糾正 / 收斂）
-│   ├── imagegen.py          #   Qwen-Image / Qwen-Image-Edit 同步 runner
+│   ├── imagegen.py          #   Qwen-Image / Edit / FLUX Fill 同步 runner
+│   ├── image_mask.py        #   遮罩正規化、16 倍數補邊與黑區保留合成
 │   ├── imagejobs.py         #   process-local serial FIFO、進度、取消與 bounded history
 │   ├── chat/                #   統一對話介面（網頁 + 終端共用核心）
 │   │   ├── conversation.py  #     對話狀態、水位線、交接前言、持久化
