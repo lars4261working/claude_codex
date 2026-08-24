@@ -208,6 +208,7 @@ Qwen 現在不只是離線聊天，而是**有工具的本機代理**——預�
 | 「ccb 專案裡哪裡有處理 session_id 的程式碼」 | 呼叫 `search_text` / `glob_files` 找，回報檔案與行號 |
 | 「跑一下測試」 | 優先呼叫 `run_tests` 自動辨識 runner，回報結構化通過／失敗數 |
 | 「幫我把這個函式的錯誤訊息改成中文」 | 先 `read_file` 確認實際內容，再用 `apply_patch` 或 `edit_file` 修改 |
+| 「把互不相依的 parser 與 renderer 修正分給兩個 worker」 | 先檢查乾淨 Git 與不重疊 scope，在隔離 worktree 產生兩份 patch，經 parent 明確 merge 後再於主 worktree 測試 |
 | 「搜尋官方網站目前的最新版本並附來源」 | 能力開啟時先 `web_search`，再 `read_webpage` 讀真實來源；沒讀到就不能宣稱已查證 |
 
 回合進行中，畫面上會即時顯示一行行的活動列，例如：
@@ -221,10 +222,12 @@ Qwen 現在不只是離線聊天，而是**有工具的本機代理**——預�
 `⚙` 後面是工具名稱與參數摘要（路徑、搜尋樣式、指令內容的前幾十字），
 讓你不必等回合結束就知道它正在做什麼。
 
-靜態 registry 共 18 個工具：`read_file`、`write_file`、`edit_file`、
+一般靜態 registry 共 18 個工具：`read_file`、`write_file`、`edit_file`、
 `apply_patch`、`list_dir`、`glob_files`、`search_text`、`git_status`、
 `git_diff`、`run_tests`、`run_bash`、`todo`、`ask_user`、`explore`、
-`generate_image`、`web_search`、`read_webpage`、`download_file`。最後三個另受
+`generate_image`、`web_search`、`read_webpage`、`download_file`。另有
+2 個只在功能啟用且 backend 具備生命週期控制時才提供給 parent 的工具：
+`run_writable_workers`、`merge_worker_patches`。三個 Web 工具另受
 `qwen_web_access` 控制且預設關閉。預設開啟 `qwen_dynamic_tools`，每回合依
 chat / read / coding / image / web 意圖只把必要 schema 送給模型；意圖不明才
 退回目前 capability 允許的完整集合。
@@ -234,6 +237,36 @@ chat / read / coding / image / web 意圖只把必要 schema 送給模型；意�
 擋下）。同一輪最多執行 4 個工具呼叫、整個回合最多來回
 `qwen_max_iterations`（預設 20）輪；單次工具輸出與整回合工具輸出都有
 字元上限，超過會自動截斷並提示「已省略」，避免把本機模型的注意力灌爆。
+
+#### 隔離可寫 worker 的使用邊界
+
+`run_writable_workers` 只接受一或兩個明確 assignment、每項的 repo-relative
+檔案／目錄 scope，以及 parent 對「彼此獨立」的明確確認。專案必須是乾淨 Git
+worktree 且有有效 `HEAD`，而且 workspace 必須就是 Git top-level；untracked、staged 或 tracked 修改都會在建立 worker
+以前被拒絕。相同、包含、glob、`..`、symlink escape、`.git`、`.gitattributes`、
+`.gitignore` 與 `.ai-shared` scope 也會拒絕；Git control files 必須由 parent
+串行處理。共用介面決策、migration 順序、generated file 或 test fixture
+的工作即使路徑不同仍應由 parent 串行完成。
+
+worker 一律在 ccb 建立的 detached 暫存 worktree 內執行，沒有額外讀取根目錄、
+網路、generic shell、生圖、問使用者、`explore` 或遞迴 delegation 權限；
+`search_text` 把 pattern 當成 literal，不執行模型提供的正規表示式。`run_tests`
+只在 macOS 且 `/usr/bin/sandbox-exec` 可用時接受 Python unittest／pytest，會在
+Seatbelt 中禁止網路、fork／額外 exec、checkout 寫入、Git metadata 與環境秘密，
+並持續排空但只保留有界輸出；其他平台、runner 或 sandbox 不可用時直接拒絕。
+worker 測試結果只供診斷；只有 `merge_worker_patches`
+成功改到主 worktree 後，parent 再跑出的成功測試才算完成證據。worker 回傳的
+patch 會獨立拒絕 deletion、rename/copy、binary、mode、symlink/submodule、越界
+或未宣告路徑，全部通過後才整包一次發布；任何一步失敗都不發布部分成果。
+
+bundle 是不可猜、single-use、只存在目前回合記憶體裡的 id，不寫進 checkpoint；
+ccb 重啟、換回合或嘗試 merge 一次後就不能重播。合併在發布到 main 前仍可因
+`/stop` 終止；一旦開始原子 apply，就會完成驗證或 rollback，再回報取消。
+`/stop` 會關閉 parent 與全部 worker client、有限時間等待 thread，並只清理由
+ccb 記錄的暫存 worktree。若本回合仍在首次載入模型，stop event 也會喚醒啟動
+輪詢並終止本次尚未就緒的 ccb-owned server；既有健康或外部服務不會被誤殺。
+自啟 `mlx_lm`／`mlx_vlm` 服務的 request cap 固定不超過 2；外部 server 無法
+驗證時保守 serial。兩個 worker 會回報實測耗時，但不保證線性加速。
 
 不想開對話、也不想等模型載入，直接在終端機執行 `ccb tools` 就能看到目前
 專案的工具層設定：啟用狀態、權限模式、受控 Web／shell 網路是否放行、每回合上限，以及
@@ -853,6 +886,13 @@ ccb --version / --help
   "qwen_compact_notes": true,     // 清掉較早的工具結果前，先濃縮成筆記
   "qwen_explore": true,           // 允許派唯讀子代理去查（只有筆記會回到上下文）
   "qwen_explore_iterations": 6,   // 子代理自己的輪數上限
+  "qwen_writable_workers": true,  // 乾淨 Git 才開放隔離可寫 worker
+  "qwen_worker_max_workers": 2,   // hard max 2
+  "qwen_worker_patch_chars": 200000,
+  "qwen_worker_result_chars": 300000,
+  "qwen_worker_timeout": 900,
+  "qwen_worker_request_concurrency": 2, // 有效值 1..2；外部 server 可降為 1
+  "qwen_worker_stop_join_timeout": 5,   // /stop 等每個 worker thread 的秒數上限
 
   // 本機生圖（mflux + MLX，Qwen-Image-2512）
   "image_root": "/Users/你/Desktop/qwen_2512",  // 設成空字串 = 關掉這個功能
@@ -880,7 +920,7 @@ ccb --version / --help
   "qwen_permission": "workspace-write",  // read-only / workspace-write / full-access
   "qwen_allow_network": false,           // true 才放行 curl / git clone / pip install 等
   "qwen_web_access": false,              // 受控公開 HTTPS 搜尋／讀頁／下載；不放行 shell 網路
-  "qwen_tool_names": [],                 // 空 = 權限與 capability 允許的工具（registry 共 18 個）
+  "qwen_tool_names": [],                 // 空 = capability 允許的 18 個一般工具；worker 另有 2 個 parent-only 工具
   "qwen_bash_denylist": [],              // 專案自訂指令黑名單（正規表示式）
   "qwen_project_memory": true,           // 是否載入 CLAUDE.md / AGENTS.md / QWEN.md
   "qwen_max_iterations": 20,             // 一回合最多幾輪「模型→工具→模型」
@@ -1172,7 +1212,8 @@ Codex 沒有專案層級的 turn-end hook。替代方案：`ccb watch`（輪詢�
 - 交接檔只收**你和 AI 的對話文字**，不含工具執行過程與思考過程
   （這是刻意的：那些雜訊很大，且對方 AI 可以自己重看程式碼）。
 - 子代理（subagent）對話一律略過，避免重複與噪音。
-- Qwen 現在有 18 個註冊工具，依任務動態注入檔案、patch、Git、測試、shell、
+- Qwen 現在有 18 個一般工具與 2 個 feature-gated parent worker 工具，依任務
+  動態注入檔案、patch、Git、測試、shell、
   規劃、探索、圖片或受控 Web 能力；但沒有 Claude/Codex 的內建 skill 選單整合（`Ctrl+K` skill
   選單只在 `/claude` 或 `/codex` 模式有內容）；工具的存取範圍僅限專案
   目錄，且受 `qwen_permission` 限制。

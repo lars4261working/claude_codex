@@ -285,6 +285,13 @@
         </select>
       </div>
       <div class="row">
+        <label for="setWorkers">可寫 worker</label>
+        <select id="setWorkers">
+          <option value="on">啟用（乾淨 Git、最多兩個隔離 assignment）</option>
+          <option value="off">關閉（由 parent 串行修改）</option>
+        </select>
+      </div>
+      <div class="row">
         <label for="setQperm">權限</label>
         <select id="setQperm">
           <option value="read-only">唯讀</option>
@@ -916,6 +923,7 @@ function renderSettings(s) {
 
   // Qwen 工具層
   $("setTools").value = s.qwen_tools ? "on" : "off";
+  $("setWorkers").value = s.qwen_writable_workers ? "on" : "off";
   $("setQperm").value = s.qwen_permission || "workspace-write";
   $("setWeb").value = s.qwen_web_access ? "on" : "off";
   $("setNet").value = s.qwen_allow_network ? "on" : "off";
@@ -975,6 +983,7 @@ $("setProfile").onchange = (e) => applySetting({ prompt_profile: e.target.value 
 $("setBias").onchange = (e) => applySetting({ route_bias: e.target.value });
 $("setRouter").onchange = (e) => applySetting({ router_backend: e.target.value });
 $("setTools").onchange = (e) => applySetting({ qwen_tools: e.target.value === "on" });
+$("setWorkers").onchange = (e) => applySetting({ qwen_writable_workers: e.target.value === "on" });
 $("setQperm").onchange = (e) => applySetting({ qwen_permission: e.target.value });
 $("setWeb").onchange = (e) => applySetting({ qwen_web_access: e.target.value === "on" });
 $("setNet").onchange = (e) => applySetting({ qwen_allow_network: e.target.value === "on" });

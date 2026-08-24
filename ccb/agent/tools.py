@@ -29,8 +29,11 @@ import shlex
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
+import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -38,6 +41,7 @@ from typing import Callable
 from . import limits
 from . import web as web_mod
 from .completion import ToolEvent
+from .git_safety import SAFE_GIT_PREFIX, safe_git_env
 from .sandbox import (
     NEED_EXEC,
     NEED_READ,
@@ -46,6 +50,19 @@ from .sandbox import (
     ToolError,
     Workspace,
 )
+
+# Writable workers get a deliberately smaller authority set than their parent.
+# This constant is a security boundary, not merely a dynamic-tool hint: the loop
+# intersects worker schemas with it and ToolContext.allowed_tools rejects guessed
+# calls before the global registry can dispatch them.
+WRITABLE_WORKER_TOOLS = frozenset({
+    "read_file", "list_dir", "glob_files", "search_text",
+    "write_file", "edit_file", "apply_patch",
+    "git_status", "git_diff", "run_tests", "todo",
+})
+_WRITABLE_WORKER_PARENT_TOOLS = frozenset({
+    "run_writable_workers", "merge_worker_patches",
+})
 
 # 掃描時一律跳過的目錄名（省時間、也避免把 .git 內容餵給模型）
 _SKIP_DIRS = {
@@ -87,6 +104,23 @@ class ToolContext:
     sources: list[dict] = field(default_factory=list)
     # 完成驗證器只信這份有順序的事實紀錄，不從模型措辭或 UI 文字猜測。
     events: list[ToolEvent] = field(default_factory=list)
+    # The model schema is not an execution boundary by itself: malformed/native
+    # tool output can name a function that was never advertised.  run_agent_loop
+    # always fills this with the actual schema names.  None remains available for
+    # direct trusted tool-layer callers and legacy unit tests.
+    allowed_tools: frozenset[str] | None = None
+    # Parent-only writable-worker hooks.  launcher(args) returns
+    # (opaque_bundle, bounded_summary); merger(bundle) returns a bounded summary
+    # only after it has atomically published the bundle.  The registry is owned by
+    # this ToolContext, so bundle identifiers cannot survive the parent turn or be
+    # restored from a checkpoint.
+    worker_launcher: Callable[[dict], tuple[object, str]] | None = None
+    worker_merger: Callable[[object], str] | None = None
+    worker_bundles: dict[str, object] = field(default_factory=dict, repr=False)
+    # True only for the detached reduced-authority loop.  Command-like tools use
+    # this execution-boundary bit to require OS isolation, not merely a schema
+    # allowlist that a guessed call could bypass.
+    worker_mode: bool = False
     _event_details: dict = field(default_factory=dict, repr=False)
 
     def set_event_details(self, **details) -> None:
@@ -181,12 +215,21 @@ def _read_text(path: Path) -> str:
 
 
 def _walk(root: Path, *, follow_symlinks: bool = False):
-    """走訪 root 底下的檔案，跳過 _SKIP_DIRS。"""
+    """走訪 root 底下的一般檔案，絕不跟隨 symlink／special file。"""
     for dirpath, dirnames, filenames in os.walk(root, followlinks=follow_symlinks):
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS
-                       and not d.startswith(".git")]
+                       and not d.startswith(".git")
+                       and not (Path(dirpath) / d).is_symlink()]
         for name in filenames:
-            yield Path(dirpath) / name
+            if name.casefold() == ".git":
+                continue
+            candidate = Path(dirpath) / name
+            try:
+                mode = candidate.lstat().st_mode
+            except OSError:
+                continue
+            if stat.S_ISREG(mode) and not candidate.is_symlink():
+                yield candidate
 
 
 # --------------------------------------------------------------- read_file
@@ -311,8 +354,9 @@ def _do_list_dir(ctx: ToolContext, args: dict) -> str:
     if not path.is_dir():
         raise ToolError(f"{ws.display(path)} 不是目錄，請改用 read_file。")
     try:
-        entries = sorted(path.iterdir(),
-                         key=lambda p: (not p.is_dir(), p.name.lower()))
+        entries = [entry for entry in path.iterdir()
+                   if not (ctx.worker_mode and entry.name.casefold() == ".git")]
+        entries.sort(key=lambda p: p.name.lower())
     except OSError as exc:
         raise ToolError(f"無法列出目錄：{exc}") from exc
 
@@ -320,10 +364,15 @@ def _do_list_dir(ctx: ToolContext, args: dict) -> str:
     lines = []
     for entry in shown:
         try:
-            if entry.is_dir():
+            info = entry.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                lines.append(f"{entry.name}@\t(symlink，未跟隨)")
+            elif stat.S_ISDIR(info.st_mode):
                 lines.append(f"{entry.name}/")
+            elif stat.S_ISREG(info.st_mode):
+                lines.append(f"{entry.name}\t{limits.human_size(info.st_size)}")
             else:
-                lines.append(f"{entry.name}\t{limits.human_size(entry.stat().st_size)}")
+                lines.append(f"{entry.name}\t(special file，未讀取)")
         except OSError:
             lines.append(f"{entry.name}\t(無法讀取)")
     header = f"{ws.display(path)}/ 共 {len(entries)} 項"
@@ -345,10 +394,12 @@ def _do_glob_files(ctx: ToolContext, args: dict) -> str:
 
     matches = []
     for candidate in _walk(base):
+        if ctx.should_stop is not None and ctx.should_stop():
+            raise ToolError("glob_files 已由使用者停止。")
         rel = candidate.relative_to(base).as_posix()
         if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(candidate.name, pattern):
             try:
-                matches.append((candidate.stat().st_mtime, candidate))
+                matches.append((candidate.lstat().st_mtime, candidate))
             except OSError:
                 continue
     if not matches:
@@ -374,7 +425,12 @@ def _do_search_text(ctx: ToolContext, args: dict) -> str:
     max_results = _as_int(args, "max_results", limits.GREP_DEFAULT_RESULTS,
                           1, limits.GREP_MAX_RESULTS)
     try:
-        regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
+        # A model-controlled Python regex can hold the GIL indefinitely through
+        # catastrophic backtracking, which makes worker wall-clock cancellation
+        # ineffective.  Isolated workers therefore get deterministic literal
+        # search; the parent retains the documented regex capability.
+        compiled_pattern = re.escape(pattern) if ctx.worker_mode else pattern
+        regex = re.compile(compiled_pattern, re.IGNORECASE if ignore_case else 0)
     except re.error as exc:
         raise ToolError(f"pattern 不是合法的正規表示式：{exc}") from exc
 
@@ -383,6 +439,16 @@ def _do_search_text(ctx: ToolContext, args: dict) -> str:
     scanned = 0
     truncated = False
     for candidate in candidates:
+        if ctx.should_stop is not None and ctx.should_stop():
+            raise ToolError("search_text 已由使用者停止。")
+        try:
+            candidate = ws.resolve(str(candidate), must_exist=True,
+                                   must_be_file=True)
+            info = candidate.lstat()
+            if not stat.S_ISREG(info.st_mode) or candidate.is_symlink():
+                continue
+        except (OSError, ToolError):
+            continue
         if file_glob and not (fnmatch.fnmatch(candidate.name, file_glob)
                               or fnmatch.fnmatch(
                                   candidate.relative_to(base).as_posix()
@@ -390,7 +456,7 @@ def _do_search_text(ctx: ToolContext, args: dict) -> str:
                                   file_glob)):
             continue
         try:
-            if candidate.stat().st_size > limits.GREP_MAX_SCAN_BYTES:
+            if info.st_size > limits.GREP_MAX_SCAN_BYTES:
                 continue
         except OSError:
             continue
@@ -549,13 +615,19 @@ def _patch_targets(ctx: ToolContext, patch: str) -> list[Path]:
     return targets
 
 
-def _git_apply(root: Path, patch: str, *, check: bool) -> subprocess.CompletedProcess:
-    cmd = ["git", "apply"]
+def _safe_git_env() -> dict[str, str]:
+    # Kept as a private compatibility wrapper for focused tests/importers.
+    return safe_git_env()
+
+
+def _git_apply(ctx: ToolContext, patch: str, *, check: bool) -> subprocess.CompletedProcess:
+    cmd = [*SAFE_GIT_PREFIX, "apply"]
     if check:
         cmd.append("--check")
     cmd += ["--whitespace=nowarn", "-"]
     try:
-        return subprocess.run(cmd, cwd=str(root), input=patch, text=True,
+        return subprocess.run(cmd, cwd=str(ctx.workspace.root),
+                              env=_safe_git_env(), input=patch, text=True,
                               encoding="utf-8", errors="replace",
                               stdin=None, capture_output=True, timeout=30)
     except FileNotFoundError as exc:
@@ -577,11 +649,11 @@ def _do_apply_patch(ctx: ToolContext, args: dict) -> str:
         patch += "\n"
     targets = _patch_targets(ctx, patch)
     before = {path: path.read_bytes() if path.is_file() else None for path in targets}
-    checked = _git_apply(ctx.workspace.root, patch, check=True)
+    checked = _git_apply(ctx, patch, check=True)
     if checked.returncode:
         detail = (checked.stderr or checked.stdout or "git apply --check 失敗").strip()
         raise ToolError("patch 預檢失敗，沒有修改任何檔案：\n" + limits.clip(detail, 4000))
-    applied = _git_apply(ctx.workspace.root, patch, check=False)
+    applied = _git_apply(ctx, patch, check=False)
     if applied.returncode:
         detail = (applied.stderr or applied.stdout or "git apply 失敗").strip()
         raise ToolError("patch 套用失敗：\n" + limits.clip(detail, 4000))
@@ -602,11 +674,9 @@ def _do_apply_patch(ctx: ToolContext, args: dict) -> str:
 # --------------------------------------------------------------- git_status / git_diff
 
 def _run_git(ctx: ToolContext, argv: list[str]) -> str:
-    env = dict(os.environ)
-    env["GIT_OPTIONAL_LOCKS"] = "0"
     try:
-        proc = subprocess.run(["git", "--no-optional-locks", *argv],
-                              cwd=str(ctx.workspace.root), env=env,
+        proc = subprocess.run([*SAFE_GIT_PREFIX, *argv],
+                              cwd=str(ctx.workspace.root), env=_safe_git_env(),
                               stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, encoding="utf-8", errors="replace",
                               timeout=30)
@@ -631,7 +701,8 @@ def _relative_git_path(ctx: ToolContext, raw: str) -> str:
 
 
 def _do_git_status(ctx: ToolContext, args: dict) -> str:
-    argv = ["status", "--short", "--branch", "--untracked-files=normal"]
+    argv = ["status", "--short", "--branch", "--untracked-files=normal",
+            "--ignore-submodules=all"]
     raw = _arg(args, "path").strip()
     if raw:
         argv += ["--", _relative_git_path(ctx, raw)]
@@ -641,7 +712,8 @@ def _do_git_status(ctx: ToolContext, args: dict) -> str:
 
 def _do_git_diff(ctx: ToolContext, args: dict) -> str:
     context = _as_int(args, "context", 3, 0, 20)
-    argv = ["diff", "--no-ext-diff", f"--unified={context}"]
+    argv = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+            f"--unified={context}"]
     if _as_bool(args, "staged", False):
         argv.append("--cached")
     raw = _arg(args, "path").strip()
@@ -730,6 +802,169 @@ def _parse_test_counts(text: str) -> tuple[int | None, int | None, int | None]:
     return passed, failed, skipped
 
 
+def _worker_python_argv(argv: list[str]) -> list[str]:
+    """Reduce worker tests to an in-process Python runner.
+
+    Generic recognized runners still execute arbitrary repository code.  The OS
+    sandbox below contains that code, and limiting it to one Python process lets
+    us deny fork/exec so a test cannot daemonize beyond `/stop`'s process group.
+    Parent-side `run_tests` keeps supporting every existing framework.
+    """
+    head = Path(argv[0]).name.lower()
+    python = str(Path(sys.executable).resolve())
+    if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", head):
+        return [python, *argv[1:]]
+    if head in {"pytest", "py.test"}:
+        return [python, "-m", "pytest", *argv[1:]]
+    raise ToolError(
+        "隔離 worker 的 advisory run_tests 目前只允許 Python unittest/pytest；"
+        "其他 runner 必須等 parent 合併後執行。")
+
+
+def _sandbox_literal(path: str | Path) -> str:
+    return json.dumps(str(Path(path).expanduser().resolve()), ensure_ascii=False)
+
+
+def _worker_test_profile(root: Path, scratch: Path) -> str:
+    python = Path(sys.executable).resolve()
+    executable_paths = {python}
+    # Homebrew/framework Python's small launcher execs this real app binary.
+    for parent in python.parents:
+        if parent.name == "bin":
+            candidate = parent.parent / "Resources/Python.app/Contents/MacOS/Python"
+            if candidate.is_file():
+                executable_paths.add(candidate.resolve())
+            break
+    executable_rules = " ".join(
+        f"(literal {_sandbox_literal(path)})" for path in executable_paths)
+    python_roots = {Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve()}
+    read_paths = (
+        root, scratch, *sorted(python_roots, key=str),
+        Path("/System"), Path("/usr/bin"), Path("/usr/lib"),
+        Path("/usr/libexec"), Path("/usr/sbin"),
+        Path("/usr/share/locale"), Path("/usr/share/zoneinfo"),
+    )
+    read_rules = " ".join(
+        (f"(literal {_sandbox_literal(path)}) "
+         f"(subpath {_sandbox_literal(path)})") for path in read_paths
+        if path.exists())
+    metadata_paths = {
+        ancestor
+        for path in read_paths if path.exists()
+        for ancestor in (path, *path.parents)
+    }
+    metadata_rules = " ".join(
+        f"(literal {_sandbox_literal(path)})"
+        for path in sorted(metadata_paths, key=str))
+    git_admin = root / ".git"
+    git_admin_rule = (
+        f"(deny file-read* (literal {_sandbox_literal(git_admin)}) "
+        f"(subpath {_sandbox_literal(git_admin)}))\n")
+    return (
+        "(version 1)\n"
+        "(deny default)\n"
+        "(import \"system.sb\")\n"
+        # system.sb grants several broad compatibility reads.  Reset file reads
+        # and then add only the detached checkout, scratch, interpreter and
+        # immutable OS runtime trees needed to start Python.
+        "(deny file-read*)\n"
+        "(allow process*)\n"
+        "(deny process-fork)\n"
+        "(deny process-exec)\n"
+        f"(allow process-exec {executable_rules})\n"
+        f"(allow file-read-metadata {metadata_rules})\n"
+        f"(allow file-read* {read_rules})\n"
+        f"{git_admin_rule}"
+        f"(allow file-write* (literal \"/dev/null\") "
+        f"(subpath {_sandbox_literal(scratch)}))\n"
+        "(deny network*)\n"
+    )
+
+
+_TEST_CAPTURE_MAX_BYTES = 16 * 1024
+
+
+def _drain_bounded_pipe(pipe, box: dict[str, object]) -> None:
+    """Drain a child pipe without allowing its output to grow parent RAM."""
+
+    head_limit = _TEST_CAPTURE_MAX_BYTES // 2
+    tail_limit = _TEST_CAPTURE_MAX_BYTES - head_limit
+    head = bytearray()
+    tail: deque[bytes] = deque()
+    tail_size = 0
+    total = 0
+    try:
+        while True:
+            chunk = pipe.read(8192)
+            if not chunk:
+                break
+            total += len(chunk)
+            offset = 0
+            if len(head) < head_limit:
+                take = min(head_limit - len(head), len(chunk))
+                head.extend(chunk[:take])
+                offset = take
+            if offset < len(chunk):
+                piece = chunk[offset:]
+                tail.append(piece)
+                tail_size += len(piece)
+                while tail_size > tail_limit and tail:
+                    excess = tail_size - tail_limit
+                    first = tail[0]
+                    if len(first) <= excess:
+                        tail.popleft()
+                        tail_size -= len(first)
+                    else:
+                        tail[0] = first[excess:]
+                        tail_size -= excess
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            pipe.close()
+        except (OSError, ValueError):
+            pass
+    box["head"] = bytes(head)
+    box["tail"] = b"".join(tail)
+    box["total"] = total
+
+
+def _bounded_pipe_text(box: dict[str, object]) -> str:
+    head = bytes(box.get("head") or b"")
+    tail = bytes(box.get("tail") or b"")
+    total = int(box.get("total") or 0)
+    if total > _TEST_CAPTURE_MAX_BYTES:
+        raw = (head + b"\n...[worker test output truncated by ccb]...\n"
+               + tail)
+    else:
+        raw = head + tail
+    return raw.decode("utf-8", "replace")
+
+
+def _terminate_test_group(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        else:  # pragma: no cover - worker tests fail closed off macOS
+            proc.terminate()
+    except (OSError, ProcessLookupError):
+        pass
+    try:
+        proc.wait(timeout=0.5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        if os.name == "posix":
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        else:  # pragma: no cover
+            proc.kill()
+    except (OSError, ProcessLookupError):
+        pass
+
+
 def _do_run_tests(ctx: ToolContext, args: dict) -> str:
     ctx.workspace.require(NEED_EXEC, "執行測試")
     command = _arg(args, "command").strip()
@@ -743,38 +978,102 @@ def _do_run_tests(ctx: ToolContext, args: dict) -> str:
     ctx.workspace.check_command(command)
     argv, env_updates = _test_argv(command)
     timeout = _as_int(args, "timeout", ctx.bash_timeout, 1, limits.BASH_MAX_TIMEOUT)
-    env = dict(os.environ)
-    env.update(env_updates)
+    sandbox_tmp: tempfile.TemporaryDirectory | None = None
+    if ctx.worker_mode:
+        if env_updates:
+            raise ToolError("隔離 worker 的 run_tests 不接受自訂環境變數。")
+        if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").is_file():
+            raise ToolError(
+                "目前平台沒有可驗證的 worker process sandbox；advisory tests fail closed。")
+        argv = _worker_python_argv(argv)
+        sandbox_tmp = tempfile.TemporaryDirectory(prefix="ccb-worker-tests-")
+        scratch = Path(sandbox_tmp.name).resolve()
+        profile = _worker_test_profile(ctx.workspace.root, scratch)
+        argv = ["/usr/bin/sandbox-exec", "-p", profile, *argv]
+        env = {key: os.environ[key] for key in
+               ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
+               if key in os.environ}
+        env.update({
+            "HOME": str(scratch), "TMPDIR": str(scratch),
+            "XDG_CACHE_HOME": str(scratch / "cache"),
+            "PYTHONPYCACHEPREFIX": str(scratch / "pycache"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "CCB_WORKER_SANDBOX": "1",
+        })
+    else:
+        env = dict(os.environ)
+        env.update(env_updates)
     env["CCB_AGENT"] = "1"
     env.pop("CLAUDECODE", None)
     started = time.time()
+    proc: subprocess.Popen | None = None
+    stdout = stderr = ""
+    capture_threads: list[threading.Thread] = []
+    stdout_box: dict[str, object] = {}
+    stderr_box: dict[str, object] = {}
+    stopped = False
+    timed_out = False
     try:
-        proc = subprocess.run(argv,
-                              cwd=str(ctx.workspace.root), env=env,
-                              timeout=timeout, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, errors="replace",
-                              start_new_session=True)
-    except subprocess.TimeoutExpired as exc:
-        ctx.set_event_details(command=command, returncode=None, timed_out=True,
-                              test_framework=framework)
-        partial = ((exc.stdout or "") if isinstance(exc.stdout, str)
-                   else (exc.stdout or b"").decode("utf-8", "replace"))
-        return (f"測試逾時（{timeout} 秒）已中止；runner={framework}\n"
-                + limits.clip(partial, 4000))
+        if ctx.should_stop is not None and ctx.should_stop():
+            raise ToolError("測試尚未開始就已由使用者停止。")
+        proc = subprocess.Popen(
+            argv, cwd=str(ctx.workspace.root), env=env,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True)
+        assert proc.stdout is not None and proc.stderr is not None
+        for pipe, box, label in (
+                (proc.stdout, stdout_box, "stdout"),
+                (proc.stderr, stderr_box, "stderr")):
+            thread = threading.Thread(
+                target=_drain_bounded_pipe, args=(pipe, box),
+                name=f"ccb-test-{label}", daemon=True)
+            capture_threads.append(thread)
+            thread.start()
+        deadline = time.monotonic() + timeout
+        while proc.poll() is None:
+            if ctx.should_stop is not None and ctx.should_stop():
+                stopped = True
+                _terminate_test_group(proc)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 and proc.poll() is None:
+                timed_out = True
+                _terminate_test_group(proc)
+            try:
+                proc.wait(timeout=max(0.01, min(0.1, max(0.0, remaining))))
+            except subprocess.TimeoutExpired:
+                continue
     except OSError as exc:
         raise ToolError(f"無法執行測試：{exc}") from exc
-    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+    finally:
+        if proc is not None and proc.poll() is None:
+            _terminate_test_group(proc)
+        for thread in capture_threads:
+            thread.join(timeout=1.0)
+        stdout = _bounded_pipe_text(stdout_box)
+        stderr = _bounded_pipe_text(stderr_box)
+        if sandbox_tmp is not None:
+            sandbox_tmp.cleanup()
+    returncode = proc.returncode if proc is not None else None
+    combined = "\n".join(part for part in (stdout, stderr) if part)
     passed, failed, skipped = _parse_test_counts(combined)
-    ctx.set_event_details(command=command, returncode=proc.returncode,
-                          timed_out=False, test_framework=framework,
+    ctx.set_event_details(command=command, returncode=returncode,
+                          timed_out=bool(timed_out or stopped),
+                          test_framework=framework,
                           tests_passed=passed, tests_failed=failed,
                           tests_skipped=skipped)
+    if stopped:
+        return (f"測試已由使用者停止；runner={framework}\n"
+                + limits.clip(combined, 4000))
+    if timed_out:
+        return (f"測試逾時（{timeout} 秒）已中止；runner={framework}\n"
+                + limits.clip(combined, 4000))
     counts = []
     for label, value in (("passed", passed), ("failed", failed),
                          ("skipped", skipped)):
         if value is not None:
             counts.append(f"{label}={value}")
-    header = (f"測試結果：runner={framework}；exit={proc.returncode}；"
+    header = (f"測試結果：runner={framework}；exit={returncode}；"
               f"耗時={time.time() - started:.1f}s"
               + ("；" + "；".join(counts) if counts else ""))
     return header + ("\n" + limits.clip(combined.rstrip(),
@@ -891,6 +1190,73 @@ def _do_todo(ctx: ToolContext, args: dict) -> str:
     done = sum(1 for t in todos if t["status"] == "completed")
     return (f"清單已更新（{done}/{len(todos)} 完成）：\n{render_todos(todos)}\n"
             f"接著做「進行中」那一項。做完一項就再叫一次 todo 把它標成 [x]。")
+
+
+def _do_run_writable_workers(ctx: ToolContext, args: dict) -> str:
+    """Launch an isolated bundle without granting workers main-tree authority."""
+    if ctx.worker_launcher is None:
+        raise ToolError("run_writable_workers 只能由已啟用寫入 worker 的 parent 使用")
+    task_1 = _require(args, "task_1")
+    scope_1 = _require(args, "scope_1")
+    task_2 = _arg(args, "task_2").strip()
+    scope_2 = _arg(args, "scope_2").strip()
+    if bool(task_2) != bool(scope_2):
+        raise ToolError("task_2 與 scope_2 必須同時提供，或同時留空")
+    if not _as_bool(args, "independent", False):
+        raise ToolError(
+            "必須明確設 independent=true，確認任務沒有共用介面、"
+            "產生檔或執行順序；否則請由 parent 串行實作。")
+
+    request = {
+        "task_1": task_1,
+        "scope_1": scope_1,
+        "task_2": task_2,
+        "scope_2": scope_2,
+        "independent": True,
+    }
+    launched = ctx.worker_launcher(request)
+    if not isinstance(launched, tuple) or len(launched) != 2:
+        raise ToolError("worker launcher 回傳格式錯誤，沒有建立 bundle")
+    bundle, summary = launched
+    if bundle is None:
+        raise ToolError("worker launcher 沒有回傳 bundle")
+    bundle_id = secrets.token_urlsafe(18)
+    while bundle_id in ctx.worker_bundles:  # pragma: no cover - defensive entropy guard
+        bundle_id = secrets.token_urlsafe(18)
+    count = 2 if task_2 else 1
+    detail = str(summary or "worker 已完成，等待 parent 審查。")
+    output = (f"worker bundle 已建立（{count} 個 worker）。\n"
+              f"bundle_id={bundle_id}\n{detail}\n"
+              "這些變更尚未進入 parent 工作樹；審查後另行呼叫 "
+              "merge_worker_patches。")
+    if len(output) > ctx.result_max_chars:
+        raise ToolError(
+            "worker bundle 超過 parent 工具輸出上限，已拒絕登記；"
+            "不會把 canonical patch 截斷後交給 merge。")
+    ctx.worker_bundles[bundle_id] = bundle
+    return output
+
+
+def _do_merge_worker_patches(ctx: ToolContext, args: dict) -> str:
+    """Consume one ephemeral bundle and record mutation only after publication."""
+    if ctx.worker_merger is None:
+        raise ToolError("merge_worker_patches 只能由已啟用寫入 worker 的 parent 使用")
+    bundle_id = _require(args, "bundle_id")
+    # Pop before crossing the merger trust boundary.  A failed, stopped or
+    # successful attempt is single-use and can never be replayed in this turn.
+    marker = object()
+    bundle = ctx.worker_bundles.pop(bundle_id, marker)
+    if bundle is marker:
+        raise ToolError("worker bundle 不存在、已使用，或不屬於這個 parent 回合")
+    summary = ctx.worker_merger(bundle)
+    # The callback contract is strict: returning means the combined patch has
+    # already passed preflight and was atomically published to the parent tree.
+    # Any failure must raise, in which case execute() records ok=False and never
+    # observes these mutation details.
+    ctx.set_event_details(path=str(ctx.workspace.root), changed=True)
+    return (str(summary or "worker patches 已原子合併到 parent 工作樹。")
+            + "\nworker 內部測試只是參考；現在必須由 parent 另行執行 "
+              "run_tests 驗證合併後結果。")
 
 
 def _do_generate_image(ctx: ToolContext, args: dict) -> str:
@@ -1371,6 +1737,55 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         summary=lambda a: f"todo {_short(' / '.join(a.get('list', '').split(chr(10))), 70)}",
     ),
     ToolSpec(
+        name="run_writable_workers",
+        description=(
+            "Parent-only：把一個或兩個路徑互不重疊、語意上也互相獨立的"
+            "程式修改交給隔離 writable workers。Worker 只會在 detached 暫存"
+            "worktree 產生 patch，不會直接修改 parent 工作樹。只有確定沒有共用"
+            "介面、fixture、產生檔或順序依賴時才能設 independent=true；否則 parent"
+            " 必須串行處理。回傳的 bundle 尚未合併，必須另行審查後呼叫 "
+            "merge_worker_patches。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "task_1": {"type": "string", "description": "第一個具體實作任務"},
+                "scope_1": {"type": "string",
+                            "description": "第一個 repo-relative 精確路徑或目錄範圍；多個以 | 或換行分隔"},
+                "task_2": {"type": "string", "description": "第二個獨立任務，選填"},
+                "scope_2": {"type": "string",
+                            "description": "第二個 repo-relative 精確路徑或目錄範圍，選填"},
+                "independent": {"type": "boolean",
+                                "description": "已確認任務語意上互相獨立時必須設 true"},
+            },
+            "required": ["task_1", "scope_1", "independent"],
+        },
+        need=NEED_WRITE, handler=_do_run_writable_workers,
+        summary=lambda a: ("run_writable_workers "
+                           + _short(a.get("task_1", ""), 50)
+                           + (" | " + _short(a.get("task_2", ""), 50)
+                              if a.get("task_2") else "")),
+    ),
+    ToolSpec(
+        name="merge_worker_patches",
+        description=(
+            "Parent-only：對這個回合的 worker bundle 進行 base/scope/hash/patch "
+            "驗證與隔離整合，全部通過才把合併 patch 一次原子套用到 parent "
+            "工作樹。Bundle 不論成功或失敗都只能使用一次。合併後 worker 測試不算"
+            "最終驗證，必須再由 parent 呼叫 run_tests。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "bundle_id": {"type": "string",
+                              "description": "run_writable_workers 這個回合回傳的 bundle_id"},
+            },
+            "required": ["bundle_id"],
+        },
+        need=NEED_WRITE, handler=_do_merge_worker_patches,
+        summary=lambda a: f"merge_worker_patches {_short(a.get('bundle_id', ''), 40)}",
+    ),
+    ToolSpec(
         name="web_search",
         description=(
             "搜尋公開網頁，回傳 R1… 候選標題、精確 HTTPS URL 與摘要。"
@@ -1570,23 +1985,42 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
 )
 
-TOOLS: dict[str, ToolSpec] = {spec.name: spec for spec in TOOL_SPECS}
+# Keep the legacy public registry limited to ordinary per-turn tools.  Parent
+# orchestration schemas are feature-gated separately so existing backends and
+# callers do not silently acquire them.
+TOOLS: dict[str, ToolSpec] = {
+    spec.name: spec for spec in TOOL_SPECS
+    if spec.name not in _WRITABLE_WORKER_PARENT_TOOLS
+}
+PARENT_TOOLS: dict[str, ToolSpec] = {
+    spec.name: spec for spec in TOOL_SPECS
+    if spec.name in _WRITABLE_WORKER_PARENT_TOOLS
+}
 
 
 def available_tools(workspace: Workspace,
-                    allowed: list[str] | None = None) -> list[ToolSpec]:
-    """依權限等級與白名單過濾出這個工作區真正能用的工具。"""
+                    allowed: list[str] | None = None, *,
+                    include_writable_workers: bool = False) -> list[ToolSpec]:
+    """依權限等級與白名單過濾出這個工作區真正能用的工具。
+
+    Writable-worker orchestration is parent-only and feature-gated.  Keeping it
+    out by default prevents an older backend (without lifecycle/cancellation
+    hooks) from advertising a tool that it cannot safely execute.
+    """
     names = set(allowed) if allowed else None
     return [spec for spec in TOOL_SPECS
             if workspace.allows(spec.need)
             and (not spec.requires_web or workspace.allow_web)
+            and (include_writable_workers
+                 or spec.name not in _WRITABLE_WORKER_PARENT_TOOLS)
             and (names is None or spec.name in names)]
 
 
 _CORE_READ = {"read_file", "list_dir", "glob_files", "search_text",
               "explore", "ask_user", "todo"}
 _GIT_READ = {"git_status", "git_diff"}
-_CODING = {"write_file", "edit_file", "apply_patch", "run_tests", "run_bash"}
+_CODING = {"write_file", "edit_file", "apply_patch", "run_tests", "run_bash",
+           "run_writable_workers", "merge_worker_patches"}
 _IMAGE = {"generate_image", "ask_user", "todo"}
 _WEB_READ = {"web_search", "read_webpage", "ask_user", "todo"}
 _WEB_DOWNLOAD = {"download_file", "ask_user", "todo"}
@@ -1781,10 +2215,18 @@ def execute(ctx: ToolContext, name: str, args: dict) -> tuple[str, bool]:
     （教材 ch5 的故障恢復原則）。只有沙箱層的硬性拒絕才會一直失敗，
     那時迴圈的熔斷器會接手。
     """
-    spec = TOOLS.get(name)
+    # The schema sent to the model is not an execution boundary.  A native or
+    # fallback parser can still produce a guessed tool name, so reject it against
+    # the exact per-loop allowlist before consulting the global registry.
+    if ctx.allowed_tools is not None and name not in ctx.allowed_tools:
+        ctx.record_event(name, False)
+        usable = "、".join(sorted(ctx.allowed_tools)) or "（無）"
+        return (f"錯誤：{name} 不在這個執行上下文的硬性 allowlist 內。"
+                f"可用工具只有：{usable}。", True)
+    spec = TOOLS.get(name) or PARENT_TOOLS.get(name)
     if spec is None:
         ctx.record_event(name, False)
-        usable = "、".join(sorted(TOOLS))
+        usable = "、".join(sorted(set(TOOLS) | set(PARENT_TOOLS)))
         return (f"錯誤：沒有名為 {name} 的工具。可用的工具是：{usable}。", True)
     if not ctx.workspace.allows(spec.need):
         ctx.record_event(name, False)

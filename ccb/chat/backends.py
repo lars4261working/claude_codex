@@ -35,6 +35,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -42,8 +43,15 @@ from ..agent import limits as agent_limits
 from ..agent import checkpoint as checkpoint_mod
 from ..agent import prompt as prompt_mod
 from ..agent.client import ClientError, MlxClient, content_text
+from ..agent.concurrency import (
+    ClientRegistry,
+    clamp_worker_concurrency,
+    worker_request_gate,
+)
 from ..agent.loop import LoopConfig, run_agent_loop
 from ..agent.sandbox import NEED_WRITE, Workspace
+from ..agent.worker_runtime import QwenWorkerRuntime
+from ..agent.workers import WorkerLimits
 from ..agent.tools import (
     available_tools,
     select_tools_for_task,
@@ -542,20 +550,100 @@ class _QwenServerManager:
         self._log_file = None
         self._log_path: Path | None = None
         self._lock = threading.Lock()
+        # Fail closed until ensure() has either started a capped server or
+        # identified an external server (whose native cap cannot be proven).
+        self._effective_request_concurrency = 1
+        self._native_request_concurrency = 1
+        self._native_concurrency_verified = False
+        self._concurrency_source = "unavailable"
+        self._flavor: str | None = None
 
-    def ensure(self, cfg: dict) -> tuple[str, bool]:
+    def _set_concurrency_locked(self, cap: int, *, verified: bool,
+                                source: str, flavor: str | None,
+                                native_cap: int | None = None) -> int:
+        effective = clamp_worker_concurrency(cap)
+        if native_cap is not None:
+            self._native_request_concurrency = clamp_worker_concurrency(native_cap)
+        self._effective_request_concurrency = effective
+        self._native_concurrency_verified = bool(verified)
+        self._concurrency_source = str(source)
+        self._flavor = flavor
+        worker_request_gate().configure(effective)
+        return effective
+
+    def _record_external_locked(self, flavor: str) -> None:
+        # /health for both installed flavors omits their startup concurrency
+        # arguments.  An already-running service is therefore never advertised
+        # as two-request-safe merely because the installed package supports it.
+        self._set_concurrency_locked(
+            1, verified=False, source="external-unverified", flavor=flavor,
+            native_cap=1)
+
+    def concurrency_status(self) -> dict:
+        with self._lock:
+            return {
+                "effective_request_concurrency": self._effective_request_concurrency,
+                "native_request_concurrency": self._native_request_concurrency,
+                "native_concurrency_verified": self._native_concurrency_verified,
+                "concurrency_source": self._concurrency_source,
+                "server_flavor": self._flavor,
+                "worker_gate": worker_request_gate().snapshot(),
+            }
+
+    @staticmethod
+    def _raise_if_stopped(stop_event: threading.Event | None) -> None:
+        if stop_event is not None and stop_event.is_set():
+            raise BackendError("Qwen 服務啟動已由使用者停止")
+
+    @contextmanager
+    def _ensure_lock(self, stop_event: threading.Event | None):
+        """Acquire the startup lock without hiding a turn cancellation."""
+        while not self._lock.acquire(timeout=0.1):
+            self._raise_if_stopped(stop_event)
+        try:
+            self._raise_if_stopped(stop_event)
+            yield
+        finally:
+            self._lock.release()
+
+    def ensure(self, cfg: dict, *,
+               stop_event: threading.Event | None = None) -> tuple[str, bool]:
         """確保服務可用，回傳 (base_url, 是否由本次呼叫新啟動)。"""
+        self._raise_if_stopped(stop_event)
         base_url = str(cfg.get("qwen_base_url") or "http://127.0.0.1:8766").rstrip("/")
         host, port, _ = _qwen_endpoint(base_url)
-        if _qwen_health(base_url):
-            return base_url, False
-        if not _cfg_bool(cfg.get("qwen_auto_start"), True):
-            raise BackendError(f"連不上 Qwen MLX 服務：{base_url}")
-
-        model_path = Path(str(cfg.get("qwen_model_path") or "")).expanduser()
         flavor = _server_flavor(cfg)
+        request_concurrency = clamp_worker_concurrency(
+            cfg.get("qwen_worker_request_concurrency"), 2)
+        auto_start = _cfg_bool(cfg.get("qwen_auto_start"), True)
+        model_path = Path(str(cfg.get("qwen_model_path") or "")).expanduser()
         key_name = "qwen_vlm_python" if flavor == "mlx_vlm" else "qwen_python"
         python_path = Path(str(cfg.get(key_name) or "")).expanduser()
+        key = (base_url, str(model_path.resolve()), str(python_path.resolve()),
+               flavor, request_concurrency)
+        if _qwen_health(base_url):
+            with self._ensure_lock(stop_event):
+                owned = bool(self.proc and self._owned and self.proc.poll() is None)
+                if not owned:
+                    self._record_external_locked(flavor)
+                    return base_url, False
+                if self._key == key:
+                    self._set_concurrency_locked(
+                        min(request_concurrency, self._native_request_concurrency),
+                        verified=True, source="ccb-owned-live", flavor=flavor)
+                    return base_url, False
+                # A healthy process owned by ccb is authoritative only for the
+                # exact startup tuple which created it.  Never relabel model,
+                # flavor, interpreter, or native cap after config drift.
+                if not auto_start:
+                    raise BackendError(
+                        "現有 ccb-owned Qwen 服務與要求的啟動設定不一致；"
+                        "qwen_auto_start=false，因此保留現有服務且拒絕切換。")
+                self._raise_if_stopped(stop_event)
+                self._shutdown_locked()
+        if not auto_start:
+            raise BackendError(f"連不上 Qwen MLX 服務：{base_url}")
+
         if not model_path.is_dir():
             raise BackendError(f"找不到 Qwen 模型目錄：{model_path}")
         if not python_path.is_file():
@@ -564,13 +652,27 @@ class _QwenServerManager:
                 + ("（設定 qwen_vlm_python，或把 qwen_server 改回 mlx_lm）"
                    if flavor == "mlx_vlm" else ""))
 
-        key = (base_url, str(model_path.resolve()), str(python_path.resolve()))
-        with self._lock:
+        with self._ensure_lock(stop_event):
             if _qwen_health(base_url):
-                return base_url, False
+                owned = bool(self.proc and self._owned and self.proc.poll() is None)
+                if not owned:
+                    self._record_external_locked(flavor)
+                    return base_url, False
+                if self._key == key:
+                    self._set_concurrency_locked(
+                        min(request_concurrency, self._native_request_concurrency),
+                        verified=True, source="ccb-owned-live", flavor=flavor)
+                    return base_url, False
+                if not auto_start:
+                    raise BackendError(
+                        "現有 ccb-owned Qwen 服務與要求的啟動設定不一致；"
+                        "qwen_auto_start=false，因此保留現有服務且拒絕切換。")
+                self._raise_if_stopped(stop_event)
+                self._shutdown_locked()
             # 有行程卻沒有健康回應：不論設定是否相同都先乾淨重啟，避免
             # 同一個 port 上留下半啟動／卡死的 mlx_lm server。
             if self.proc and self.proc.poll() is None:
+                self._raise_if_stopped(stop_event)
                 self._shutdown_locked()
 
             # 這個 --max-tokens 只是「請求沒帶 max_tokens 時的預設值」
@@ -593,6 +695,7 @@ class _QwenServerManager:
                     "--host", bind,
                     "--port", str(port),
                     "--max-tokens", str(max_tokens),
+                    "--max-num-seqs", str(request_concurrency),
                     "--log-level", "WARNING",
                 ]
                 if thinking:
@@ -609,9 +712,12 @@ class _QwenServerManager:
                     "--top-p", str(top_p),
                     "--top-k", str(top_k),
                     "--chat-template-args", chat_args,
+                    "--decode-concurrency", str(request_concurrency),
+                    "--prompt-concurrency", str(request_concurrency),
                     "--log-level", "WARNING",
                 ]
 
+            self._raise_if_stopped(stop_event)
             self._log_path = Path(tempfile.gettempdir()) / f"ccb-qwen-{port}.log"
             try:
                 self._log_file = self._log_path.open("a", encoding="utf-8")
@@ -621,22 +727,41 @@ class _QwenServerManager:
                     start_new_session=True,
                 )
             except (OSError, PermissionError) as exc:
-                self._close_log()
+                # `Popen` evaluates before assigning to `self.proc`.  If a
+                # previously healthy owned server exited on its own, a spawn
+                # failure here would otherwise retain that dead process plus
+                # its stale verified concurrency cap.  Reset every ownership
+                # and concurrency field just like the early-exit/timeout paths.
+                self._shutdown_locked()
                 raise BackendError(f"無法啟動 mlx_lm server：{exc}") from exc
             self._key = key
             self._owned = True
 
+            if stop_event is not None and stop_event.is_set():
+                self._shutdown_locked()
+                raise BackendError("Qwen 服務啟動已由使用者停止")
+
             timeout = _cfg_int(cfg.get("qwen_start_timeout"), 180, 5, 900)
             deadline = time.time() + timeout
             while time.time() < deadline:
+                if stop_event is not None and stop_event.is_set():
+                    self._shutdown_locked()
+                    raise BackendError("Qwen 服務啟動已由使用者停止")
                 if _qwen_health(base_url):
+                    self._set_concurrency_locked(
+                        request_concurrency, verified=True,
+                        source="ccb-owned", flavor=flavor,
+                        native_cap=request_concurrency)
                     return base_url, True
                 if self.proc.poll() is not None:
                     detail = self._log_tail()
                     self._shutdown_locked()
                     raise BackendError("mlx_lm server 啟動失敗" +
                                        (f"：{detail}" if detail else ""))
-                time.sleep(0.25)
+                if stop_event is None:
+                    time.sleep(0.25)
+                else:
+                    stop_event.wait(0.25)
 
             detail = self._log_tail()
             self._shutdown_locked()
@@ -683,6 +808,9 @@ class _QwenServerManager:
         self._key = None
         self._owned = False
         self._close_log()
+        self._set_concurrency_locked(
+            1, verified=False, source="unavailable", flavor=None,
+            native_cap=1)
 
     def shutdown(self) -> None:
         """關閉服務。這支會被 atexit 呼叫，所以必須擋下所有例外——
@@ -722,7 +850,16 @@ class _QwenServerManager:
                 rss = int((out.stdout or "0").strip() or 0) * 1024
             except (OSError, ValueError, subprocess.SubprocessError):
                 rss = 0
-        return {"running": alive, "pid": proc.pid if alive else None, "rss": rss}
+        with self._lock:
+            concurrency = {
+                "effective_request_concurrency": self._effective_request_concurrency,
+                "native_request_concurrency": self._native_request_concurrency,
+                "native_concurrency_verified": self._native_concurrency_verified,
+                "concurrency_source": self._concurrency_source,
+                "server_flavor": self._flavor,
+            }
+        return {"running": alive, "pid": proc.pid if alive else None, "rss": rss,
+                **concurrency, "worker_gate": worker_request_gate().snapshot()}
 
 
 _QWEN_MANAGER = _QwenServerManager()
@@ -762,20 +899,34 @@ class QwenBackend:
     name = "qwen"
 
     def __init__(self):
-        self._stopped = False
-        self._client: MlxClient | None = None
-        self._lock = threading.Lock()
+        self._clients = ClientRegistry()
+
+    @property
+    def client_registry(self) -> ClientRegistry:
+        """Registry shared by the parent request and future writable workers."""
+        return self._clients
 
     def stop(self) -> None:
-        """中斷目前串流；保留已載入的模型服務供下一回合使用。"""
-        with self._lock:
-            self._stopped = True
-            client = self._client
-        if client is not None:
-            client.close()
+        """中斷 parent/worker 串流並清理 worker；保留已載入模型服務。"""
+        self._clients.stop()
 
     def run(self, prompt: str, model: str | None, session_id: str | None,
             cwd, options: dict, on_event) -> dict:
+        cfg = options.get("qwen") or {}
+        self._clients.set_join_timeout(cfg.get("qwen_worker_stop_join_timeout", 5))
+        if not self._clients.begin_turn():
+            if self._clients.stopped:
+                return _fail("已由使用者停止")
+            return _fail("上一個 Qwen 回合仍在執行或清理中，請稍後再試")
+        try:
+            return self._run_started_turn(
+                prompt, model, session_id, cwd, options, on_event)
+        finally:
+            self._clients.end_turn()
+
+    def _run_started_turn(self, prompt: str, model: str | None,
+                          session_id: str | None, cwd, options: dict,
+                          on_event) -> dict:
         cfg = options.get("qwen") or {}
         image_cfg = options.get("image") or {}
         resume_requested = bool(cfg.get("resume_requested"))
@@ -797,7 +948,7 @@ class QwenBackend:
             activities.append(note)
             emit("activity", note)
 
-        if self._stopped:
+        if self._clients.stopped:
             return _fail("已由使用者停止")
 
         # ---------------------------------------------------- 工作區與工具
@@ -831,9 +982,15 @@ class QwenBackend:
         requested_web_tools = bool(explicit_tools and
                                    {"web_search", "read_webpage", "download_file"}
                                    & {str(name) for name in names})
+        writable_workers_on = bool(
+            tools_on
+            and _cfg_bool(cfg.get("qwen_writable_workers"), True)
+            and workspace.allows(NEED_WRITE)
+        )
         specs = (available_tools(workspace,
                                  [str(n) for n in names] if explicit_tools
-                                 else None)
+                                 else None,
+                                 include_writable_workers=writable_workers_on)
                  if tools_on else [])
         if not _cfg_bool(cfg.get("qwen_explore"), True):
             specs = [spec for spec in specs if spec.name != "explore"]
@@ -1022,37 +1179,76 @@ class QwenBackend:
         # ---------------------------------------------------- 跑迴圈
         # 所有 capability/runner/path preflight 都通過後才啟動 54 GB 服務；
         # 明知做不到的 Web/edit 任務不該先讓使用者等模型載入。
-        if self._stopped:
+        if self._clients.stopped:
             return _fail("已由使用者停止", activities=activities)
         try:
-            base_url, started = _QWEN_MANAGER.ensure(cfg)
+            base_url, started = _QWEN_MANAGER.ensure(
+                cfg, stop_event=self._clients.stop_event)
         except BackendError as exc:
+            if self._clients.stopped:
+                return _fail("已由使用者停止", activities=activities)
             return _fail(f"Qwen {exc}", activities=activities)
         if started:
             activity("MLX 服務已啟動；首次回覆正在載入 Qwen3.8-27B（約 54 GB）")
-        if self._stopped:
+        concurrency = _QWEN_MANAGER.concurrency_status()
+        if writable_workers_on:
+            cap = concurrency["effective_request_concurrency"]
+            native = "已驗證原生上限" if concurrency["native_concurrency_verified"] \
+                else "外部服務上限未驗證，保守降為 1"
+            activity(f"可寫入 worker request concurrency：effective={cap}（{native}）")
+        if self._clients.stopped:
             return _fail("已由使用者停止", activities=activities)
-        try:
-            client = MlxClient(
+        model_field = (
+            str(Path(str(cfg.get("qwen_model_path") or "")).expanduser())
+            if flavor == "mlx_vlm" else "default_model"
+        )
+
+        def make_client() -> MlxClient:
+            return MlxClient(
                 base_url, flavor=flavor,
                 # mlx_vlm 是拿 model 欄位去載模型的，要送真正的權重路徑
-                model=(str(Path(str(cfg.get("qwen_model_path") or "")).expanduser())
-                       if flavor == "mlx_vlm" else "default_model"))
+                model=model_field)
+
+        worker_runtime = None
+        if writable_workers_on:
+            worker_limits = WorkerLimits(
+                max_workers=_cfg_int(
+                    cfg.get("qwen_worker_max_workers"), 2, 1, 2),
+                patch_max_bytes=_cfg_int(
+                    cfg.get("qwen_worker_patch_chars"), 200_000,
+                    1_024, 1_048_576),
+                result_max_bytes=_cfg_int(
+                    cfg.get("qwen_worker_result_chars"), 300_000,
+                    1_024, 1_048_576),
+            )
+            worker_timeout = _cfg_int(
+                cfg.get("qwen_worker_timeout"), 900, 10, 3600)
+            worker_runtime = QwenWorkerRuntime(
+                workspace.root, client_factory=make_client,
+                client_registry=self._clients, parent_config=loop_config,
+                emit=emit, worker_limits=worker_limits,
+                worker_timeout=worker_timeout)
+            loop_config.worker_launcher = worker_runtime.launch
+            loop_config.worker_merger = worker_runtime.merge
+
+        try:
+            client = make_client()
         except ClientError as exc:
             return _fail(f"Qwen {exc}", activities=activities)
-        with self._lock:
-            if self._stopped:
-                return _fail("已由使用者停止", activities=activities)
-            self._client = client
+        client_token = self._clients.register_client(client, role="parent")
+        if client_token is None:
+            return _fail("已由使用者停止", activities=activities)
 
         try:
             outcome = run_agent_loop(client, workspace, messages, specs,
-                                     loop_config, emit, lambda: self._stopped)
+                                     loop_config, emit,
+                                     lambda: self._clients.stopped)
         except ClientError as exc:
             return _fail(f"Qwen {exc}", activities=activities)
         finally:
-            with self._lock:
-                self._client = None
+            self._clients.unregister_client(client_token)
+            if worker_runtime is not None:
+                worker_runtime.invalidate()
 
         merged = activities + outcome.activities
         if outcome.finish_reason == "length":
@@ -1066,7 +1262,7 @@ class QwenBackend:
             merged.append(note)
             emit("activity", note)
 
-        if self._stopped:
+        if self._clients.stopped:
             return _fail("已由使用者停止", text=outcome.text, activities=merged,
                          completion=outcome.completion)
         if not outcome.ok:

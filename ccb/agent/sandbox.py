@@ -94,7 +94,9 @@ class Workspace:
                  allow_network: bool = False,
                  allow_web: bool = False,
                  extra_denylist: list[str] | None = None,
-                 extra_roots: list | None = None):
+                 extra_roots: list | None = None,
+                 write_scopes: list | tuple | None = None,
+                 deny_git_admin: bool = False):
         self.root = Path(root).expanduser().resolve()
         # 額外的**唯讀**根目錄（/scope 加的）。刻意只放寬讀取：
         # 使用者想問「另一個資料夾裡那份文件在說什麼」是很常見的需求，
@@ -110,6 +112,48 @@ class Workspace:
         self.permission = (permission if permission in PERMISSION_LEVELS
                            else DEFAULT_PERMISSION)
         self.level = PERMISSION_LEVELS[self.permission]
+        self.deny_git_admin = bool(deny_git_admin)
+        # Writable workers may inspect the detached repository, but their writes
+        # must remain inside the assignment selected by the parent.  Keep this
+        # check in Workspace.resolve(for_write=True), below every file-writing
+        # handler, instead of relying on the advertised tool schema.
+        #
+        # Existing directories and values ending in "/" are directory prefixes;
+        # every other value is an exact path.  This lets a parent distinguish a
+        # new file ("pkg/new.py") from a new directory scope ("pkg/generated/").
+        self.write_scopes: tuple[tuple[Path, bool], ...] | None = None
+        if write_scopes is not None:
+            parsed_scopes: list[tuple[Path, bool]] = []
+            for item in write_scopes:
+                raw = str(item or "").strip()
+                if not raw or "\x00" in raw:
+                    raise ValueError("worker write scope 不可為空或含有非法字元")
+                candidate = Path(raw).expanduser()
+                if not candidate.is_absolute():
+                    candidate = self.root / candidate
+                if self.deny_git_admin and self._is_git_control_path(candidate):
+                    raise ValueError("worker write scope 不可指向 Git control paths")
+                try:
+                    resolved = candidate.resolve()
+                except (OSError, RuntimeError) as exc:
+                    raise ValueError(f"無法解析 worker write scope {raw}：{exc}") from exc
+                if self.deny_git_admin:
+                    try:
+                        canonical = resolved.relative_to(self.root)
+                    except ValueError:
+                        canonical = resolved
+                    if self._is_git_control_path(canonical):
+                        raise ValueError(
+                            "worker write scope 不可透過別名指向 Git control paths")
+                if not self._within(resolved, self.root):
+                    raise ValueError(f"worker write scope {raw} 不在工作區內")
+                is_prefix = raw.endswith(("/", "\\")) or resolved.is_dir()
+                entry = (resolved, is_prefix)
+                if entry not in parsed_scopes:
+                    parsed_scopes.append(entry)
+            if not parsed_scopes:
+                raise ValueError("worker write scopes 不可為空")
+            self.write_scopes = tuple(parsed_scopes)
         self.allow_network = bool(allow_network)
         # 原生、受控 HTTPS GET 的獨立 capability。不能用 allow_network 代替：
         # 後者會同時放行 curl / remote Git / package install，權力大得多。
@@ -139,6 +183,11 @@ class Workspace:
     def _within(self, path: Path, base: Path) -> bool:
         return path == base or base in path.parents
 
+    @staticmethod
+    def _is_git_control_path(path: Path) -> bool:
+        return any(part.casefold() in {".git", ".gitattributes", ".gitignore"}
+                   for part in path.parts)
+
     def resolve(self, raw: str, *, must_exist: bool = False,
                 must_be_file: bool = False, for_write: bool = False) -> Path:
         """把工具參數裡的路徑轉成安全的絕對路徑。
@@ -155,10 +204,28 @@ class Workspace:
         candidate = Path(text).expanduser()
         if not candidate.is_absolute():
             candidate = self.root / candidate
+        if self.deny_git_admin:
+            try:
+                lexical = candidate.relative_to(self.root)
+            except ValueError:
+                lexical = candidate
+            if self._is_git_control_path(lexical):
+                raise ToolError(
+                    "隔離 worker 不可讀寫 Git control paths；"
+                    "請使用 git_status / git_diff 的受控檢視。")
         try:
             resolved = candidate.resolve()
         except (OSError, RuntimeError) as exc:   # RuntimeError：symlink 迴圈
             raise ToolError(f"無法解析路徑 {text}：{exc}") from exc
+        if self.deny_git_admin:
+            try:
+                canonical = resolved.relative_to(self.root)
+            except ValueError:
+                canonical = resolved
+            if self._is_git_control_path(canonical):
+                raise ToolError(
+                    "隔離 worker 不可透過別名讀寫 Git control paths；"
+                    "請使用 git_status / git_diff 的受控檢視。")
 
         if self.level < PERMISSION_LEVELS["full-access"]:
             allowed = self._within(resolved, self.root)
@@ -176,6 +243,20 @@ class Workspace:
                        else f"請告訴使用者可以用 `/scope {resolved.parent}` "
                             f"把它加進唯讀範圍，或用 `/qperm full-access` 解除限制。")
                 raise ToolError(f"路徑 {text} 不在允許的範圍內{detail}。{how}")
+
+        if for_write and self.write_scopes is not None:
+            allowed = any(
+                resolved == scope or (is_prefix and self._within(resolved, scope))
+                for scope, is_prefix in self.write_scopes
+            )
+            if not allowed:
+                shown = "、".join(
+                    self.display(scope) + ("/" if is_prefix else "")
+                    for scope, is_prefix in self.write_scopes
+                )
+                raise ToolError(
+                    f"worker 寫入路徑 {self.display(resolved)} 超出指派範圍"
+                    f"（允許：{shown}）。請由 parent 串行處理跨範圍變更。")
 
         if must_exist and not resolved.exists():
             raise ToolError(f"找不到 {self.display(resolved)}。")

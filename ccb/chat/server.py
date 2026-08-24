@@ -101,7 +101,8 @@ class ChatServer:
         "codex_sandbox": ("read-only", "workspace-write", "danger-full-access"),
         "qwen_reasoning_effort": ("low", "medium", "xhigh"),
     }
-    _BOOLS = ("qwen_tools", "qwen_allow_network", "qwen_web_access",
+    _BOOLS = ("qwen_tools", "qwen_writable_workers",
+              "qwen_allow_network", "qwen_web_access",
               "qwen_project_memory",
               "qwen_enable_thinking", "qwen_show_thinking", "auto_compact")
 
@@ -143,7 +144,9 @@ class ChatServer:
                     return False, f"{key} 只能是：{'、'.join(self._ENUMS[key])}"
                 clean[key] = value
             elif key in self._BOOLS:
-                clean[key] = bool(value)
+                if not isinstance(value, bool):
+                    return False, f"{key} 必須是 JSON boolean（true 或 false）"
+                clean[key] = value
             elif key == "qwen_max_iterations":
                 try:
                     clean[key] = max(1, min(40, int(value)))

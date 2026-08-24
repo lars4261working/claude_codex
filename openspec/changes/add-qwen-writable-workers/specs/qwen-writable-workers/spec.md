@@ -19,6 +19,10 @@ The system SHALL launch writable workers only for one or two explicit assignment
 - **WHEN** a delegation request describes more than two assignments
 - **THEN** the system rejects the request rather than truncating or queueing hidden workers
 
+#### Scenario: Scope contains a Git control file
+- **WHEN** any explicit or nested target component is `.gitattributes` or `.gitignore`
+- **THEN** the system rejects writable delegation or patch publication and instructs the parent to perform that work serially
+
 ### Requirement: Detached isolated worker execution
 The system SHALL create a separate ccb-owned detached temporary Git worktree at the recorded base for each worker. Every worker MUST use a fresh model client, a workspace rooted at only its temporary worktree, no extra roots, and no direct reference that can mutate the main worktree.
 
@@ -48,6 +52,14 @@ The system MUST use a hard-coded worker tool allowlist. Workers MUST NOT receive
 #### Scenario: Worker test passes
 - **WHEN** a worker runs a recognized test successfully in its temporary worktree
 - **THEN** the result is included in worker evidence but does not satisfy the parent task's post-merge test requirement
+
+#### Scenario: Isolated process sandbox is unavailable
+- **WHEN** a worker asks to run a non-Python runner, the platform is not macOS, or the Seatbelt runner is unavailable
+- **THEN** advisory `run_tests` fails closed without executing repository code
+
+#### Scenario: Worker emits an expensive regex or unbounded test output
+- **WHEN** a worker searches with regex metacharacters or its Python test writes excessive stdout/stderr
+- **THEN** search treats the pattern literally and test capture remains bounded while fully draining the child pipes
 
 ### Requirement: Structured worker result and canonical patch
 Each worker SHALL return a bounded structured result containing its identity, assignment, status, base commit and tree, scoped manifest hash, declared and changed paths, ordered evidence, error state, metrics, canonical UTF-8 unified patch, and patch SHA-256. The harness MUST generate the patch from Git state rather than trusting model prose.
@@ -93,6 +105,10 @@ After successful integration validation, the parent SHALL generate one combined 
 #### Scenario: Bundle is replayed
 - **WHEN** the parent attempts to merge a consumed, failed, foreign-turn, or unknown bundle identifier
 - **THEN** the system rejects it without reading or applying stale patch data
+
+#### Scenario: Stop arrives during shadow integration
+- **WHEN** the shared stop signal is set after bundle consumption but before the main publication linearization point
+- **THEN** integration stops, the bundle remains consumed, and the main worktree remains byte-for-byte unchanged
 
 ### Requirement: Parent-only post-merge verification
 Worker mutations MUST NOT satisfy the parent completion contract. After a successful merge, only a parent `run_tests` result produced against the merged main worktree MAY satisfy required code verification, subject to the existing explicit test opt-out policy.

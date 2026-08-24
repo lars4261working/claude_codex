@@ -27,7 +27,7 @@ from .client import (ClientError, MlxClient, StreamResult, ToolCall,
                      content_text)
 from .sandbox import Workspace
 from .tools import (ToolContext, ToolSpec, available_tools, execute,
-                    openai_schema, render_todos)
+                    openai_schema, render_todos, WRITABLE_WORKER_TOOLS)
 
 # 一輪裡最多接受幾個工具呼叫（Qwen3 偶爾會一口氣噴一串，全跑完會失控）
 MAX_CALLS_PER_ITERATION = 4
@@ -144,6 +144,19 @@ class LoopConfig:
     # Conversation 提供的原子 checkpoint callback 與本回合明確要求恢復的資料。
     checkpoint: object = None
     resume_checkpoint: dict | None = None
+    # Parent-only adapters supplied after the backend has established the MLX
+    # endpoint and worker lifecycle registry.  launcher(args) returns
+    # (opaque_bundle, bounded_summary); merger(bundle) returns only after atomic
+    # publication in the parent worktree.
+    worker_launcher: object = None
+    worker_merger: object = None
+    # Nested writable workers receive a fresh context and reduced hard allowlist;
+    # they must not inherit parent callbacks, checkpoint state or recursive tools.
+    worker_mode: bool = False
+    # Worker orchestration supplies an explicit mutation-only contract.  Its
+    # isolated run_tests evidence is useful diagnostics but never a prerequisite
+    # (or substitute) for the later parent-side verification.
+    contract_override: completion.CompletionContract | None = None
 
 
 @dataclass
@@ -160,6 +173,12 @@ class LoopResult:
     messages: list[dict] = field(default_factory=list)
     phase: str = completion.TaskPhase.FINAL.value
     completion: dict = field(default_factory=dict)
+    todos: list[dict] = field(default_factory=list)
+    todos_complete: bool = True
+    # A copy of this loop's ordered trusted journal.  Worker coordinators convert
+    # it to structured WorkerEvidence; they must never infer evidence from prose
+    # or append a nested journal to the parent ToolContext.
+    events: list[completion.ToolEvent] = field(default_factory=list)
 
 
 def _args_key(call: ToolCall) -> str:
@@ -202,6 +221,21 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                    messages: list[dict], specs: list[ToolSpec],
                    config: LoopConfig, emit, is_stopped) -> LoopResult:
     """跑完一個回合。emit(kind, payload)：kind = delta / activity。"""
+    if config.worker_mode:
+        # Defense in depth: a worker caller cannot widen its schema or smuggle
+        # mutable parent state through a permissive LoopConfig.
+        specs = [spec for spec in specs if spec.name in WRITABLE_WORKER_TOOLS]
+        config = dataclasses.replace(
+            config,
+            allow_explore=False,
+            image_config={},
+            ask=None,
+            free_memory=None,
+            checkpoint=None,
+            resume_checkpoint=None,
+            worker_launcher=None,
+            worker_merger=None,
+        )
     # 有工具卻只給一輪 = 第一輪就是「最後一輪」，工具全程關閉、模型一次都碰不到。
     # 這幾乎一定是設定被夾壞了（舊版 ccb 的 `_cfg_int` 下限是 1，會把「0 = 不限」
     # 夾成 1），而症狀非常糟：模型**宣稱自己做了事，其實什麼都沒做**。
@@ -217,8 +251,10 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
     restored = checkpoint_mod.restore_checkpoint(config.resume_checkpoint)
     question = restored.question if restored else current_question
     source_images = _latest_message_images(messages)
-    contract = (restored.contract if restored else completion.infer_contract(
-        question, (spec.name for spec in specs), has_images=bool(source_images)))
+    contract = (restored.contract if restored else config.contract_override
+                or completion.infer_contract(
+                    question, (spec.name for spec in specs),
+                    has_images=bool(source_images)))
     if restored and result.messages:
         # checkpoint 是 harness 自己驗過的 trusted state，放進 system 而不是偽造
         # user/tool 訊息；也不修改呼叫端傳入的原始 messages dict。
@@ -231,7 +267,13 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                       result_max_chars=config.result_max_chars,
                       should_stop=is_stopped,
                       todos=[dict(item) for item in restored.todos] if restored else [],
-                      events=list(restored.events) if restored else [])
+                      events=list(restored.events) if restored else [],
+                      allowed_tools=frozenset(spec.name for spec in specs),
+                      worker_launcher=(config.worker_launcher
+                                       if callable(config.worker_launcher) else None),
+                      worker_merger=(config.worker_merger
+                                     if callable(config.worker_merger) else None),
+                      worker_mode=bool(config.worker_mode))
     deadline = time.time() + config.turn_timeout
     explore_calls = 0
     ask_calls = 0
@@ -674,7 +716,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                 only_tests = set(unmet) == {"tests"}
                 mutation_seq = max((event.sequence for event in ctx.events
                                     if event.ok and event.tool in
-                                    ("write_file", "edit_file", "apply_patch")
+                                    completion.MUTATION_TOOLS
                                     and event.changed is not False), default=0)
                 failed_test = any(
                     event.tool in ("run_tests", "run_bash")
@@ -703,7 +745,9 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                             f"錯誤：你正要結束，但完成契約尚未滿足。"
                             f"目前階段是 {phase}；尚缺：{'；'.join(labels)}。\n"
                             "請立刻執行缺少的動作：修改請用 apply_patch/edit_file/"
-                            "write_file；測試優先用 run_tests 並確認退出碼是 0；"
+                            "write_file；已建立 worker bundle 時要用 "
+                            "merge_worker_patches 真正發布；測試優先用 "
+                            "run_tests 並確認退出碼是 0；"
                             "圖片任務請真的呼叫 "
                             "generate_image；網頁研究要先 web_search 再用 "
                             "read_webpage 讀真實來源；下載要用 download_file 並確認"
@@ -873,6 +917,21 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         tail, truncated = added, more.finish_reason == "length"
         result.finish_reason = more.finish_reason
         settle()
+
+    result.events = list(ctx.events)
+    result.todos = [dict(item) for item in ctx.todos]
+    result.todos_complete = all(
+        item.get("status") == "completed" for item in result.todos
+    )
+    if config.worker_mode and not result.todos_complete:
+        false_success_detected = false_success_detected or claims_action(result.text)
+        result.ok = False
+        unfinished = sum(1 for item in result.todos
+                         if item.get("status") != "completed")
+        reason = f"worker 尚有 {unfinished} 個 todo 未完成"
+        result.error = reason if not result.error else result.error + "；" + reason
+        result.text = ("這個 worker 沒有完成指派工作："
+                       f"尚有 {unfinished} 個 todo 未完成。")
 
     # 部分支線（連續工具錯誤熔斷、最後一輪仍吐工具語法、牆鐘硬停）會直接
     # 跳到純文字收尾；無論從哪條路離開，都必須再用同一份效果日誌查一次。

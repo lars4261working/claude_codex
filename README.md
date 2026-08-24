@@ -38,13 +38,23 @@ shell 網路後，搜尋詞／公開網頁或網路指令才會離開這台機�
   （工具層開啟後一回合會呼叫模型多次，這不是整回合輸出上限）。
   **寫最終答案的那幾次呼叫另有預算**（`qwen_final_max_tokens`，預設 8192，
   且一律不思考）；真的還是寫不完會自動接續，不會把半句話丟給你。
-- **Qwen 工具層**：Qwen 不只是本機聊天，而是**有工具的本機代理**——註冊
-  18 個檔案、patch、Git、測試、shell、規劃、探索、圖片與 Web 工具；其中
+- **Qwen 工具層**：Qwen 不只是本機聊天，而是**有工具的本機代理**——18 個
+  一般工具加 2 個 feature-gated parent worker 工具，涵蓋檔案、patch、Git、
+  測試、shell、規劃、探索、圖片與 Web；其中
   3 個受控 Web 工具預設關閉。它依 chat / read / coding / image / web 任務只注入
   必要工具；意圖不明才保守使用目前獲准的完整集合。它能實際
   讀寫專案檔案、套用 patch、解析測試結果及生圖。要看很多檔案才答得出來的問題
   可以派 `explore` 唯讀子代理去查，回到上下文的只有一段筆記，主對話不會被
   檔案原文塞爆。
+- **Qwen 可寫 worker**：乾淨且有有效 `HEAD` 的 Git 專案，可把一或兩項
+  **確定互不相依、路徑不重疊**的修改交給隔離 worker。每個 worker 在同一 base
+  的 detached 暫存 worktree 內工作，只交回有界文字 patch；主代理檢查 base、
+  scope、hash 與 patch 結構後，才以一次 parent merge 發布，並在主 worktree
+  重新跑測試。bundle 只活在當回合、不可續跑或重播；`/stop` 會一併關閉所有
+  worker client。最多兩個請求不代表保證兩倍快，外部 MLX 服務若無法驗證原生
+  併發限制會保守降成一次一個。worker 的搜尋是 literal-only；測試只在 macOS
+  上以 Seatbelt 執行辨識出的 Python unittest／pytest，其他平台或 sandbox
+  不可用時 fail closed。
 - **Qwen 任務續跑**：需要改檔、測試或改圖的回合會在起始與每個工具邊界保存
   最小化 checkpoint；按 `/stop`、逾時或服務中斷後可用 `/continue` 接著完成。
   checkpoint 只保留完成契約、順序化效果與待辦，不保存思考、原始工具輸出或
@@ -239,7 +249,7 @@ ccb sync --recent        # 重新匯入最近一個 session
 | `qwen_extra_roots` | `[]` | 額外的**唯讀**根目錄，允許在專案外讀取（寫入仍只能在專案內）；也可在對話中用 `/scope <目錄>` 臨時加，差別是 `/scope` 只在本次工作階段生效 |
 | `qwen_allow_network` | `false` | 預設離線；開啟後 `curl` / `git clone` / `pip install` 等網路指令才會放行 |
 | `qwen_web_access` | `false` | 獨立開啟受控的公開 HTTPS 搜尋、讀頁與下載；不會放行 shell 網路。搜尋 provider 為 best-effort DuckDuckGo HTML |
-| `qwen_tool_names` | `[]` | 只開放清單內的工具；空清單＝權限與 capability 允許的工具（registry 共 18 個） |
+| `qwen_tool_names` | `[]` | 只開放清單內的工具；空清單＝權限與 capability 允許的工具（18 個一般工具；另有 2 個 feature-gated parent worker 工具） |
 | `qwen_bash_denylist` | `[]` | 專案自訂的指令黑名單（正規表示式），疊加在內建規則之上 |
 | `qwen_project_memory` | `true` | 是否把專案根的 `CLAUDE.md` / `AGENTS.md` / `QWEN.md` 載入系統提示詞 |
 | `qwen_max_iterations` | `20` | 一個回合最多幾輪「模型→工具→模型」；最後一輪會關閉工具，逼模型給出最終回答 |
@@ -247,6 +257,13 @@ ccb sync --recent        # 重新匯入最近一個 session
 | `qwen_tool_output_chars` | `20000` | 單次工具結果回給模型的字元上限（超過取頭尾） |
 | `qwen_tool_budget_chars` | `120000` | 一個回合所有工具結果加總的字元預算，用完就強制收尾 |
 | `qwen_bash_timeout` | `120` | `run_bash` 的預設逾時秒數（模型可在參數裡調低，上限 600） |
+| `qwen_writable_workers` | `true` | 是否開放 parent-only 的隔離可寫 worker；不符合乾淨 Git／獨立 scope 條件時仍會拒絕 |
+| `qwen_worker_max_workers` | `2` | 一個 bundle 最多幾個 assignment；程式硬上限永遠是 2 |
+| `qwen_worker_patch_chars` | `200000` | 每個 canonical worker patch 的 UTF-8 byte 硬上限（沿用既有 `*_chars` 設定命名）；超過直接失敗，不截斷 |
+| `qwen_worker_result_chars` | `300000` | 結構化 worker result 的 UTF-8 byte 硬上限；超過直接失敗 |
+| `qwen_worker_timeout` | `900` | 每個 worker 的牆鐘上限（秒） |
+| `qwen_worker_request_concurrency` | `2` | worker model request 上限，會夾在 1–2；外部服務未驗證時有效值降為 1 |
+| `qwen_worker_stop_join_timeout` | `5` | `/stop` 等待每個 worker thread 結束的上限（秒）；逾時後仍會關閉 client 並清理已記錄 worktree |
 
 > 這些設定只影響 Qwen；Claude/Codex 的權限另由 `claude_permission` /
 > `codex_sandbox` 控制（見上方指令一覽）。設計理由（為什麼是硬邊界/軟邊界、
@@ -349,7 +366,7 @@ claude_codex/
 python3 tests/run_all.py
 ```
 
-目前共 185 個測試，全數通過。自動測試**完全不呼叫真實模型、不碰你的真實資料**：
+目前自動探索共 839 個測試，全數通過。自動測試**完全不呼叫真實模型、不碰你的真實資料**：
 後端用假 CLI / 假 MLX SSE server（可模擬慢速串流、大量 stderr、非零退出、
 resume 失敗、暫時性連線錯誤、SIGTERM 忽略等），來源目錄一律指向暫存目錄。
 涵蓋交接水位線、HTTP/SSE、busy 單工、輪替、損壞檔容錯、指令組裝、停止與

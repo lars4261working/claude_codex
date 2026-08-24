@@ -1,6 +1,7 @@
 """server.py API 測試：用假後端跑真 HTTP 伺服器（不呼叫任何真實模型）。"""
 
 import json
+import re
 import shutil
 import socket
 import subprocess
@@ -301,6 +302,86 @@ function alert(message) { alerts.push(message); }
         self.assertEqual(output["alerts"], [])
         self.assertEqual(output["value"], "")
         self.assertEqual(output["height"], "auto")
+
+
+@unittest.skipUnless(shutil.which("node"), "需要 Node.js 執行設定面板前端回歸")
+class FrontendSettingsTest(unittest.TestCase):
+    """直接執行 index.html 的真實設定 renderer 與 onchange 綁定。"""
+
+    @classmethod
+    def setUpClass(cls):
+        html = (Path(server_mod.__file__).parent / "static" / "index.html").read_text(
+            encoding="utf-8")
+        start = html.index("const BIAS_NOTE =")
+        end = html.index("\nsetBackend(backend);", start)
+        cls.settings_source = html[start:end]
+        cls.element_ids = sorted(set(re.findall(r'id="([^"]+)"', html)))
+
+    @staticmethod
+    def run_node(script):
+        result = subprocess.run(
+            [shutil.which("node"), "-e", script], check=True,
+            capture_output=True, text=True, timeout=5)
+        return json.loads(result.stdout)
+
+    def test_writable_worker_toggle_renders_and_posts_boolean_patch(self):
+        prelude = f"""
+class Element {{
+  constructor(id) {{
+    this.id = id; this.value = ""; this.innerHTML = "";
+    this.textContent = ""; this.disabled = false; this.style = {{}};
+    this.classList = {{
+      contains: () => false, add: () => {{}}, remove: () => {{}},
+    }};
+  }}
+}}
+const knownIds = new Set({json.dumps(self.element_ids)});
+const elements = new Map();
+function $(id) {{
+  if (!knownIds.has(id)) throw new Error(`missing HTML element: ${{id}}`);
+  if (!elements.has(id)) elements.set(id, new Element(id));
+  return elements.get(id);
+}}
+const document = {{ addEventListener: () => {{}} }};
+function esc(value) {{
+  return String(value == null ? "" : value)
+    .replaceAll("&", "&amp;").replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}}
+const apiCalls = [];
+async function api(path, body) {{
+  apiCalls.push({{ path, body }});
+  return {{ ok: true, message: "saved" }};
+}}
+"""
+        exercise = r"""
+(async () => {
+  const settings = {
+    profiles: [], routes: {}, route_bias: "balanced",
+    qwen_writable_workers: true,
+  };
+  renderSettings(settings);
+  const worker = $("setWorkers");
+  const initialOn = worker.value;
+
+  renderSettings({ ...settings, qwen_writable_workers: false });
+  const initialOff = worker.value;
+
+  worker.value = "on";
+  await worker.onchange({ target: worker });
+  worker.value = "off";
+  await worker.onchange({ target: worker });
+
+  process.stdout.write(JSON.stringify({ initialOn, initialOff, apiCalls }));
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        output = self.run_node(prelude + self.settings_source + exercise)
+        self.assertEqual(output["initialOn"], "on")
+        self.assertEqual(output["initialOff"], "off")
+        self.assertEqual(output["apiCalls"], [
+            {"path": "/api/settings", "body": {"qwen_writable_workers": True}},
+            {"path": "/api/settings", "body": {"qwen_writable_workers": False}},
+        ])
 
 
 class ServerTest(unittest.TestCase):
@@ -698,6 +779,8 @@ class SettingsApiTest(unittest.TestCase):
         self.assertIn("routes", data)
         self.assertIn("qwen_web_access", data)
         self.assertFalse(data["qwen_web_access"])
+        self.assertIn("qwen_writable_workers", data)
+        self.assertTrue(data["qwen_writable_workers"])
         names = [p["name"] for p in data["profiles"]]
         self.assertIn("簡潔", names, "內建範例要出現在可選清單裡")
         self.assertTrue(all(p["builtin"] for p in data["profiles"]))
@@ -714,6 +797,16 @@ class SettingsApiTest(unittest.TestCase):
         settings = res["settings"]
         self.assertTrue(settings["qwen_web_access"])
         self.assertFalse(settings["qwen_allow_network"])
+
+    def test_writable_worker_toggle_false_persists_and_wrong_type_is_rejected(self):
+        res = self.post({"qwen_writable_workers": False})
+        self.assertTrue(res.get("ok"), res)
+        self.assertFalse(res["settings"]["qwen_writable_workers"])
+        self.assertFalse(api(self.base, "/api/settings")["qwen_writable_workers"])
+
+        rejected = self.post({"qwen_writable_workers": "false"})
+        self.assertIn("JSON boolean", rejected.get("error", ""))
+        self.assertFalse(api(self.base, "/api/settings")["qwen_writable_workers"])
 
     def test_prompt_profile_writes_memory_files(self):
         res = self.post({"prompt_profile": "嚴謹"})

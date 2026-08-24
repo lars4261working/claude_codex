@@ -400,6 +400,20 @@ engine.run_turn
                      └─► tools.execute()（經 Workspace 沙箱檢查）── 當回合工具包之一
 ```
 
+可寫 delegation 仍由同一個 parent loop 控制，但不共用它的 worktree、client、
+訊息或 event journal：
+
+```text
+parent run_writable_workers
+   ├─ clean Git / HEAD / tree / scope manifest admission
+   ├─ worker 1: fresh client + detached worktree + reduced tools ─┐
+   └─ worker 2: fresh client + detached worktree + reduced tools ─┴─ bounded patches
+parent merge_worker_patches
+   └─ revalidate → shadow integration worktree → combined patch → apply once to main
+parent run_tests
+   └─ 唯一可滿足 post-merge verification 的測試證據
+```
+
 ### 為什麼 Qwen 走 build_messages() 而不是 build_prompt()
 
 Claude/Codex 有自己的原生 session（`claude -p --resume` / `codex exec
@@ -433,7 +447,8 @@ user 訊息。
   （`ccb/agent/prompt.py` 的 `build_status_bar()`）：理由與上面相同——
   插一則假的 user 訊息會被 chat template 當成新的清界線，破壞多步推理的
   連貫性。
-- **18 個靜態註冊工具、每回合只注入必要工具包**（`ccb/agent/tools.py`）：
+- **18 個一般工具加 2 個 feature-gated parent 工具、每回合只注入必要工具包**
+  （`ccb/agent/tools.py`）：
   教材（AI-Agent 精讀課 ch4 實驗 4-5）實測，工具一多，小模型的選擇準確率
   會明顯下降。因此 schema 維持靜態與位元組穩定，backend 再依 chat / read /
   coding / image / web 意圖挑子集；研究 Web pack 不含下載寫檔能力，只有明確
@@ -441,9 +456,27 @@ user 訊息。
   完整允許集合。這補上 patch、Git 與結構化測試能力，又避免每輪塞入全量工具。
 - **路徑邊界是硬邊界、指令黑名單是軟邊界**（`ccb/agent/sandbox.py`）：
   所有工具拿到的路徑都經 `Workspace.resolve()` 解 symlink 後比對是否仍
-  在專案根目錄底下；指令黑名單擋得住「模型手滑」，擋不住蓄意繞過（macOS
-  上的 `sandbox-exec` 已被 Apple 標為 deprecated，規則檔也難維護），所以
-  `full-access` 等於把 shell 交給模型，只該在你信任的專案裡開。
+  在專案根目錄底下；parent 的 generic `run_bash` 指令黑名單擋得住「模型手滑」，
+  擋不住蓄意繞過，所以 `full-access` 等於把 shell 交給模型，只該在你信任的
+  專案裡開。這不等同 worker 測試：worker 沒有 generic shell，且只在 macOS
+  透過 Seatbelt 執行辨識出的 Python runner；sandbox 不存在時 fail closed。
+- **可寫 worker 的權力小於 parent**（`ccb/agent/workers.py`）：只有乾淨 Git
+  checkout 可進入；每個 assignment 固定 base、獨立 detached worktree 與 normalized
+  scope；`.git`、`.gitattributes`、`.gitignore` 與 `.ai-shared` 都是 protected，
+  Git control files 僅能由 parent 串行處理。worker schema 與 execute gate 共同排除
+  generic shell、Web、圖片、問答、explore 與遞迴 delegation；寫入 handler 另做
+  scope enforcement。搜尋是 literal-only，測試 process 的檔案、網路、exec/fork
+  權限受 Seatbelt 限制，pipe 則全程排空到有界 head/tail buffer。worker edit/test
+  event 不會匯入 parent，只有 single-use bundle 通過獨立 patch parser、shadow
+  integration 與最後 main preflight 後的 parent merge，才產生 mutation evidence。
+- **取消與併發是雙層界線**：backend 用 thread-safe registry 管 parent/worker
+  `MlxClient`、shared stop、thread 與 cleanup；`/stop` 先 snapshot 再於 lock 外
+  close/join/cleanup，client-creation race 會在送 request 前關閉。merge 在 main
+  publication 前檢查 stop；一旦進入原子 apply，則完成驗證或 rollback 後才返回，
+  不留下模糊的半套用狀態。process-wide gate
+  最多放行兩個 worker request；ccb 自啟的 mlx_lm 同時設定 prompt/decode cap=2，
+  mlx_vlm 設 max sequences=2。外部服務無法驗證原生 cap 時有效值降為 1。
+  這是安全上限，不是線性加速承諾。
 - **預設離線，Web 與 shell 網路分離**（`ccb/agent/sandbox.py`）：
   `qwen_web_access` 與 `qwen_allow_network` 預設都是 false。前者是可審計的
   `web_search` / `read_webpage` / `download_file` capability，同時在 schema

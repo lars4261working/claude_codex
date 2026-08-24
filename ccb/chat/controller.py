@@ -308,6 +308,7 @@ class TuiController:
         ("router_backend", "意圖分類器", ("claude", "qwen", "keyword")),
         ("qwen_tools", "Qwen 工具", (True, False)),
         ("qwen_dynamic_tools", "Qwen 動態工具包", (True, False)),
+        ("qwen_writable_workers", "Qwen 可寫 worker", (True, False)),
         ("qwen_permission", "Qwen 權限",
          ("workspace-write", "read-only", "full-access")),
         ("qwen_web_access", "Qwen 受控網頁", (False, True)),
@@ -336,6 +337,8 @@ class TuiController:
         ("qwen_web_access", False): "禁止（預設）",
         ("qwen_dynamic_tools", True): "開（依任務只給必要工具）",
         ("qwen_dynamic_tools", False): "關（每回合給全部允許工具）",
+        ("qwen_writable_workers", True): "開（乾淨 Git、最多 2 個）",
+        ("qwen_writable_workers", False): "關（由 parent 串行）",
         ("qwen_max_iterations", 20): "20 輪（預設）",
         ("qwen_max_iterations", 36): "36 輪",
         ("qwen_max_iterations", 0): "不限（由回合時限與工具額度收尾）",
@@ -807,11 +810,14 @@ class TuiController:
         workspace = Workspace(self.project.root, permission=self.qwen_permission,
                               allow_network=bool(cfg.get("qwen_allow_network")),
                               allow_web=bool(cfg.get("qwen_web_access")))
-        active = {spec.name for spec in available_tools(workspace)}
+        workers_on = bool(cfg.get("qwen_writable_workers", True))
+        active = {spec.name for spec in available_tools(
+            workspace, include_writable_workers=workers_on)}
         lines = [
             f"Qwen 工具層：{self.qwen_permission}　"
             f"Web{'允許' if cfg.get('qwen_web_access') else '禁止'}　"
             f"shell 網路{'允許' if cfg.get('qwen_allow_network') else '禁止'}　"
+            f"worker{'開' if workers_on else '關'}　"
             f"每回合最多 {cfg.get('qwen_max_iterations', 12)} 輪",
         ]
         for spec in TOOL_SPECS:

@@ -125,8 +125,41 @@ class QwenBackendTest(unittest.TestCase):
         self.assertFalse(result["ok"], "假模型沒有動工具，完成契約必須拒絕成功")
         names = self._tool_names(_FakeQwenHandler.requests[-1])
         self.assertTrue({"apply_patch", "git_diff", "run_tests"} <= names)
+        self.assertTrue({"run_writable_workers", "merge_worker_patches"} <= names)
         self.assertNotIn("generate_image", names)
         self.assertEqual(result["completion"]["tool_pack"], "coding")
+
+    def test_writable_worker_tools_are_feature_gated(self):
+        result = QwenBackend().run(
+            "請修正 app.py 的 bug 並跑測試", None, None, ".",
+            self._options(qwen_dynamic_tools=True,
+                          qwen_writable_workers=False), lambda *_: None)
+        self.assertFalse(result["ok"], "假模型未修改，完成契約應拒絕成功")
+        names = self._tool_names(_FakeQwenHandler.requests[-1])
+        self.assertFalse({"run_writable_workers", "merge_worker_patches"} & names)
+
+    def test_backend_injects_turn_local_worker_runtime_hooks(self):
+        from ccb.agent.loop import LoopResult
+
+        captured = {}
+
+        def fake_loop(client, workspace, messages, specs, config, emit, stopped):
+            captured["config"] = config
+            captured["tools"] = {spec.name for spec in specs}
+            return LoopResult(text="runtime ready", completion={
+                "task_completed": True, "tool_pack": "coding",
+            })
+
+        with mock.patch("ccb.chat.backends.run_agent_loop", side_effect=fake_loop):
+            result = QwenBackend().run(
+                "請修正 app.py", None, None, ".",
+                self._options(qwen_dynamic_tools=True,
+                              qwen_writable_workers=True), lambda *_: None)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertTrue(callable(captured["config"].worker_launcher))
+        self.assertTrue(callable(captured["config"].worker_merger))
+        self.assertTrue({"run_writable_workers", "merge_worker_patches"}
+                        <= captured["tools"])
 
     def test_dynamic_chat_pack_sends_no_tools(self):
         result = QwenBackend().run(

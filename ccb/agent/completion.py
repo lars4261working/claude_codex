@@ -76,6 +76,14 @@ class CompletionContract:
         return bool(self.required_effects)
 
 
+# Only tools that mutate the parent-visible workspace belong here.  Worker edit
+# and test events live in a nested context and must never be copied into the
+# parent journal; collecting a worker bundle is deliberately not a mutation.
+MUTATION_TOOLS = frozenset({
+    "write_file", "edit_file", "apply_patch", "merge_worker_patches",
+})
+
+
 _ACTION_PREFIX = r"(?:請|幫我|麻煩|直接|現在|開始|著手|替我|協助我|把|將)"
 _MUTATION_VERB = (
     r"(?:修復|修正|修好|改好|修改|改掉|更新|實作|實現|新增|建立|創建|"
@@ -257,8 +265,7 @@ def infer_contract(text: str, tool_names: Iterable[str], *,
 
     # 圖片編輯是獨立效果，不把它誤算成程式檔案 mutation。
     require_image = image_requested and "generate_image" in names and not read_only
-    require_mutation = mutation_requested and bool(
-        {"write_file", "edit_file", "apply_patch"} & names)
+    require_mutation = mutation_requested and bool(MUTATION_TOOLS & names)
     can_test = bool({"run_bash", "run_tests"} & names)
     # 原生 run_tests 可用時，修改程式本身就帶驗證義務；使用者可明確 opt out。
     require_tests = (tests_requested or
@@ -356,8 +363,7 @@ def satisfied_effects(contract: CompletionContract,
     items = list(events)
     satisfied: set[str] = set()
     mutation_events = [e for e in items
-                       if e.ok and e.tool in ("write_file", "edit_file",
-                                              "apply_patch")
+                       if e.ok and e.tool in MUTATION_TOOLS
                        and e.changed is not False]
     image_events = [e for e in items if e.ok and e.tool == "generate_image"
                     and e.artifact and _artifact_exists(e.artifact)]

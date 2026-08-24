@@ -124,7 +124,8 @@ def _classify_by_qwen(project: Project, routes: dict, message: str) -> str | Non
         return None
     options = {"qwen": {
         key: cfg.get(key) for key in (
-            "qwen_model_path", "qwen_python", "qwen_base_url",
+            "qwen_model_path", "qwen_python", "qwen_vlm_python",
+            "qwen_base_url", "qwen_server", "qwen_worker_request_concurrency",
             "qwen_enable_thinking", "qwen_temperature", "qwen_top_p", "qwen_top_k",
         )
     }}

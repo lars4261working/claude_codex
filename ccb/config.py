@@ -110,6 +110,18 @@ DEFAULTS = {
     "qwen_ask_timeout": 300,
     "qwen_explore": True,
     "qwen_explore_iterations": 6,
+    # 可寫入子代理（P2）：只接受乾淨 Git worktree，最多兩個互斥 scope，
+    # 每個 worker 在 ccb 建立的 detached worktree 裡工作，最後由 parent 驗證 patch。
+    # 這裡的數字仍會在執行層做 hard clamp；改 config 不能突破 max=2。
+    "qwen_writable_workers": True,
+    "qwen_worker_max_workers": 2,
+    "qwen_worker_patch_chars": 200000,
+    "qwen_worker_result_chars": 300000,
+    "qwen_worker_timeout": 900,
+    # ccb 排程器與 MLX server 兩層都限制 request concurrency。外部啟動、
+    # 無法證明原生 server cap 的服務會保守降成 effective=1。
+    "qwen_worker_request_concurrency": 2,
+    "qwen_worker_stop_join_timeout": 5,
     # 上下文超標要清掉較早的工具結果時，先叫模型把它們濃縮成一段筆記再清。
     # 關掉就退回「直接清掉」——比較快，但回合尾巴很可能手上已經沒有材料了。
     "qwen_compact_notes": True,

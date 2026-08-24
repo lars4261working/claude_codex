@@ -1,0 +1,133 @@
+{
+  "assertions": {
+    "actual_http_stream_peak_matches_effective_cap": true,
+    "all_patch_hashes_present": true,
+    "bundle_mergeable": true,
+    "expected_values_published": true,
+    "main_unchanged_before_merge": true,
+    "only_main_worktree_remains": true,
+    "parent_test_passed": true,
+    "registry_quiescent": true,
+    "result_paths_exact": true,
+    "single_use_replay_rejected": true,
+    "two_fresh_clients": true
+  },
+  "bundle": {
+    "base_commit": "45184b80ea2ea3a27fb9ec07a52d5643227fb6f2",
+    "base_tree": "e0455e970930534f4026f3db9bdabb0c36503690",
+    "merge_summary": "已原子合併 2 個路徑：a.txt、b.txt。\ncombined patch SHA-256=ca103bc49cf57aa3ca56ef70f9d05b9e0b2a69ffe73b0d225222c8238c38a496",
+    "replay_error": "worker bundle 已使用，不可合併或重播。",
+    "results": [
+      {
+        "assignment_id": "worker-1",
+        "changed_paths": [
+          "a.txt"
+        ],
+        "error": "",
+        "metrics": {
+          "elapsed_seconds": 48.403942416014615,
+          "input_tokens": 10309,
+          "model_rounds": 3,
+          "output_tokens": 106,
+          "tool_calls": 2
+        },
+        "patch_sha256": "5b1231efc98fb291cfb2aade68e214ca1041ee7a90f2e2764c31926819606a9c",
+        "status": "ready",
+        "worker_id": "YajWmzkUouAavDK5"
+      },
+      {
+        "assignment_id": "worker-2",
+        "changed_paths": [
+          "b.txt"
+        ],
+        "error": "",
+        "metrics": {
+          "elapsed_seconds": 22.891445124987513,
+          "input_tokens": 10317,
+          "model_rounds": 3,
+          "output_tokens": 106,
+          "tool_calls": 2
+        },
+        "patch_sha256": "b1f7b379dad7b2b054d366c277dd1a3775887860571cb37d9d4319d455f3fe84",
+        "status": "ready",
+        "worker_id": "WhYw4vkpGd5rqObU"
+      }
+    ],
+    "worktrees_after_launch": 1,
+    "worktrees_final": 1
+  },
+  "concurrency": {
+    "gate_after": {
+      "effective_cap": 1,
+      "hard_cap": 2,
+      "in_flight": 0,
+      "peak_in_flight": 1,
+      "total_acquired": 2
+    },
+    "gate_before": {
+      "effective_cap": 1,
+      "hard_cap": 2,
+      "in_flight": 0,
+      "peak_in_flight": 0,
+      "total_acquired": 0
+    },
+    "gate_total_delta": 2,
+    "http_streams": {
+      "active": 0,
+      "clients_created": 2,
+      "peak": 1,
+      "total": 6
+    }
+  },
+  "config": {
+    "base_url": "http://127.0.0.1:8766",
+    "max_tokens": 512,
+    "mode": "external-serial-fallback",
+    "model_path": "/Users/lars/Desktop/LLM類/LLM/Qwen3.8-27B",
+    "request_concurrency": 2,
+    "server_flavor": "mlx_vlm",
+    "thinking": false
+  },
+  "finished_at": "2026-08-24T18:49:06.271414+08:00",
+  "parent_test": {
+    "returncode": 0,
+    "stderr": ".\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n",
+    "stdout": ""
+  },
+  "schema_version": 1,
+  "server": {
+    "argv": [],
+    "endpoint_healthy": true,
+    "newly_started_and_owned": false,
+    "startup_seconds": 0.0020118329557590187,
+    "status": {
+      "concurrency_source": "external-unverified",
+      "effective_request_concurrency": 1,
+      "native_concurrency_verified": false,
+      "native_request_concurrency": 1,
+      "pid": null,
+      "rss": 0,
+      "running": false,
+      "server_flavor": "mlx_vlm",
+      "worker_gate": {
+        "effective_cap": 1,
+        "hard_cap": 2,
+        "in_flight": 0,
+        "peak_in_flight": 0,
+        "total_acquired": 0
+      }
+    }
+  },
+  "started_at": "2026-08-24T18:48:17.284221+08:00",
+  "status": "passed",
+  "timing_seconds": {
+    "launch": 48.56547362502897,
+    "merge": 0.29684487503254786,
+    "parent_test": 0.03484079201007262
+  },
+  "versions": {
+    "ccb": "not-installed-in-benchmark-python",
+    "mlx-vlm": "0.6.15",
+    "python": "3.14.6"
+  }
+}

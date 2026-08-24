@@ -5,6 +5,8 @@ __pycache__/
 # ccb 對自身 dogfooding 產生的執行期狀態（可用 ccb init / ccb hook 重建，不屬工具本體）
 .ai-shared/
 .claude/
+.codex/
+.qwen/
 
 # macOS
 .DS_Store

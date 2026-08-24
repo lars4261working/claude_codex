@@ -413,7 +413,8 @@ class SettingsOverlayTest(unittest.TestCase):
     def test_items_cover_every_adjustable_setting(self):
         keys = [i["key"] for i in self.ctl.settings_items()]
         for expected in ("prompt_profile", "route_bias", "router_backend",
-                         "qwen_tools", "qwen_permission", "qwen_web_access",
+                         "qwen_tools", "qwen_writable_workers",
+                         "qwen_permission", "qwen_web_access",
                          "qwen_allow_network",
                          "claude_permission", "codex_sandbox", "tui_mouse"):
             self.assertIn(expected, keys)
@@ -422,6 +423,7 @@ class SettingsOverlayTest(unittest.TestCase):
         shown = {i["key"]: i["shown"] for i in self.ctl.settings_items()}
         self.assertEqual(shown["prompt_profile"], "（無）")
         self.assertIn("照路由表", shown["route_bias"])
+        self.assertIn("最多 2 個", shown["qwen_writable_workers"])
         self.assertIn("點開思考", shown["tui_mouse"])
 
     def test_cycle_advances_and_persists(self):
@@ -434,6 +436,11 @@ class SettingsOverlayTest(unittest.TestCase):
         for _ in range(4):
             self.ctl.cycle_setting("route_bias")
         self.assertEqual(self.ctl.project.config["route_bias"], "balanced")
+
+    def test_cycle_writable_workers_persists_feature_gate(self):
+        self.assertTrue(self.ctl.project.config["qwen_writable_workers"])
+        self.ctl.cycle_setting("qwen_writable_workers")
+        self.assertFalse(self.ctl.project.config["qwen_writable_workers"])
 
     def test_cycle_updates_live_controller_state_too(self):
         """權限/沙箱/滑鼠是 controller 的即時狀態，不能只寫設定檔。"""

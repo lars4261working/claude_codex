@@ -53,7 +53,8 @@ def build_checkpoint(question: str, contract: CompletionContract,
     # Search queries and final URLs can contain tokens or private terms. Source registry is
     # process-local; continuation deliberately re-runs Web research instead of persisting it.
     persistable = [event for event in event_list
-                   if event.tool not in {"web_search", "read_webpage"}]
+                   if event.tool not in {"web_search", "read_webpage",
+                                         "run_writable_workers"}]
     safe_events = [_event_to_dict(event) for event in persistable[-MAX_EVENTS:]]
     safe_todos = []
     for item in list(todos)[:MAX_TODOS]:

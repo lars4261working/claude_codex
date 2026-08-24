@@ -46,7 +46,7 @@ Before creating workers, the parent verifies all of the following:
 - the workspace is a Git worktree with a valid `HEAD` commit;
 - `git status --porcelain=v1 --untracked-files=all` is empty;
 - there are one or two non-empty assignments;
-- every scope is a normalized repository-relative exact path or directory prefix with no glob, `..`, symlink escape, `.git`, or `.ai-shared` target;
+- every scope is a normalized repository-relative exact path or directory prefix with no glob, `..`, symlink escape, `.git`, `.gitattributes`, `.gitignore`, or `.ai-shared` component;
 - scopes are pairwise disjoint by equality and path containment;
 - the caller explicitly states that assignments are independent.
 
@@ -58,7 +58,9 @@ The harness can prove path independence but not semantic independence. Tasks tha
 
 For each accepted assignment, the parent creates a unique directory under a ccb-owned temporary root and runs `git worktree add --detach <path> <base-commit>`. A worker `Workspace` is rooted at that worktree, always uses `workspace-write`, has no extra roots, and has network disabled. Each worker receives a fresh `MlxClient`, fresh messages, fresh event journal, its assignment, exact scope, and base identity; it does not inherit the mutable parent message chain or client.
 
-The worker tool allowlist is fixed in code. It may contain scoped file reads/search, `write_file`, `edit_file`, safe `apply_patch`, read-only Git inspection, `run_tests`, and `todo`. It excludes `run_bash`, web/network tools, image tools, `ask_user`, `explore`, `run_writable_workers`, and `merge_worker_patches`. Every file-writing handler additionally checks the worker scope, so a guessed tool call or path cannot bypass schema filtering. `run_tests` may execute a recognized test runner inside the worker worktree; its evidence is advisory. Only a parent test after merge satisfies final verification.
+The worker tool allowlist is fixed in code. It may contain scoped file reads/search, `write_file`, `edit_file`, safe `apply_patch`, read-only Git inspection, `run_tests`, and `todo`. It excludes `run_bash`, web/network tools, image tools, `ask_user`, `explore`, `run_writable_workers`, and `merge_worker_patches`. Every file-writing handler additionally checks the worker scope, so a guessed tool call or path cannot bypass schema filtering. Worker `search_text` is literal-only so a model-controlled catastrophic regular expression cannot hold the parent process GIL past `/stop`. On macOS, `run_tests` accepts only Python unittest/pytest and runs the canonical interpreter under a Seatbelt profile that denies network, fork/exec, checkout writes, Git control-file reads, environment secrets, and reads outside the detached checkout plus the minimum interpreter/OS runtime roots. Other platforms or missing `sandbox-exec` fail closed. Test pipes are continuously drained into a bounded head/tail capture. Its evidence is advisory; only a parent test after merge satisfies final verification.
+
+Any path component named `.gitattributes` or `.gitignore` is parent-serial-only. The scope parser, worker workspace, canonical patch parser, and pre-status Git harness all reject changes to those files. This is an authority boundary rather than a convenience rule: `git status`, checkout, or diff may execute a newly selected clean/smudge/process filter, while changed ignore rules can hide worker-created untracked files. Existing tracked control files may remain in the base, but admission checks every tracked path (including the control files themselves) for an active filter before creating a detached worktree.
 
 Temporary worktrees are removed in `finally` on success, failure, and stop. Cleanup targets only the exact ccb-created path recorded by the bundle and is followed by safe worktree pruning; it never uses an unresolved broad path.
 
@@ -91,7 +93,7 @@ After a successful merge, the ordinary parent loop continues with the merged mai
 
 ### 7. Use an active-client registry and a two-request gate
 
-The Qwen backend owns a thread-safe registry containing the parent client and all fresh worker clients. Registration happens before a client request can start; deregistration happens in `finally`. `stop()` snapshots and closes every registered client, sets the shared stop event, joins bounded worker threads, and triggers worktree cleanup. A client created after stop observes the stop event and closes without issuing a request.
+The Qwen backend owns a thread-safe registry containing the parent client and all fresh worker clients. Registration happens before a client request can start; deregistration happens in `finally`. `stop()` snapshots and closes every registered client, sets the shared stop event, joins bounded worker threads, and triggers worktree cleanup. A client created after stop observes the stop event and closes without issuing a request. Parent merge polls the same stop signal throughout stage A and immediately before the single main-worktree publication linearization point; a stopped bundle is consumed. Once main apply has begun, validation or rollback finishes instead of abandoning a partial state.
 
 A process-wide semaphore limits worker model requests to two. The server manager also configures the supported MLX flavor's batching/request-concurrency limit to two and reports the effective value in status/activity data. If a server flavor cannot enforce safe concurrent requests, writable delegation fails closed or runs with an effective cap of one; it must never exceed two. This double gate protects both ccb-created and externally running local servers.
 
@@ -104,6 +106,8 @@ A process-wide semaphore limits worker model requests to two. The server manager
 - [Cancellation races with client creation or cleanup] → Use one stop event plus locked client/worktree registries and idempotent `finally` cleanup.
 - [Concurrent MLX requests increase memory pressure or are slower] → Hard-cap at two, expose timings, and make no linear-speedup claim.
 - [Patch output is too large for the tool channel] → Enforce a patch-size ceiling and fail the bundle rather than clipping merge material.
+- [Git control files execute filters or hide changes] → Keep `.gitattributes` and `.gitignore` parent-serial-only, validate them before the first status/diff, scrub inherited `GIT_*`, and reject ignored worker-created files instead of force-adding them.
+- [Worker test code escapes or floods output] → Use a macOS Seatbelt Python-only runner, sanitized environment, process-group cancellation, and bounded pipe capture; fail closed where this OS sandbox is unavailable.
 - [Worker tests pass separately but merged behavior fails] → Treat worker tests as advisory and require parent-side post-merge verification.
 
 ## Migration Plan

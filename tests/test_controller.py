@@ -103,6 +103,12 @@ class ControllerTest(unittest.TestCase):
         self.assertTrue(call["options"]["qwen"]["history_has_other_ai"])
         self.assertIn("qwen_model_path", call["options"]["qwen"])
         self.assertFalse(call["options"]["qwen"]["qwen_enable_thinking"])
+        for key in ("qwen_writable_workers", "qwen_worker_max_workers",
+                    "qwen_worker_patch_chars", "qwen_worker_result_chars",
+                    "qwen_worker_timeout", "qwen_worker_request_concurrency",
+                    "qwen_worker_stop_join_timeout"):
+            self.assertIn(key, call["options"]["qwen"])
+        self.assertTrue(call["options"]["qwen"]["qwen_writable_workers"])
         self.assertEqual(ctl.conv.messages[-1]["backend"], "qwen")
 
     def test_auto_routes_via_engine(self):
