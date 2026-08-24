@@ -97,6 +97,39 @@ class EditCommandTest(unittest.TestCase):
         self.assertIn("qwen-image-edit-2511-8bit",
                       cmd[cmd.index("-m") + 1].lower())
 
+    def test_edit_uses_the_2511_eight_step_lightning_lora_by_default(self):
+        cmd = imagegen.build_edit_command(
+            Path("/x/mflux-generate-qwen-edit"), DEFAULTS,
+            "只把右手改成豎大拇指，其他保持不變", [Path("/tmp/source.png")],
+            Path("/tmp/edited.png"))
+        self.assertEqual(cmd[cmd.index("--steps") + 1], "8")
+        self.assertEqual(cmd[cmd.index("--guidance") + 1], "1.0")
+        self.assertEqual(
+            cmd[cmd.index("--lora") + 1],
+            ("lightx2v/Qwen-Image-Edit-2511-Lightning:"
+             "Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16.safetensors"))
+        self.assertIn("--no-bake-lora", cmd)
+
+    def test_edit_can_fall_back_to_the_thirty_step_base_model(self):
+        cfg = dict(DEFAULTS)
+        cfg.update(image_edit_lora="", image_edit_steps=30,
+                   image_edit_guidance=2.5)
+        cmd = imagegen.build_edit_command(
+            Path("/x/mflux-generate-qwen-edit"), cfg, "換裝",
+            [Path("/tmp/source.png")], Path("/tmp/edited.png"))
+        self.assertNotIn("--lora", cmd)
+        self.assertNotIn("--no-bake-lora", cmd)
+        self.assertEqual(cmd[cmd.index("--steps") + 1], "30")
+        self.assertEqual(cmd[cmd.index("--guidance") + 1], "2.5")
+
+    def test_edit_lightning_forces_cfg_distilled_guidance(self):
+        cfg = dict(DEFAULTS)
+        cfg["image_edit_guidance"] = 2.5
+        cmd = imagegen.build_edit_command(
+            Path("/x/mflux-generate-qwen-edit"), cfg, "換裝",
+            [Path("/tmp/source.png")], Path("/tmp/edited.png"))
+        self.assertEqual(cmd[cmd.index("--guidance") + 1], "1.0")
+
     def test_edit_keeps_the_source_aspect_ratio(self):
         """不硬塞文生圖的正方形尺寸，讓 runner 依原圖決定寬高。"""
         cmd = imagegen.build_edit_command(
@@ -215,6 +248,7 @@ class GenerateTest(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(path.read_text(encoding="utf-8"), str(source.resolve()))
         self.assertTrue(any("改圖" in a for a in acts), acts)
+        self.assertTrue(any("Lightning" in a for a in acts), acts)
 
     def test_edit_refuses_a_missing_source_before_starting_the_model(self):
         root = _fake_root("exit 99", runner_name=imagegen.EDIT_RUNNER_NAME)
@@ -254,7 +288,7 @@ class ProgressAndMemoryTest(unittest.TestCase):
         self.assertTrue(any("第 12/30 步" in a for a in acts), acts)
 
     def test_memory_is_released_before_the_run(self):
-        """兩顆 MLX 疊在一起會把機器推進 swap，實測 1791 秒還沒跑完。"""
+        """30-step 本來就慢；仍要避免再讓兩顆 MLX 競爭頻寬並推進 swap。"""
         root = _fake_root('while [[ $# -gt 0 ]]; do [[ "$1" == "--output" ]] '
                           '&& OUT="$2"; shift; done; printf x > "$OUT"')
         acts, calls = [], []

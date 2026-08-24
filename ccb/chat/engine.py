@@ -175,7 +175,9 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
             key: cfg.get(key) for key in (
                 "image_root", "image_model", "image_lora", "image_steps",
                 "image_text_steps", "image_width", "image_height",
-                "image_timeout",
+                "image_timeout", "image_edit_model", "image_edit_lora",
+                "image_edit_lora_scale", "image_edit_steps",
+                "image_edit_guidance", "image_edit_timeout",
             )
         }
         # 前端（/qperm）可以就這一回合覆寫權限，不必去改 config.json

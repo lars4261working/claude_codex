@@ -169,6 +169,19 @@ DEFAULTS = {
     "image_width": 1328,
     "image_height": 1328,
     "image_timeout": 1800,
+    # 改圖（Qwen-Image-Edit-2511）。30-step 基礎模型在 1328×1328 實測 2063 秒；
+    # 預設改掛 2511 專用的 8-step Lightning LoRA。它是 CFG-distilled，guidance
+    # 必須配 1.0；空字串可關掉 LoRA，再把 steps/guidance 設回 30/2.5。
+    "image_edit_model": "mlx-community/qwen-image-edit-2511-8bit",
+    "image_edit_lora": (
+        "lightx2v/Qwen-Image-Edit-2511-Lightning:"
+        "Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16.safetensors"
+    ),
+    "image_edit_lora_scale": 1.0,
+    "image_edit_steps": 8,
+    "image_edit_guidance": 1.0,
+    # 仍保留 3600 秒，讓使用者切回 30-step 基礎模型時不會在第 28 步自殺。
+    "image_edit_timeout": 3600,
     # 生圖前先卸載本機 LLM。兩顆 MLX 同時載入是 50+39 GB，塞得下但會互搶記憶體
     # 頻寬（實測慢 61%）。只影響快慢不影響結果，但預設還是讓路。
     "image_unload_qwen": True,

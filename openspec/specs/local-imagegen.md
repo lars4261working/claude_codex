@@ -47,7 +47,8 @@
 | 自動路由的 `image` 類 | 分類器 → Qwen → 工具 | 同工具 |
 
 設定放在專案設定的**頂層**（`image_root`、`image_model`、`image_lora`、
-`image_steps`、`image_text_steps`、`image_width/height`、`image_timeout`），
+`image_steps`、`image_text_steps`、`image_width/height`、`image_timeout`，以及
+`image_edit_model/lora/lora_scale/steps/guidance/timeout`），
 不放在 `qwen_*` 底下——`/image` 與 Qwen 的工具是同一套設定，不該只屬於其中一邊。
 
 生成的檔案一律走既有的圖片管道：發 `image` 事件 → `engine.store_image()` 複製進
@@ -68,10 +69,12 @@
 模型殺掉，回合當場就死。理由沒錯，但結論太保守——mlx_vlm 有 `POST /unload`：
 **放掉權重、server 還活著、下一次對話請求自己重載**。可逆，所以工具跑到一半也能用。
 
-> **不做會怎樣，實測過。** 使用者叫它改圖，LLM（51.4 GB）與 edit 模型（35 GB）
-> 疊在一起，機器吃掉 **8.8/10 GB swap**，**1791 秒還沒跑完**就撞上回合時限，
-> 什麼都沒產出。權重是完整的、沒有下載問題——純粹是記憶體被榨乾。
-> 正常同尺寸改圖約 90 秒。**「只是慢」和「做不完」是兩回事。**
+> **實測後更正根因。** 有一次 LLM（51.4 GB）與 edit 模型（35 GB）疊在一起，
+> 機器吃掉 **8.8/10 GB swap**，跑到 1791 秒仍未完成。後來清空記憶體單獨重跑，
+> 1328×1328、30 步仍需 **2063 秒**；因此 swap 不是主因，慢是 30 步改圖的結構性
+> 成本。那次真正的失敗點是 `image_edit_timeout` 沒進 `DEFAULTS`，錯退回生圖的
+> 1800 秒逾時，在第 28 步被自己中止。釋放 LLM 權重仍然正確——少一個頻寬競爭者，
+> 但不能把 30-step 改圖誤寫成約 90 秒。
 
 `backends.release_qwen_weights()` 只對 `mlx_vlm` 有效（mlx_lm 沒有這個端點，
 回 `False`）。放不掉就照跑——**騰記憶體是加分，不是前提**，
@@ -127,7 +130,7 @@ edit 模型，未指定的元素（臉、背景、姿勢、其他衣物）保留
 |---|---|---|
 | 進入點 | `mflux-generate-qwen` | `mflux-generate-qwen-edit` |
 | base model | `qwen-image` | `qwen-image-edit` |
-| 步數 / guidance | 8（Lightning）或 16（文字） | 30 / 2.5 |
+| 步數 / guidance | 8 / 1.0（Lightning）或 16（文字） | **8 / 1.0（2511 Lightning，預設）**；30 / 2.5（基礎模型 fallback） |
 | 尺寸 | 設定值 | **沿用原圖比例**，不強迫正方形 |
 | 權重 | 34 GB | 另外 35 GB |
 
@@ -135,9 +138,24 @@ edit 模型，未指定的元素（臉、背景、姿勢、其他衣物）保留
 `false` 才忽略附圖、從零生圖。工具描述要明講這件事——不然模型會自己聲稱
 「只能重畫」，然後又去問使用者一個它其實做得到的問題。
 
+改圖預設掛
+`lightx2v/Qwen-Image-Edit-2511-Lightning:Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16.safetensors`，
+預設組合是 `--no-bake-lora`、8 步與 guidance 1.0；只要 LoRA 還掛著，程式就會
+鎖住 `--no-bake-lora` 與 guidance 1.0。這是 **2511 edit 專用** LoRA，不能拿文生圖
+的 Lightning 代替。`image_edit_lora` 明確設成空字串時必須真的不傳
+`--lora`；配合 `image_edit_steps: 30`、`image_edit_guidance: 2.5` 就能退回基礎模型。
+`image_edit_timeout` 預設仍是 3600 秒，確保 fallback 不會再次在第 28 步被中止。
+
 **真權重端到端驗過**（2026-08-23，平行的 Codex session 做的）：用使用者的原圖
 把黑色長裙改成黑色直筒長褲，人物、上衣、背包、鞋子、場景全部保留，目視確認過。
-含首次下載約 906 秒；權重下載完之後同尺寸改圖約 90 秒。
+含首次下載約 906 秒；該張約 447×446 的小圖在權重已有頁快取後約 90 秒。這個數字
+不能外推到 1328×1328。
+
+**Lightning 真權重端到端驗過**（2026-08-24）：同一張 1328×1328 原圖、同一段
+「只把右手改成比讚，其餘完全不變」prompt，30-step 基礎模型需 2063 秒；改用
+8-step 2511 Lightning 後需 451 秒（metadata 推論時間 423.09 秒），快 **4.57×**。
+輸出中右手正確變成豎起大拇指，文字、泡泡、音符、星星、表情、左手、雙腳與背景
+均目視確認保留。
 
 ## R-I7 · 環境不在就不要把工具端出去
 

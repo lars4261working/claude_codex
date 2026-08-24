@@ -1011,6 +1011,46 @@ class PartsRecordingTest(unittest.TestCase):
         self.assertEqual(msg["activities"], ["list_dir ."])
 
 
+class ImageConfigPlumbingTest(unittest.TestCase):
+    """改圖設定要完整穿過共用聊天引擎，不能只存在 imagegen 的預設值裡。"""
+
+    def test_edit_lightning_settings_reach_the_qwen_backend(self):
+        import ccb.chat.engine as engine_mod
+        from ccb.chat.conversation import Conversation
+        from ccb.chat.engine import TurnControl, run_turn
+        from ccb.config import Project
+        from tests.fake_backend import make_fake
+
+        expected = {
+            "image_edit_model": "example/edit-model",
+            "image_edit_lora": "example/edit-lora:file.safetensors",
+            "image_edit_lora_scale": 0.75,
+            "image_edit_steps": 4,
+            "image_edit_guidance": 1.0,
+            "image_edit_timeout": 987,
+        }
+        with TemporaryDirectory(prefix="ccb-image-config-") as tmp:
+            root = Path(tmp)
+            shared = root / ".ai-shared"
+            shared.mkdir()
+            (shared / "config.json").write_text(
+                json.dumps(expected), encoding="utf-8")
+            conv = Conversation.new(shared / "chat")
+            fake = make_fake(reply="完成")
+            original = engine_mod.BACKEND_CLASSES
+            engine_mod.BACKEND_CLASSES = {"qwen": fake}
+            try:
+                run_turn(Project(root), conv, shared / "chat" / "images",
+                         "qwen", "", "改這張圖", {}, lambda _ev: None,
+                         TurnControl())
+            finally:
+                engine_mod.BACKEND_CLASSES = original
+
+        image_config = fake.last_call["options"]["image"]
+        for key, value in expected.items():
+            self.assertEqual(image_config[key], value, key)
+
+
 class FallbackParsingTest(LoopTestBase):
     def test_xml_tool_call_in_plain_text_is_still_executed(self):
         """推論層沒切出 tool call 時，ccb 自己從文字裡解析（保底路徑）。"""

@@ -155,7 +155,9 @@ TUI 切換流的交接單位是「整個 session」；統一對話介面把交�
   （`/image` 指令、Qwen 的 `generate_image` 工具、自動路由的 image 類）共用同一套
   頂層 `image_*` 設定與同一個 runner；生成的檔案走既有的圖片管道（`image` 事件 →
   `engine.store_image`）。掛 LoRA 時 `--no-bake-lora` 與 `--guidance 1.0` 必須同進同出，
-  文字／海報則連 LoRA 一起拿掉改跑 16 步——理由見規格 `local-imagegen.md`。
+  文字／海報則連 LoRA 一起拿掉改跑 16 步。有附圖時改走 Qwen-Image-Edit-2511，
+  預設掛 edit 專用 8-step Lightning（guidance 1.0）；清空 `image_edit_lora` 並設回
+  30 步／2.5 可退回基礎模型——理由與實測見規格 `local-imagegen.md`。
 - **自動路由**（`router.py`）：後端選「自動」時，依 `router_backend` 用
   claude/qwen/keyword 其中一種方式判斷訊息意圖，再依 `route_bias` 套一層
   整體偏好，才決定實際的後端＋模型。類別、分類提示詞、關鍵字表全部由

@@ -31,8 +31,13 @@ EDIT_RUNNER_NAME = "mflux-generate-qwen-edit"
 BASE_MODEL = "qwen-image"
 EDIT_BASE_MODEL = "qwen-image-edit"
 DEFAULT_EDIT_MODEL = "mlx-community/qwen-image-edit-2511-8bit"
-DEFAULT_EDIT_STEPS = 30
-DEFAULT_EDIT_GUIDANCE = 2.5
+DEFAULT_EDIT_LORA = (
+    "lightx2v/Qwen-Image-Edit-2511-Lightning:"
+    "Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16.safetensors"
+)
+DEFAULT_EDIT_LORA_SCALE = 1.0
+DEFAULT_EDIT_STEPS = 8
+DEFAULT_EDIT_GUIDANCE = 1.0
 # 進度心跳的間隔：一張圖兩分鐘起跳，太久不吭聲會讓人以為當掉了
 HEARTBEAT_SECONDS = 15
 # tqdm 的「第幾步」：`12/30` 這種。抓最後一個就是當下進度。
@@ -103,17 +108,30 @@ def build_edit_command(runner: Path, cfg: dict, prompt: str,
                        source_paths: list[Path], out: Path) -> list[str]:
     """組自然語言改圖命令；原圖是必要輸入，不能退化成文生圖。"""
     steps = int(cfg.get("image_edit_steps") or DEFAULT_EDIT_STEPS)
-    guidance = float(cfg.get("image_edit_guidance") or DEFAULT_EDIT_GUIDANCE)
     model = str(cfg.get("image_edit_model") or DEFAULT_EDIT_MODEL)
-    return [str(runner),
-            "-m", model,
-            "--base-model", EDIT_BASE_MODEL,
-            "--prompt", prompt,
+    # 用 dict.get(key, default)，不是 `or default`：空字串是使用者明確關掉
+    # Lightning、退回 30-step 基礎模型的開關，不能被偷偷換回預設 LoRA。
+    lora = str(cfg.get("image_edit_lora", DEFAULT_EDIT_LORA) or "").strip()
+    lora_scale = float(cfg.get("image_edit_lora_scale")
+                       or DEFAULT_EDIT_LORA_SCALE)
+    # Lightning 是 CFG-distilled；只要掛著就鎖 1.0，不能讓舊的 2.5 fallback
+    # 設定把畫面弄壞。沒掛 LoRA 時才尊重基礎模型的 guidance 設定。
+    guidance = (DEFAULT_EDIT_GUIDANCE if lora else
+                float(cfg.get("image_edit_guidance") or DEFAULT_EDIT_GUIDANCE))
+    cmd = [str(runner),
+           "-m", model,
+           "--base-model", EDIT_BASE_MODEL]
+    if lora:
+        cmd += ["--lora", lora, str(lora_scale),
+                # 量化模型 bake Lightning 曾把畫面畫壞；保留 runtime adapter。
+                "--no-bake-lora"]
+    cmd += ["--prompt", prompt,
             "--steps", str(steps),
             "--guidance", str(guidance),
             "--image-paths", *(str(path) for path in source_paths),
             # 不指定 width / height：mflux 會依第一張原圖保留長寬比
             "--metadata", "--output", str(out)]
+    return cmd
 
 
 def output_path(out_dir, stamp: str | None = None) -> Path:
@@ -194,9 +212,10 @@ def edit(cfg: dict, prompt: str, source_paths, *, free_memory=None,
     out = output_path(root / "output")
     cmd = build_edit_command(runner, cfg, prompt, sources, out)
     steps = cmd[cmd.index("--steps") + 1]
+    mode = "Lightning LoRA" if "--lora" in cmd else "基礎模型（無 LoRA）"
     return _run_command(
         cfg, root, cmd, out,
-        started_message=(f"本機改圖：{steps} 步（Qwen-Image-Edit，"
+        started_message=(f"本機改圖：{steps} 步（Qwen-Image-Edit，{mode}，"
                          f"原圖 {len(sources)} 張）"),
         progress_label="改圖", timeout_key="image_edit_timeout",
         on_activity=on_activity, should_stop=should_stop,
@@ -217,9 +236,10 @@ def _run_command(cfg: dict, root: Path, cmd: list[str], out: Path, *,
 
     say(started_message)
 
-    # 先把 LLM 的權重放掉再開跑。兩顆 MLX 疊在一起會把機器推進 swap——實測改圖
-    # 卡了 1791 秒沒跑完（swap 用掉 8.8/10 GB），而權重都在本機、沒有下載問題。
-    # 這是可逆的：server 還活著，下一次對話請求會自己重載（見 R-I4）。
+    # 先把 LLM 的權重放掉再開跑。兩顆 MLX 疊在一起會競爭記憶體頻寬並推進 swap；
+    # 後續乾淨重跑證明 30-step 改圖本身也很慢（1328² 實測 2063 秒），所以這不是
+    # 唯一根因，但仍是不必要的額外成本。這是可逆的：server 還活著，下一次對話
+    # 請求會自己重載（見 R-I4）。
     if free_memory is not None:
         try:
             if free_memory():

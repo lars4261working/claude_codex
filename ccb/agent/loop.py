@@ -402,8 +402,9 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         動，因為當時的做法是殺掉整個 server，回合當場就死。改用 mlx_vlm 的
         `/unload` 之後就安全了：server 還活著，下一次對話請求自己重載。
 
-        非做不可的理由是實測：改圖時兩顆 MLX 疊在一起，機器吃掉 8.8/10 GB swap，
-        **1791 秒還沒跑完**（正常約 90 秒）。那不是「只是慢」，是做不完。
+        仍要做的理由是兩顆 MLX 疊在一起會競爭記憶體頻寬；但後續乾淨重跑已更正
+        根因：1328×1328 的 30-step 改圖本身就需 2063 秒，不是 swap 單獨造成。
+        預設的 8-step Lightning 實測為 451 秒；放掉 LLM 可避免再疊加額外成本。
         """
         if not config.image_config:
             return ("錯誤：這個專案沒有設定本機生圖。請告訴使用者去設定 "

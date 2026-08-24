@@ -820,11 +820,18 @@ ccb --version / --help
   "image_text_steps": 16,         // 文字／海報：16 步且**不掛 LoRA**
   "image_width": 1328,
   "image_height": 1328,
+  "image_timeout": 1800,
+  "image_edit_model": "mlx-community/qwen-image-edit-2511-8bit",
+  "image_edit_lora": "lightx2v/Qwen-Image-Edit-2511-Lightning:Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16.safetensors",
+  "image_edit_lora_scale": 1.0,
+  "image_edit_steps": 8,          // 2511 Lightning 建議值
+  "image_edit_guidance": 1.0,     // CFG-distilled LoRA 必須使用 1.0
+  "image_edit_timeout": 3600,     // 也容許下方 30-step fallback 跑完
   "image_unload_qwen": true,      // /image 之前先卸載 LLM，把記憶體頻寬讓出來
 
   // Qwen 用哪個推論後端跑（看不看得了圖差在這裡）
   "qwen_server": "mlx_vlm",       // "mlx_lm" = 純文字；"mlx_vlm" = 文字＋看圖
-  "qwen_vlm_python": "/Users/你/Desktop/LLM類/mlx-vlm/bin/python"
+  "qwen_vlm_python": "/Users/你/Desktop/LLM類/mlx-vlm/bin/python",
   "qwen_history_chars": 240000,
 
   // 本機 Qwen 的工具層 / harness（ccb/agent/）
@@ -886,6 +893,10 @@ ccb --version / --help
   "tui_mouse": true
 }
 ```
+
+改圖預設使用 Qwen-Image-Edit-2511 專用的 8-step Lightning LoRA。若要退回較慢的
+基礎模型，把 `image_edit_lora` 設成空字串，並將 `image_edit_steps`／
+`image_edit_guidance` 改成 `30`／`2.5`；1328×1328 實測約需 2063 秒。
 
 > **關於預設權限**：互動版 `claude`/`codex` 每個動作都會問你才執行，所以能安全地
 > 預設就改檔。ccb 的 chat/tui 是自動化模式、沒有逐一批准的關卡，但為了貼近原生
