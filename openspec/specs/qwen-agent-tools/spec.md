@@ -40,3 +40,36 @@ The image tool SHALL record a successful image effect only after the returned ou
 - **WHEN** image generation or editing returns an error, a null path, or a path that does not exist
 - **THEN** the image completion effect remains unmet
 
+### Requirement: Structured Web source and download evidence
+The tool effect journal SHALL distinguish search candidates, successfully read Web sources, and atomically persisted downloads without changing model-facing tool result formats.
+
+#### Scenario: Search candidate is not source evidence
+- **WHEN** `web_search` returns candidates but no page is read
+- **THEN** the journal does not satisfy a required Web source effect
+
+#### Scenario: Page read records source evidence
+- **WHEN** `read_webpage` successfully extracts supported content
+- **THEN** the journal records ordered success, source id, final URL, content type, and byte count
+
+#### Scenario: Download records artifact evidence
+- **WHEN** `download_file` atomically creates its target
+- **THEN** the journal records ordered success, path, byte count, content type, SHA-256, and changed state
+
+#### Scenario: Failed Web effect
+- **WHEN** Web validation, transport, extraction, cancellation, hashing, or persistence fails
+- **THEN** the journal records a failed attempt and no Web source or download effect is satisfied
+
+### Requirement: Job-backed image artifact evidence
+Image tool evidence SHALL distinguish queued, running, failed, cancelled, and succeeded jobs, and only a succeeded job with an existing artifact SHALL satisfy the image effect.
+
+#### Scenario: Pending job
+- **WHEN** an image job is queued or running
+- **THEN** no successful image event is recorded
+
+#### Scenario: Cancelled or failed job
+- **WHEN** an image job ends cancelled or failed
+- **THEN** the tool journal records failure/stop context without an image artifact effect
+
+#### Scenario: Succeeded artifact disappears
+- **WHEN** a job reports succeeded but the output path no longer exists at verification
+- **THEN** the image completion effect remains unmet
