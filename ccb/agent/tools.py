@@ -1855,10 +1855,10 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         name="generate_image",
         description=(
             "用本機 Qwen-Image 從零生圖、用 Qwen-Image-Edit 修改整張附圖，"
-            "或以 FLUX.1-Fill 對附圖做真正 mask-conditioned 局部重繪，"
-            "存檔後直接顯示給使用者。**訊息裡有附圖時預設是精準改圖：原圖會真的"
+            "或用同一套 Qwen-Image-Edit 在每個去噪步驟套用遮罩做局部改圖，"
+            "存檔後直接顯示給使用者。**訊息裡有附圖時預設是語意改圖：原圖會真的"
             "傳給 edit 模型；不要聲稱只能重畫，也不要為是否具備改圖能力詢問使用者。**"
-            "**一張要花約兩分鐘**，所以只有在使用者確實要一張圖時才呼叫，"
+            "生圖約兩分鐘；改圖依尺寸可能需數分鐘。只有在使用者確實要一張圖時才呼叫，"
             "不要為了示範或補充說明而生圖。"
             "prompt 要具體：畫面主體、構圖、光線、風格、材質都寫出來。"
             "**畫面裡沒交代的文字元素，模型會自己編，而且幾乎必為亂碼**——"
@@ -1882,9 +1882,10 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
                 "mask_image_index": {
                     "type": "string",
                     "description": (
-                        "真正遮罩局部重繪時必填：遮罩是本回合第幾張附圖（從 1 "
+                        "Qwen 遮罩局部改圖時必填：遮罩是本回合第幾張附圖（從 1 "
                         "開始）。必須剛好附原圖與遮罩兩張；白色區域重繪、黑色"
-                        "區域逐像素保留。不要填本機路徑。未填時保持既有整圖 edit。"
+                        "區域在每步 latent 約束後，終圖再逐像素保留。不要填本機"
+                        "路徑。未填時保持既有整圖 edit。"
                     ),
                 },
             },
@@ -2031,7 +2032,7 @@ _CORE_READ = {"read_file", "list_dir", "glob_files", "search_text",
 _GIT_READ = {"git_status", "git_diff"}
 _CODING = {"write_file", "edit_file", "apply_patch", "run_tests", "run_bash",
            "run_writable_workers", "merge_worker_patches"}
-_IMAGE = {"generate_image", "ask_user", "todo"}
+_IMAGE = {"generate_image", "todo"}
 _WEB_READ = {"web_search", "read_webpage", "ask_user", "todo"}
 _WEB_DOWNLOAD = {"download_file", "ask_user", "todo"}
 

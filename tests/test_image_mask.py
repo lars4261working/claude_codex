@@ -20,6 +20,15 @@ except ImportError:  # ccb itself deliberately has no third-party dependencies
 
 from ccb import image_mask
 
+try:
+    if Image is None:
+        raise ImportError
+    from ccb.qwen_masked_edit_runner import _packed_mask
+except (ImportError, RuntimeError):
+    # The ordinary ccb runtime deliberately has neither MLX nor mflux.  This
+    # contract is exercised by image_root/.venv in the dedicated command below.
+    _packed_mask = None
+
 
 @unittest.skipUnless(Image is not None, "image_root Pillow environment required")
 class ImageMaskTest(unittest.TestCase):
@@ -95,6 +104,30 @@ class ImageMaskTest(unittest.TestCase):
         self.assertEqual(final.size, (453, 478))
         self.assertEqual(final.getpixel((0, 0)), (10, 20, 30))
         self.assertEqual(final.getpixel((200, 200)), (200, 1, 2))
+
+
+@unittest.skipUnless(_packed_mask is not None,
+                     "image_root Qwen/mflux environment required")
+class QwenPackedMaskTest(unittest.TestCase):
+    def test_eight_pixel_cell_survives_pooling_and_qwen_packing(self):
+        with tempfile.TemporaryDirectory(prefix="ccb-packed-mask-") as tmp:
+            mask_path = Path(tmp) / "mask.png"
+            mask = Image.new("L", (48, 32), 0)
+            ImageDraw.Draw(mask).rectangle((0, 0, 7, 7), fill=255)
+            mask.save(mask_path)
+
+            try:
+                packed = _packed_mask(mask_path, width=48, height=32)
+            except RuntimeError as exc:
+                if "No Metal device available" in str(exc):
+                    self.skipTest("MLX is installed but Metal is unavailable")
+                raise
+            values = packed.tolist()[0]
+
+        self.assertEqual(tuple(packed.shape), (1, 6, 64))
+        self.assertEqual(sum(bool(value) for row in values for value in row), 16)
+        self.assertEqual(sum(bool(value) for value in values[0]), 16)
+        self.assertFalse(any(value for row in values[1:] for value in row))
 
 
 if __name__ == "__main__":

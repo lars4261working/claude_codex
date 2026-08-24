@@ -1,11 +1,11 @@
 ## ADDED Requirements
 
 ### Requirement: Deterministic masked-edit and preview regressions
-The project SHALL test fill command construction, mask validation, preview discovery/publication, safe Web rendering, cancellation, and completion evidence without downloading or executing a real image model.
+The project SHALL test Qwen masked-edit command construction, mask validation, preview discovery/publication, safe Web rendering, cancellation, no-FLUX routing, and completion evidence without downloading or executing a real image model.
 
-#### Scenario: Offline fill fixture
+#### Scenario: Offline Qwen masked-edit fixture
 - **WHEN** automated tests exercise a masked edit
-- **THEN** temporary raster fixtures and a fake subprocess prove exact source/mask arguments, validation failures, and final artifact gating
+- **THEN** temporary raster fixtures and a fake subprocess prove exact Qwen model/LoRA/source/mask arguments, validation failures, no FLUX command, and final artifact gating
 
 #### Scenario: Offline preview fixture
 - **WHEN** fake step files appear during a scripted image job

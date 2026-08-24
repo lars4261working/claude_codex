@@ -648,7 +648,7 @@ class TuiController:
         self._touch()
 
     def inpaint_image(self, source_raw: str, mask_raw: str, prompt: str) -> None:
-        """Submit a native FLUX Fill job from source, mask and prompt."""
+        """Submit a Qwen per-step latent-mask edit from source, mask and prompt."""
         prompt = (prompt or "").strip()
         try:
             source = Path(source_raw).expanduser().resolve()
@@ -723,7 +723,7 @@ class TuiController:
                     conv, prompt, activities, snapshot,
                     user_text=command,
                     success_text=f"遮罩重繪完成：{prompt}",
-                    model="FLUX.1-Fill-dev")
+                    model="Qwen-Image-Edit-2511 (latent mask)")
             self._touch()
 
         try:

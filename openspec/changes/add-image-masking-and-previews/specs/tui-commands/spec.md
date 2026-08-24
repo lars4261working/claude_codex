@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Masked inpainting command
-The TUI SHALL provide `/inpaint <source> <mask> -- <prompt>` to submit a native fill job and SHALL validate the two local paths before accepting expensive work.
+The TUI SHALL provide `/inpaint <source> <mask> -- <prompt>` to submit a Qwen per-step mask-constrained edit (persisted as mode `fill`) and SHALL validate the two local paths before accepting expensive work.
 
 #### Scenario: Valid inpaint command
 - **WHEN** the user supplies an existing source, matching mask, separator, and prompt

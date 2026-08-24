@@ -1,4 +1,4 @@
-"""本機生圖與改圖：mflux + MLX 跑 Qwen Image 系列。
+"""本機生圖、改圖與遮罩改圖：mflux + MLX 跑 Qwen Image 系列。
 
 安裝與實測資料在 `~/Desktop/qwen_2512/README.md`（2026-08-22 在 M5 Max 上建的）。
 這裡只負責「把那份 README 的結論變成程式碼」，不重新發明參數。
@@ -31,7 +31,7 @@ from pathlib import Path
 
 RUNNER_NAME = "mflux-generate-qwen"
 EDIT_RUNNER_NAME = "mflux-generate-qwen-edit"
-FILL_RUNNER_NAME = "mflux-generate-fill"
+MASKED_EDIT_RUNNER_NAME = "qwen_masked_edit_runner.py"
 BASE_MODEL = "qwen-image"
 EDIT_BASE_MODEL = "qwen-image-edit"
 DEFAULT_EDIT_MODEL = "mlx-community/qwen-image-edit-2511-8bit"
@@ -42,9 +42,6 @@ DEFAULT_EDIT_LORA = (
 DEFAULT_EDIT_LORA_SCALE = 1.0
 DEFAULT_EDIT_STEPS = 8
 DEFAULT_EDIT_GUIDANCE = 1.0
-DEFAULT_FILL_STEPS = 20
-DEFAULT_FILL_GUIDANCE = 30.0
-DEFAULT_FILL_QUANTIZE = 8
 # 進度心跳的間隔：一張圖兩分鐘起跳，太久不吭聲會讓人以為當掉了
 HEARTBEAT_SECONDS = 15
 # tqdm 的「第幾步」：`12/30` 這種。抓最後一個就是當下進度。
@@ -98,9 +95,17 @@ def find_edit_runner(root) -> Path | None:
     return _find_runner(root, EDIT_RUNNER_NAME)
 
 
-def find_fill_runner(root) -> Path | None:
-    """找 venv 裡真正接收 source + binary mask 的 FLUX Fill 入口。"""
-    return _find_runner(root, FILL_RUNNER_NAME)
+def find_masked_edit_runner(root) -> Path | None:
+    """找 repo-owned Qwen latent-mask bridge 及可執行它的 image venv。"""
+    script = Path(__file__).with_name(MASKED_EDIT_RUNNER_NAME)
+    try:
+        image_root = Path(root).expanduser()
+    except (OSError, ValueError, TypeError):
+        return None
+    if (not script.is_file() or not _image_python(image_root).is_file()
+            or find_edit_runner(image_root) is None):
+        return None
+    return script
 
 
 def build_command(runner: Path, cfg: dict, prompt: str, out: Path, *,
@@ -154,24 +159,17 @@ def build_edit_command(runner: Path, cfg: dict, prompt: str,
     return cmd
 
 
-def build_fill_command(runner: Path, cfg: dict, prompt: str,
-                       source_path: Path, mask_path: Path, out: Path, *,
-                       width: int, height: int) -> list[str]:
-    """組 FLUX.1-Fill 命令；source/mask 都是已驗證、同尺寸的工作副本。"""
-    return [
-        str(runner),
-        "--prompt", prompt,
-        "--steps", str(int(cfg.get("image_fill_steps") or DEFAULT_FILL_STEPS)),
-        "--guidance", str(float(cfg.get("image_fill_guidance")
-                                  or DEFAULT_FILL_GUIDANCE)),
-        "--quantize", str(int(cfg.get("image_fill_quantize")
-                                or DEFAULT_FILL_QUANTIZE)),
-        "--width", str(int(width)),
-        "--height", str(int(height)),
-        "--image-path", str(source_path),
-        "--masked-image-path", str(mask_path),
-        "--metadata", "--output", str(out),
-    ]
+def build_masked_edit_command(python: Path, runner: Path, cfg: dict,
+                              prompt: str, source_path: Path,
+                              mask_path: Path, out: Path, *,
+                              width: int, height: int) -> list[str]:
+    """組 Qwen per-step latent-mask 命令，沿用 ordinary edit 的模型/LoRA。"""
+    edit_cmd = build_edit_command(
+        runner, cfg, prompt, [source_path], out)
+    return [str(python), *edit_cmd,
+            "--mask-path", str(mask_path),
+            "--width", str(int(width)),
+            "--height", str(int(height))]
 
 
 def _image_python(root: Path) -> Path:
@@ -315,10 +313,10 @@ def _compact_preview_directory(directory: Path | None,
         pass
 
 
-def _cleanup_fill_work_dir(root: Path, directory: Path) -> None:
-    """Delete only this invocation's controlled `.ccb-fill/ccb-*` staging."""
+def _cleanup_masked_edit_work_dir(root: Path, directory: Path) -> None:
+    """Delete only this invocation's controlled masked-edit staging."""
     try:
-        base = (root / "output" / ".ccb-fill").resolve()
+        base = (root / "output" / ".ccb-masked-edit").resolve()
         target = directory.resolve()
         if (target.parent != base or not target.name.startswith("ccb-")
                 or target.is_symlink()):
@@ -438,7 +436,12 @@ def edit(cfg: dict, prompt: str, source_paths, *, free_memory=None,
 def fill(cfg: dict, prompt: str, source_path, mask_path, *, free_memory=None,
          on_activity=None, should_stop=None,
          on_progress=None, on_preview=None) -> tuple[Path | None, str | None]:
-    """Native mask-conditioned FLUX Fill plus an exact black-mask preservation fence."""
+    """Qwen per-step latent-mask edit plus an exact black-pixel fence.
+
+    ``fill`` remains the public/job compatibility name.  It does not discover
+    or invoke FLUX: the configured Qwen Image Edit model and LoRA do all model
+    inference, while the repo runner applies the mask inside every denoise step.
+    """
     prompt = (prompt or "").strip()
     if not prompt:
         return None, "請描述遮罩區域要改成什麼"
@@ -451,14 +454,15 @@ def fill(cfg: dict, prompt: str, source_path, mask_path, *, free_memory=None,
     assert source is not None and mask is not None
 
     root = Path(str(cfg.get("image_root") or "")).expanduser()
-    runner = find_fill_runner(root)
+    runner = find_masked_edit_runner(root)
     if runner is None:
-        return None, (f"找不到真正遮罩重繪入口（{root}/.venv/bin/"
-                      f"{FILL_RUNNER_NAME}）。請更新 image_root 裡的 mflux；"
-                      "不會退回整圖改圖冒充局部重繪。")
+        return None, ("找不到 Qwen 遮罩改圖入口。請確認 "
+                      f"{root}/.venv/bin/{EDIT_RUNNER_NAME}、圖片環境 Python 與 "
+                      f"repo 內 {MASKED_EDIT_RUNNER_NAME} 都存在；不會退回文生圖、"
+                      "輸出後才裁貼或 FLUX。")
 
     out = output_path(root / "output")
-    work_dir = root / "output" / ".ccb-fill" / out.stem
+    work_dir = root / "output" / ".ccb-masked-edit" / out.stem
     prepared_source = work_dir / "source.png"
     prepared_mask = work_dir / "mask.png"
     try:
@@ -483,43 +487,44 @@ def fill(cfg: dict, prompt: str, source_path, mask_path, *, free_memory=None,
             return None, "遮罩預處理沒有產生有效的 16 倍數同尺寸工作檔"
 
         generated = work_dir / "generated.png"
-        cmd = build_fill_command(
-            runner, cfg, prompt, prepared_source, prepared_mask, generated,
+        cmd = build_masked_edit_command(
+            _image_python(root), runner, cfg, prompt,
+            prepared_source, prepared_mask, generated,
             width=width, height=height)
         preview_dir = _enable_previews(cfg, cmd, root, out)
         steps = cmd[cmd.index("--steps") + 1]
         generated_path, error = _run_command(
             cfg, root, cmd, generated,
-            started_message=(f"本機遮罩重繪：{steps} 步（FLUX.1-Fill，"
-                             "白色重繪、黑色逐像素保留）"),
-            progress_label="遮罩重繪", timeout_key="image_fill_timeout",
+            started_message=(f"本機遮罩改圖：{steps} 步（Qwen-Image-Edit，"
+                             "每步 latent mask；白色重繪、黑色終圖逐像素保留）"),
+            progress_label="遮罩改圖", timeout_key="image_edit_timeout",
             on_activity=on_activity, should_stop=should_stop,
             free_memory=free_memory, on_progress=on_progress,
             on_preview=on_preview, preview_dir=preview_dir,
-            finished_label="FLUX Fill 推論階段完成")
+            finished_label="Qwen 遮罩推論階段完成")
         if error or generated_path is None:
             return None, error or "遮罩重繪沒有產生輸出"
 
-        # FLUX Fill received the mask during denoising (this is not a fake
-        # post-hoc masked edit).  The fence additionally guarantees exact
-        # preservation for black pixels because native output can still drift.
+        # The Qwen runner received the mask during every denoising step.  The
+        # additional pixel fence guarantees exact black-area preservation even
+        # though VAE receptive fields cross the latent-mask boundary.
         _, composite_error = _mask_helper(
             root, "composite", str(prepared_source), str(prepared_mask),
             str(generated_path), str(out),
             str(original_width), str(original_height))
         if composite_error:
-            return None, ("遮罩推論已完成，但無法套用黑區保留邊界："
+            return None, ("Qwen 遮罩推論已完成，但無法套用黑區保留邊界："
                           f"{composite_error}")
         if not out.is_file():
             return None, f"遮罩重繪完成但找不到最終輸出檔：{out}"
         if on_activity is not None:
             try:
-                on_activity("遮罩重繪完成（黑區保留邊界已套用）")
+                on_activity("Qwen 遮罩改圖完成（黑區逐像素保留邊界已套用）")
             except Exception:  # noqa: BLE001 - UI observer is non-fatal
                 pass
         return out, None
     finally:
-        _cleanup_fill_work_dir(root, work_dir)
+        _cleanup_masked_edit_work_dir(root, work_dir)
 
 
 def _run_command(cfg: dict, root: Path, cmd: list[str], out: Path, *,

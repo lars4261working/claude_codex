@@ -1008,13 +1008,15 @@ class QwenBackend:
             selection_text, re.IGNORECASE))
         generate_ready = bool(imagegen.find_runner(image_cfg.get("image_root") or ""))
         edit_ready = bool(imagegen.find_edit_runner(image_cfg.get("image_root") or ""))
-        fill_ready = bool(imagegen.find_fill_runner(image_cfg.get("image_root") or ""))
-        if mask_requested and not fill_ready:
-            activity("這則訊息要求真正遮罩局部重繪，但找不到 FLUX Fill runner；"
-                     "不會用整圖改圖再裁切來冒充")
+        masked_edit_ready = bool(imagegen.find_masked_edit_runner(
+            image_cfg.get("image_root") or ""))
+        if mask_requested and not masked_edit_ready:
+            activity("這則訊息要求 Qwen 遮罩局部改圖，但圖片環境或 latent-mask bridge 不完整；"
+                     "不會退回文生圖、只做輸出合成或 FLUX")
             return _fail(
-                "這個專案找不到 mflux-generate-fill，無法執行真正的遮罩局部重繪。"
-                "請確認 image_root 內已安裝 mflux 0.19+；不會退回 Qwen 整圖改圖。",
+                "這個專案找不到可用的 Qwen 遮罩改圖 bridge。請確認 image_root 內"
+                "已安裝 mflux 0.19.x 與 mflux-generate-qwen-edit，並保留 repo 內的 "
+                "qwen_masked_edit_runner.py；不會改用 FLUX。",
                 activities=activities,
             )
         if edit_requested and not mask_requested and not edit_ready:
@@ -1027,7 +1029,7 @@ class QwenBackend:
                 activities=activities,
             )
         elif not generate_ready and not (
-                has_image_context and (edit_ready or fill_ready)):
+                has_image_context and (edit_ready or masked_edit_ready)):
             specs = [spec for spec in specs if spec.name != "generate_image"]
             image_cfg = {}
         if not tools_on:

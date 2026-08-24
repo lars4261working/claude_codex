@@ -63,8 +63,11 @@ shell 網路後，搜尋詞／公開網頁或網路指令才會離開這台機�
   一張約兩分鐘，中文字渲染精準。圖片工作有 id、serial FIFO 與 step/elapsed 進度，
   可用 `/jobs` 查詢、`/cancel` 精準取消；TUI、Web 與 Qwen 工具共用同一個
   process-local manager；取消會清除整個 runner process group，才輪到下一件。
-  `/inpaint <原圖> <遮罩> -- <描述>` 走 FLUX.1-Fill 的原生 mask conditioning：
+  `/inpaint <原圖> <遮罩> -- <描述>` 沿用 Qwen-Image-Edit-2511 與 8-step
+  Lightning，repo 內建 bridge 在每個 denoising step 套用 latent mask：
   **白色重繪、黑色逐像素保留**，一般非 16 倍數照片會先補邊、完成後裁回原尺寸。
+  最後還會加一層 pixel fence，確保黑區和原圖完全一致；不會自動下載或
+  切換到另一套大型模型。
   `image_preview_enabled` 可選擇開啟逐步 PNG 預覽；mflux 0.19 每一步都會額外做
   全尺寸 VAE decode 並重建 composite，所以在完成真機效能基準前預設關閉。
   自動路由判定「要生圖」時也走本機——
@@ -332,8 +335,9 @@ claude_codex/
 │   │   ├── prompt.py        #     系統提示詞、專案記憶、代理狀態列
 │   │   ├── client.py        #     mlx_lm server 串流客戶端 + tool_call 解析
 │   │   └── loop.py          #     agentic 迴圈（約束 / 驗證 / 糾正 / 收斂）
-│   ├── imagegen.py          #   Qwen-Image / Edit / FLUX Fill 同步 runner
+│   ├── imagegen.py          #   Qwen-Image / Edit / 遮罩改圖同步 runner
 │   ├── image_mask.py        #   遮罩正規化、16 倍數補邊與黑區保留合成
+│   ├── qwen_masked_edit_runner.py # Qwen per-step latent mask bridge
 │   ├── imagejobs.py         #   process-local serial FIFO、進度、取消與 bounded history
 │   ├── chat/                #   統一對話介面（網頁 + 終端共用核心）
 │   │   ├── conversation.py  #     對話狀態、水位線、交接前言、持久化

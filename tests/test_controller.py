@@ -445,7 +445,8 @@ class ImageJobControllerTest(unittest.TestCase):
         self.assertTrue(any("fill" in line and "預覽 2/20" in line
                             and str(preview.resolve()) in line for line in lines))
         self.assertTrue(self.ctl.conv.messages[-1]["ok"])
-        self.assertEqual(self.ctl.conv.messages[-1]["model"], "FLUX.1-Fill-dev")
+        self.assertEqual(self.ctl.conv.messages[-1]["model"],
+                         "Qwen-Image-Edit-2511 (latent mask)")
         self.assertIn("/inpaint", self.ctl.conv.messages[-2]["text"])
 
     def test_inpaint_syntax_error_does_not_submit_a_job(self):

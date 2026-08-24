@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Stepwise image preview lifecycle
-Generate, edit, and fill runners SHALL publish the latest complete stepwise image through monotonic job snapshot fields without using a preview as final artifact evidence.
+Generate, edit, and Qwen masked-edit (`fill` mode) runners SHALL publish the latest complete stepwise image through monotonic job snapshot fields without using a preview as final artifact evidence.
 
 #### Scenario: A new complete preview appears
 - **WHEN** the runner creates a complete `seed_<seed>_step<step>of<total>.png` newer than the published step
@@ -34,13 +34,13 @@ The TUI SHALL expose the latest local preview for active/recent image jobs, and 
 - **WHEN** `image_preview_enabled` is false
 - **THEN** no stepwise-output argument is added and all existing progress/final artifact behavior remains available
 
-### Requirement: Fill jobs share image queue control
-Masked fill SHALL use the same process-local FIFO, cancellation, progress, history and terminal artifact rules as generate and edit jobs.
+### Requirement: Masked-edit jobs share image queue control
+Qwen masked edit recorded as mode `fill` SHALL use the same process-local FIFO, cancellation, progress, history and terminal artifact rules as generate and edit jobs.
 
-#### Scenario: Fill is queued behind generation
+#### Scenario: Masked edit is queued behind generation
 - **WHEN** a fill job is submitted while a generate job is running
-- **THEN** fill remains queued and no second MLX inference subprocess starts
+- **THEN** the mode `fill` job remains queued and no second MLX inference subprocess starts
 
-#### Scenario: Running fill is cancelled
-- **WHEN** the user cancels the fill job
-- **THEN** its process tree is cleaned up before `cancelled` is published and no fill artifact satisfies completion
+#### Scenario: Running masked edit is cancelled
+- **WHEN** the user cancels the masked-edit job
+- **THEN** its process tree is cleaned up before `cancelled` is published and no masked-edit artifact satisfies completion

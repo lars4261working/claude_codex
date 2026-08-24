@@ -623,7 +623,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                 should_stop=stopped, free_memory=config.free_memory)
 
         manager = imagejobs.default_manager()
-        note("本機遮罩重繪工作準備中——原圖與遮罩會交給 FLUX.1-Fill"
+        note("本機遮罩改圖工作準備中——Qwen Image Edit 會在每個去噪步驟套用遮罩"
              if use_fill else
              ("本機改圖工作準備中——原圖會交給 Qwen-Image-Edit"
               if use_source else "本機生圖工作準備中——將由 serial FIFO 執行"))

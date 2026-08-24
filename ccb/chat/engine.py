@@ -374,8 +374,6 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
                 "image_timeout", "image_edit_model", "image_edit_lora",
                 "image_edit_lora_scale", "image_edit_steps",
                 "image_edit_guidance", "image_edit_timeout",
-                "image_fill_steps", "image_fill_guidance",
-                "image_fill_quantize", "image_fill_timeout",
                 "image_preview_enabled",
             )
         }

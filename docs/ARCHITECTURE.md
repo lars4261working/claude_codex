@@ -152,7 +152,8 @@ TUI 切換流的交接單位是「整個 session」；統一對話介面把交�
   差異集中在 `client.to_vlm_sampling()`（思考開關的位置）與 `model` 欄位的意思
   ——兩個都是**送錯不會報錯**的那種差異，細節見規格 `qwen-vision.md`。
 - **本機圖片任務**（`imagegen.py` + `image_mask.py` + `imagejobs.py`）：mflux + MLX
-  跑 Qwen-Image-2512、Qwen-Image-Edit-2511 與 FLUX.1-Fill。`/image`、`/inpaint`、
+  跑 Qwen-Image-2512 與 Qwen-Image-Edit-2511；`qwen_masked_edit_runner.py` 是 repo-owned
+  per-step latent mask bridge，沿用同一組 Qwen Edit 與 Lightning 權重。`/image`、`/inpaint`、
   Qwen `generate_image` 與自動
   路由的 image 類都先交給同一個 **process-local、single-worker FIFO**
   manager；每件有穩定 job id、queue position、step/total/elapsed 與終態快照。
@@ -170,10 +171,17 @@ TUI 切換流的交接單位是「整個 session」；統一對話介面把交�
 
   遮罩任務不把 Qwen whole-image edit 後裁切冒充 inpainting：`image_mask.py` 先把
   EXIF 方向正規化、驗證 source/mask 同尺寸，以 128 門檻轉成白改黑留的二值遮罩，
-  再把非 16 倍數尺寸向右／下補邊；FLUX.1-Fill 在 denoising 每一步都接收 source
-  與 mask latents。推論後再用同一遮罩合成，使黑區逐像素等於原圖，最後裁回原始
-  大小。Qwen schema 只接收本回合兩張附圖中的 one-based `mask_image_index`，不讓
-  模型自由提供任意本機路徑。缺 fill runner／驗證失敗都 fail closed。
+  再把非 16 倍數尺寸向右／下補邊。bridge 只編碼一次 source，每個 scheduler
+  step 都讓白區接受生成 proposal，並把黑區拉回同一 next sigma、使用同一
+  noise 的 source latent。callback 在 clamp 之後才產生 stepwise preview。推論後再用
+  同一遮罩做 final pixel fence，使黑區逐像素等於原圖，最後裁回原始大小。
+  Qwen schema 只接收本回合兩張附圖中的 one-based `mask_image_index`，不讓
+  模型自由提供任意本機路徑。缺 Qwen edit runner、bridge／驗證失敗都 fail closed，
+  不下載、自動路由或退回 FLUX.1-Fill。
+
+  bridge 目前使用 mflux 0.19.x 的 private Qwen loop API，因為公開 CLI 尚未
+  提供 mask 參數。runner 在載入大型權重前固定檢查 0.19.x；版本不同就明確
+  拒絕，必須先更新 bridge 與零模型相容性測試，不會靜默使用已變動的私有 API。
 
   `image_preview_enabled` 開啟時，各 runner 使用 job 專屬 stepwise 目錄；
   `imagegen` 只發布符合 step 命名、PNG signature/IEND 完整且單調遞增的檔案。
@@ -184,7 +192,7 @@ TUI 切換流的交接單位是「整個 session」；統一對話介面把交�
   預覽不進 Conversation、不能滿足 completion evidence，失敗也不改變最終 job。
   runner 終態會刪除 composite 與舊 step，只留最新可服務 PNG；terminal preview
   目錄上限 100，另一個仍存活 ccb process 的 active marker 不會被 pruning。
-  `.ccb-fill` 的 prepared source/mask/generated 工作檔在成功、失敗、取消後都清除，
+  `.ccb-masked-edit` 的 prepared source/mask/generated 工作檔在成功、失敗、取消後都清除，
   只有 `output/ccb-*.png` 最終圖保留。
   mflux 0.19 的 stepwise handler 每步額外 full-res VAE decode 並重建 composite，故
   預設 opt-in。manager 狀態不跨重啟，也不假裝能續跑 denoising；使用與實測限制見

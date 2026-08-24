@@ -295,7 +295,7 @@ def _cmd_image(ctl, arg):
 
 
 def _cmd_inpaint(ctl, arg):
-    """真正遮罩局部重繪；`--` 明確分開兩個路徑與自然語言 prompt。"""
+    """Qwen 遮罩局部改圖；`--` 明確分開兩個路徑與自然語言 prompt。"""
     usage = "用法：/inpaint <原圖路徑> <遮罩路徑> -- <要重繪的內容>"
     try:
         parts = shlex.split(arg)
@@ -392,7 +392,7 @@ COMMANDS: tuple[Command, ...] = (
             ("/undo",)),
     Command("/image", "做事", "本機生圖（Qwen-Image，約兩分鐘）", _cmd_image,
             "<描述>", ("/img",)),
-    Command("/inpaint", "做事", "真正遮罩局部重繪（白改黑留）", _cmd_inpaint,
+    Command("/inpaint", "做事", "Qwen 遮罩局部改圖（白改黑留）", _cmd_inpaint,
             "<原圖> <遮罩> -- <描述>"),
     Command("/jobs", "做事", "查看本機圖片工作佇列與進度", _cmd_jobs),
     Command("/cancel", "做事", "取消指定或最近的圖片工作", _cmd_cancel,

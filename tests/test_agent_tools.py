@@ -892,6 +892,7 @@ class ToolPackSelectionTest(_TmpDirMixin, unittest.TestCase):
         pack, names = self.names("把裙子改成褲子，其他不變", images=True)
         self.assertEqual(pack, "image")
         self.assertIn("generate_image", names)
+        self.assertNotIn("ask_user", names)
         self.assertNotIn("run_bash", names)
         self.assertNotIn("edit_file", names)
 

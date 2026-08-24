@@ -68,7 +68,7 @@ def prepare(source_path: str, mask_path: str,
     if mask.getbbox() is None:
         raise ValueError("mask has no white pixels to regenerate")
     original_width, original_height = source.size
-    # mflux/FLUX rounds dimensions down to multiples of 16.  Pad instead, or a
+    # mflux/Qwen rounds dimensions down to multiples of 16.  Pad instead, or a
     # normal phone photo such as 453x478 would produce a smaller model output
     # that cannot be composited back without resizing user pixels.
     width = ((original_width + 15) // 16) * 16
@@ -94,7 +94,7 @@ def composite(source_path: str, mask_path: str,
               generated_path: str, output_path: str,
               crop_width: int | None = None,
               crop_height: int | None = None) -> dict:
-    """Preserve every black-mask pixel after native mask-conditioned inference."""
+    """Preserve every black-mask pixel after Qwen per-step masked inference."""
     from PIL import Image
 
     source = _open_oriented(source_path).convert("RGB")

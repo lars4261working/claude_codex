@@ -5,6 +5,7 @@
 """
 
 import os
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -27,6 +28,21 @@ def _fake_root(script: str, runner_name: str | None = None) -> Path:
     binary.parent.mkdir(parents=True)
     binary.write_text("#!/bin/bash\n" + textwrap.dedent(script), encoding="utf-8")
     binary.chmod(0o755)
+    return root
+
+
+def _fake_masked_edit_root(script: str) -> Path:
+    """Create only the executables required by the repo-owned Qwen bridge.
+
+    ``python`` is a shell fake so these tests exercise command routing without
+    importing MLX or loading model weights.  The ordinary edit entry only has
+    to exist: availability checking uses it as proof that mflux Qwen Edit was
+    installed in this image environment.
+    """
+    root = _fake_root(script, runner_name="python")
+    edit_runner = root / ".venv" / "bin" / imagegen.EDIT_RUNNER_NAME
+    edit_runner.write_text("#!/bin/bash\nexit 97\n", encoding="utf-8")
+    edit_runner.chmod(0o755)
     return root
 
 
@@ -150,20 +166,92 @@ class EditCommandTest(unittest.TestCase):
         self.assertNotIn("--height", cmd)
 
 
-class FillCommandTest(unittest.TestCase):
-    def test_fill_receives_source_mask_and_source_dimensions(self):
-        cmd = imagegen.build_fill_command(
-            Path("/x/mflux-generate-fill"), DEFAULTS, "換成黑色長褲",
-            Path("/tmp/source.png"), Path("/tmp/mask.png"),
-            Path("/tmp/out.png"), width=464, height=448)
-        self.assertEqual(cmd[cmd.index("--image-path") + 1], "/tmp/source.png")
-        self.assertEqual(cmd[cmd.index("--masked-image-path") + 1], "/tmp/mask.png")
+class MaskedEditCommandTest(unittest.TestCase):
+    def test_masked_edit_uses_qwen_source_mask_dimensions_and_lightning(self):
+        cmd = imagegen.build_masked_edit_command(
+            Path("/x/image-python"), Path("/repo/qwen_masked_edit_runner.py"),
+            DEFAULTS, "換成黑色長褲", Path("/tmp/source.png"),
+            Path("/tmp/mask.png"), Path("/tmp/out.png"),
+            width=464, height=448)
+        self.assertEqual(cmd[:2],
+                         ["/x/image-python", "/repo/qwen_masked_edit_runner.py"])
+        self.assertEqual(cmd[cmd.index("--image-paths") + 1], "/tmp/source.png")
+        self.assertEqual(cmd[cmd.index("--mask-path") + 1], "/tmp/mask.png")
         self.assertEqual(cmd[cmd.index("--width") + 1], "464")
         self.assertEqual(cmd[cmd.index("--height") + 1], "448")
-        self.assertEqual(cmd[cmd.index("--steps") + 1], "20")
-        self.assertEqual(cmd[cmd.index("--guidance") + 1], "30.0")
-        self.assertEqual(cmd[cmd.index("--quantize") + 1], "8")
-        self.assertNotIn("qwen-image-edit", " ".join(cmd).lower())
+        self.assertEqual(cmd[cmd.index("--steps") + 1], "8")
+        self.assertEqual(cmd[cmd.index("--guidance") + 1], "1.0")
+        self.assertEqual(cmd[cmd.index("--base-model") + 1], "qwen-image-edit")
+        self.assertIn("qwen-image-edit-2511-8bit",
+                      cmd[cmd.index("-m") + 1].lower())
+        self.assertEqual(
+            cmd[cmd.index("--lora") + 1],
+            ("lightx2v/Qwen-Image-Edit-2511-Lightning:"
+             "Qwen-Image-Edit-2511-Lightning-8steps-V1.0-bf16.safetensors"))
+        self.assertEqual(cmd[cmd.index("--lora") + 2], "1.0")
+        self.assertIn("--no-bake-lora", cmd)
+        self.assertNotIn("flux", " ".join(cmd).lower())
+
+    def test_masked_edit_runner_discovery_requires_qwen_edit_and_image_python(self):
+        root = Path(tempfile.mkdtemp(prefix="ccb-masked-discovery-"))
+        bin_dir = root / ".venv" / "bin"
+        bin_dir.mkdir(parents=True)
+        self.assertIsNone(imagegen.find_masked_edit_runner(root))
+
+        python = bin_dir / "python"
+        python.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+        self.assertIsNone(imagegen.find_masked_edit_runner(root))
+
+        edit = bin_dir / imagegen.EDIT_RUNNER_NAME
+        edit.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+        expected = Path(imagegen.__file__).with_name(
+            imagegen.MASKED_EDIT_RUNNER_NAME)
+        self.assertEqual(imagegen.find_masked_edit_runner(root), expected)
+
+
+class QwenMaskedRunnerContractTest(unittest.TestCase):
+    """Guard the repo-owned loop that fake shell runners cannot exercise."""
+
+    @staticmethod
+    def _source() -> str:
+        runner = Path(imagegen.__file__).with_name(
+            imagegen.MASKED_EDIT_RUNNER_NAME)
+        return runner.read_text(encoding="utf-8")
+
+    def test_version_guard_precedes_private_mflux_and_mlx_imports(self):
+        source = self._source()
+        guard = source.index("_require_supported_mflux()\n")
+        mlx_import = source.index("import mlx.core as mx")
+        mflux_import = source.index("from mflux.callbacks")
+        self.assertLess(guard, mlx_import)
+        self.assertLess(guard, mflux_import)
+        self.assertIn("PackageNotFoundError", source[:mlx_import])
+
+    def test_mask_clamp_precedes_each_step_preview_callback(self):
+        source = self._source()
+        sigma = source.index("config.scheduler.sigmas[step + 1]")
+        clamp = source.index("latents = mx.where(model_mask, proposed, source_next)")
+        preview = source.index("ctx.in_loop(step, latents")
+        self.assertLess(sigma, clamp)
+        self.assertLess(clamp, preview)
+
+    @unittest.skipUnless(
+        (Path(DEFAULTS["image_root"]) / ".venv" / "bin" / "python").is_file(),
+        "configured image_root Python is not installed",
+    )
+    def test_configured_image_environment_can_import_runner_cli(self):
+        image_python = Path(DEFAULTS["image_root"]) / ".venv" / "bin" / "python"
+        runner = Path(imagegen.__file__).with_name(
+            imagegen.MASKED_EDIT_RUNNER_NAME)
+        completed = subprocess.run(
+            [str(image_python), str(runner), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("--mask-path", completed.stdout)
 
 
 class OutputPathTest(unittest.TestCase):
@@ -335,32 +423,37 @@ class GenerateTest(unittest.TestCase):
         self.assertIsNone(path)
         self.assertIn("找不到原圖", error)
 
-    def test_fill_never_falls_back_when_the_native_runner_is_missing(self):
-        root = Path(tempfile.mkdtemp(prefix="ccb-fill-missing-"))
+    def test_masked_edit_never_falls_back_when_the_qwen_bridge_is_missing(self):
+        root = Path(tempfile.mkdtemp(prefix="ccb-masked-missing-"))
         source = root / "source.png"
         mask = root / "mask.png"
         source.write_bytes(b"source")
         mask.write_bytes(b"mask")
         path, error = imagegen.fill(_cfg(root), "換裝", source, mask)
         self.assertIsNone(path)
-        self.assertIn(imagegen.FILL_RUNNER_NAME, error)
+        self.assertIn(imagegen.MASKED_EDIT_RUNNER_NAME, error)
+        self.assertIn(imagegen.EDIT_RUNNER_NAME, error)
         self.assertIn("不會退回", error)
 
-    def test_fill_uses_prepared_inputs_and_preservation_fence(self):
-        root = _fake_root("""
+    def test_masked_edit_uses_prepared_inputs_and_preservation_fence(self):
+        root = _fake_masked_edit_root("""
+            shift
             while [[ $# -gt 0 ]]; do
-              [[ "$1" == "--image-path" ]] && SOURCE="$2"
-              [[ "$1" == "--masked-image-path" ]] && MASK="$2"
+              [[ "$1" == "--image-paths" ]] && SOURCE="$2"
+              [[ "$1" == "--mask-path" ]] && MASK="$2"
+              [[ "$1" == "-m" ]] && MODEL="$2"
+              [[ "$1" == "--lora" ]] && LORA="$2"
               [[ "$1" == "--output" ]] && OUT="$2"
               shift
             done
-            printf '%s\n%s' "$SOURCE" "$MASK" > "$OUT"
-        """, runner_name=imagegen.FILL_RUNNER_NAME)
+            printf '%s\n%s\n%s\n%s' "$SOURCE" "$MASK" "$MODEL" "$LORA" > "$OUT"
+        """)
         source = root / "source.jpg"
         mask = root / "mask.jpg"
         source.write_bytes(b"source")
         mask.write_bytes(b"mask")
         calls = []
+        generated_payloads = []
 
         def helper(_root, *args):
             calls.append(args)
@@ -370,6 +463,7 @@ class GenerateTest(unittest.TestCase):
                 Path(args[4]).write_bytes(b"prepared mask")
                 return {"width": 464, "height": 448,
                         "original_width": 454, "original_height": 446}, None
+            generated_payloads.append(Path(args[3]).read_text(encoding="utf-8"))
             Path(args[4]).write_bytes(b"pixel-exact composite")
             return {"width": 454, "height": 446}, None
 
@@ -379,13 +473,18 @@ class GenerateTest(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b"pixel-exact composite")
         self.assertEqual([call[0] for call in calls], ["prepare", "composite"])
         self.assertEqual(calls[1][-2:], ("454", "446"))
-        self.assertFalse((root / "output" / ".ccb-fill").exists())
-        generated = Path(calls[1][3])
+        self.assertFalse((root / "output" / ".ccb-masked-edit").exists())
+        generated_args = generated_payloads[0].splitlines()
+        self.assertEqual(generated_args[0], calls[0][3])
+        self.assertEqual(generated_args[1], calls[0][4])
+        self.assertIn("qwen-image-edit-2511-8bit", generated_args[2].lower())
+        self.assertIn("Qwen-Image-Edit-2511-Lightning", generated_args[3])
+        self.assertNotIn("flux", generated_payloads[0].lower())
         # The private generated path was consumed before staging cleanup.
         self.assertIn("generated.png", calls[1][3])
 
-    def test_fill_mask_validation_happens_before_the_expensive_runner(self):
-        root = _fake_root("exit 91", runner_name=imagegen.FILL_RUNNER_NAME)
+    def test_masked_edit_validation_happens_before_the_expensive_runner(self):
+        root = _fake_masked_edit_root("exit 91")
         source = root / "source.png"
         mask = root / "mask.png"
         source.write_bytes(b"source")
@@ -406,8 +505,8 @@ class GenerateTest(unittest.TestCase):
         self.assertEqual(error, "已由使用者停止")
         popen.assert_not_called()
 
-    def test_fill_stopped_after_prepare_never_spawns_flux(self):
-        root = _fake_root("exit 91", runner_name=imagegen.FILL_RUNNER_NAME)
+    def test_masked_edit_stopped_after_prepare_never_spawns_qwen_or_flux(self):
+        root = _fake_masked_edit_root("exit 91")
         source = root / "source.png"
         mask = root / "mask.png"
         source.write_bytes(b"source")
@@ -426,7 +525,7 @@ class GenerateTest(unittest.TestCase):
         self.assertIsNone(path)
         self.assertEqual(error, "已由使用者停止")
         popen.assert_not_called()
-        self.assertFalse((root / "output" / ".ccb-fill").exists())
+        self.assertFalse((root / "output" / ".ccb-masked-edit").exists())
 
 
 class StepwisePreviewTest(unittest.TestCase):

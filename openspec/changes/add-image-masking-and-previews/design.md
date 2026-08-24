@@ -1,6 +1,6 @@
 ## Context
 
-`ccb.imagegen` currently wraps synchronous mflux Qwen generate/edit CLIs, while `ccb.imagejobs` adds a process-local single-worker queue and publishes numeric progress to Qwen, TUI and Web consumers. The installed mflux 0.19 exposes `--stepwise-image-output-dir` on all relevant CLIs, and includes a separate `mflux-generate-fill` backed by FLUX.1-Fill-dev. The Qwen edit CLI does not accept a mask, so whole-image Qwen edit plus post-compositing would not be true mask-conditioned inpainting.
+`ccb.imagegen` currently wraps synchronous mflux Qwen generate/edit CLIs, while `ccb.imagejobs` adds a process-local single-worker queue and publishes numeric progress to Qwen, TUI and Web consumers. The installed mflux 0.19 Qwen edit CLI does not expose a mask argument, but its MLX implementation exposes the source VAE latents, scheduler sigmas and denoising loop needed for the same per-step latent blending used by pipeline-side Qwen inpainting. A repo-owned runner can therefore reuse the configured Qwen Image Edit / Lightning weights without modifying site-packages or downloading another model.
 
 The image manager is intentionally model-agnostic and its snapshots are shared across Python callbacks and JSON/SSE. Web image delivery is restricted to the conversation image store; arbitrary local runner paths must not be sent to browsers. Tests must remain deterministic and cannot download or execute the 30+ GB model.
 
@@ -8,26 +8,25 @@ The image manager is intentionally model-agnostic and its snapshots are shared a
 
 **Goals:**
 
-- Route source + binary mask + prompt through the native FLUX.1-Fill conditioning path.
+- Route source + binary mask + prompt through Qwen Image Edit with the mask applied inside every denoising step.
 - Make generate, edit and fill jobs publish monotonic latest-preview metadata without weakening FIFO, cancellation or final artifact verification.
 - Display previews in Qwen activity, TUI job output and Web job cards through safe served paths.
 - Keep all runner and lifecycle behavior testable with fake subprocesses/files.
 
 **Non-Goals:**
 
-- Adding mask conditioning to the current mflux Qwen-Image-Edit implementation.
 - Pretending a composited whole-image edit is native inpainting.
 - Resumable denoising after process restart.
-- Shipping or automatically pre-downloading FLUX.1-Fill-dev weights.
+- Downloading, invoking or automatically selecting FLUX.1-Fill in this phase.
 - Building a full browser paint-canvas editor in this first change; Web accepts/observes jobs, while masks enter through attached images or explicit TUI paths.
 
 ## Decisions
 
-### Use a dedicated fill runner and explicit fill mode
+### Use a repo-owned Qwen masked-edit runner and retain the fill job mode
 
-Add `imagegen.fill()` and `build_fill_command()` around `mflux-generate-fill`. A fill request requires exactly one source image and one mask, validates readable regular files and matching raster dimensions, and normalizes the mask to a deterministic black/white PNG. White means regenerate and black means preserve. Because mflux rounds dimensions down to multiples of 16, working copies are padded only on the right/bottom and the preservation composite is cropped back to the exact original dimensions; user pixels are never resized. The image job mode becomes `fill`; it never falls back to Qwen edit or generate when the runner/model is unavailable.
+Keep `imagegen.fill()` and the persisted `fill` job mode as operation-level compatibility names, but replace `mflux-generate-fill` with a repo-owned runner executed by the configured image virtualenv. The runner subclasses/reuses mflux Qwen Image Edit, encodes the source once, and after every scheduler step blends generated latents in white cells with source latents noised to the next scheduler sigma in black cells. A fill request requires exactly one source image and one mask, validates readable regular files and matching raster dimensions, and normalizes the mask to a deterministic black/white PNG. White means regenerate and black means preserve. Working copies are padded only on the right/bottom to multiples of 16 and the final preservation composite is cropped back to the exact original dimensions; user pixels are never resized.
 
-Alternative considered: run Qwen-Image-Edit on the whole source and composite only the masked pixels. Rejected because denoising never receives the mask and boundary/context behavior is materially different from true inpainting.
+The masked path uses the same configured Qwen edit model, LoRA, steps and guidance as ordinary edits. It never invokes FLUX, and it fails with an actionable Qwen masked-runner error rather than falling back to text-to-image. Whole-image Qwen edit followed only by output compositing remains rejected because denoising would never receive the mask.
 
 ### Select attached masks by index at the Qwen tool boundary
 
@@ -55,7 +54,7 @@ Internal snapshots may carry an absolute `preview_path` for TUI use, but `as_dic
 
 ## Risks / Trade-offs
 
-- [FLUX.1-Fill-dev requires a large first-use download and gated model access] → detect the runner up front, fail with an actionable model/download message, and never fall back to fake masking.
+- [mflux upgrades can change private Qwen loop internals] → keep the bridge small, pin its expected imports with zero-model tests, and fail capability preflight rather than selecting another model.
 - [Stepwise decoding can materially increase runtime] → keep it opt-in until a real-model benchmark, retain FIFO/concurrency=1, and publish only the latest verified step.
 - [A preview may be observed while still being written] → require the exact mflux filename and a complete PNG end marker before publication.
 - [Preview paths could expose local files over Web] → expose only opaque owned job/revision URLs and remove the absolute field from JSON/SSE.
@@ -64,13 +63,13 @@ Internal snapshots may carry an absolute `preview_path` for TUI use, but `as_dic
 
 ## Migration Plan
 
-1. Add fill/preview settings with backwards-compatible defaults.
+1. Add masked-edit/preview settings with backwards-compatible defaults and stop advertising legacy FLUX-only settings.
 2. Extend imagegen and imagejobs with zero-model unit tests before wiring consumers.
 3. Wire Qwen/TUI/Web consumers and add API/DOM regressions.
 4. Update usage/architecture documentation and run focused, full pytest, and strict OpenSpec validation.
-5. Rollback is code/config-only: disable `image_preview_enabled` or revert the change; existing final outputs and conversations remain valid.
+5. Rollback is code/config-only: disable `image_preview_enabled` or revert the Qwen bridge; existing final outputs, `fill` job records and conversations remain valid.
 
 ## Open Questions
 
 - A browser mask-painting canvas is a natural next step but is intentionally separated from the runner/lifecycle foundation in this change.
-- Real-model latency and quality baselines for FLUX Fill will be recorded after the model is present locally; automated correctness does not depend on that download.
+- Real-model latency, mask-boundary quality and Lightning compatibility are verified against the already cached Qwen Image Edit weights; automated regressions remain zero-model.

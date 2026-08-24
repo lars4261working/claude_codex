@@ -362,8 +362,8 @@ class QwenBackendTest(unittest.TestCase):
         self.assertTrue(any("Qwen-Image-Edit runner" in item
                             for item in result.get("activities", [])))
 
-    def test_masked_edit_fails_preflight_without_fill_runner(self):
-        with tempfile.TemporaryDirectory(prefix="ccb-fill-cap-") as raw:
+    def test_masked_edit_fails_preflight_without_qwen_latent_mask_bridge(self):
+        with tempfile.TemporaryDirectory(prefix="ccb-masked-edit-cap-") as raw:
             source = Path(raw) / "source.png"
             mask = Path(raw) / "mask.png"
             source.write_bytes(b"png")
@@ -375,7 +375,7 @@ class QwenBackendTest(unittest.TestCase):
                             return_value=Path(raw) / "mflux-generate-qwen"), \
                     mock.patch("ccb.chat.backends.imagegen.find_edit_runner",
                                return_value=Path(raw) / "mflux-generate-qwen-edit"), \
-                    mock.patch("ccb.chat.backends.imagegen.find_fill_runner",
+                    mock.patch("ccb.chat.backends.imagegen.find_masked_edit_runner",
                                return_value=None):
                 result = QwenBackend().run(
                     f"請用第二張遮罩做局部重繪：原圖 {source} 遮罩 {mask}",
@@ -383,8 +383,11 @@ class QwenBackendTest(unittest.TestCase):
 
         self.assertFalse(result["ok"])
         self.assertEqual(len(_FakeQwenHandler.requests), request_count)
-        self.assertIn("mflux-generate-fill", result["error"])
-        self.assertTrue(any("不會用整圖改圖" in item
+        self.assertIn("Qwen 遮罩改圖 bridge", result["error"])
+        self.assertIn("qwen_masked_edit_runner.py", result["error"])
+        self.assertNotIn("mflux-generate-fill", result["error"])
+        self.assertNotIn("FLUX.1-Fill", result["error"])
+        self.assertTrue(any("latent-mask bridge" in item
                             for item in result.get("activities", [])))
 
     def test_stop_interrupts_stream_without_unloading_service(self):
