@@ -94,6 +94,19 @@ class ConversationTest(unittest.TestCase):
         self.assertEqual(loaded.messages[-1]["completion"], metrics)
         self.assertNotIn("task_completed", loaded.build_prompt("claude", "繼續"))
 
+    def test_qwen_checkpoint_roundtrip_is_outside_prompt_text(self):
+        checkpoint = {"version": 1, "question": "private task",
+                      "contract": {"require_mutation": True}, "events": []}
+        self.conv.set_qwen_checkpoint(checkpoint)
+        self.conv.save()
+        loaded = Conversation.load(self.dir, self.conv.id)
+        self.assertEqual(loaded.qwen_checkpoint, checkpoint)
+        self.assertNotIn("private task", loaded.build_prompt("qwen", "一般追問"))
+        loaded.set_qwen_checkpoint(None)
+        loaded.save()
+        self.assertNotIn("qwen_checkpoint",
+                         json.loads((self.dir / f"{self.conv.id}.json").read_text()))
+
     def test_load_corrupt_json_returns_none(self):
         (self.dir / "bad123.json").write_text("{oops", encoding="utf-8")
         self.assertIsNone(Conversation.load(self.dir, "bad123"))

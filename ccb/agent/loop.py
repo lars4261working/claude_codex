@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import imagegen
-from . import completion, limits, prompt as prompt_mod
+from . import checkpoint as checkpoint_mod, completion, limits, prompt as prompt_mod
 from .limits import claims_action
 from .client import (ClientError, MlxClient, StreamResult, ToolCall,
                      content_text)
@@ -139,6 +139,11 @@ class LoopConfig:
     ask_timeout: float = limits.DEFAULT_ASK_TIMEOUT
     # 算圖前先放掉 LLM 權重的入口（可逆，見 run_image）；None = 不放
     free_memory: object = None
+    # backend 已挑好的靜態工具包名稱，供 benchmark/完成指標直接讀取。
+    tool_pack: str = "full"
+    # Conversation 提供的原子 checkpoint callback 與本回合明確要求恢復的資料。
+    checkpoint: object = None
+    resume_checkpoint: dict | None = None
 
 
 @dataclass
@@ -205,16 +210,27 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
     if clamped:
         config = dataclasses.replace(config, max_iterations=2)
     turn_started = time.time()
-    result = LoopResult(messages=list(messages))
+    result = LoopResult(messages=[dict(message) for message in messages])
     # 濃縮筆記要知道這回合在問什麼——同一批工具輸出，為了不同的問題該留的重點不一樣
-    question = next((content_text(m.get("content")) for m in reversed(messages)
-                     if m.get("role") == "user"), "")
+    current_question = next((content_text(m.get("content")) for m in reversed(messages)
+                             if m.get("role") == "user"), "")
+    restored = checkpoint_mod.restore_checkpoint(config.resume_checkpoint)
+    question = restored.question if restored else current_question
     source_images = _latest_message_images(messages)
-    contract = completion.infer_contract(
-        question, (spec.name for spec in specs), has_images=bool(source_images))
+    contract = (restored.contract if restored else completion.infer_contract(
+        question, (spec.name for spec in specs), has_images=bool(source_images)))
+    if restored and result.messages:
+        # checkpoint 是 harness 自己驗過的 trusted state，放進 system 而不是偽造
+        # user/tool 訊息；也不修改呼叫端傳入的原始 messages dict。
+        first = dict(result.messages[0])
+        first["content"] = (content_text(first.get("content")) + "\n\n"
+                            + checkpoint_mod.summary(restored))
+        result.messages[0] = first
     schema = openai_schema(specs) if specs else None
     ctx = ToolContext(workspace=workspace, bash_timeout=config.bash_timeout,
-                      result_max_chars=config.result_max_chars)
+                      result_max_chars=config.result_max_chars,
+                      todos=[dict(item) for item in restored.todos] if restored else [],
+                      events=list(restored.events) if restored else [])
     deadline = time.time() + config.turn_timeout
     explore_calls = 0
     ask_calls = 0
@@ -229,8 +245,12 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
     truncated = False
     forced_finish = False        # 已經逼過一次收尾了嗎（見牆鐘那段）
     corrected = False            # 「宣稱做過卻沒動手」只糾正一次（R-H26）
-    completion_corrected = False  # 完成契約缺效果時也只給一次額外工具機會
+    completion_corrections = 0
+    test_repair_attempts = restored.repair_attempts if restored else 0
     false_success_detected = False
+    checkpoint_state = (dict(config.resume_checkpoint)
+                        if isinstance(config.resume_checkpoint, dict) else None)
+    checkpoint_error_noted = False
 
     def note(text: str) -> None:
         result.activities.append(text)
@@ -238,6 +258,30 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             emit("activity", text)
         except Exception:                       # noqa: BLE001 —— UI 出事不該拖垮回合
             pass
+
+    def publish_checkpoint(*, clear: bool = False) -> None:
+        """Persist only trusted compact state; a UI/storage error cannot kill the turn."""
+        nonlocal checkpoint_state, checkpoint_error_noted
+        if config.checkpoint is None or not contract.is_action:
+            return
+        payload = None if clear else checkpoint_mod.build_checkpoint(
+            question, contract, ctx.events, ctx.todos,
+            repair_attempts=test_repair_attempts, previous=checkpoint_state)
+        try:
+            config.checkpoint(payload)
+            checkpoint_state = payload
+        except Exception as exc:  # noqa: BLE001
+            if not checkpoint_error_noted:
+                checkpoint_error_noted = True
+                note(f"checkpoint 寫入失敗，這回合仍會繼續：{type(exc).__name__}：{exc}")
+
+    if restored:
+        note("已恢復上次未完成的 Qwen 任務："
+             + "；".join(completion.missing_labels(
+                 completion.missing_effects(contract, ctx.events))))
+    elif config.resume_checkpoint is not None:
+        note("收到的 checkpoint 格式無效，已忽略並當成新回合")
+    publish_checkpoint()
 
     def mark_incomplete(unmet: tuple[str, ...], candidate: str = "") -> None:
         """所有收尾支線共用的最後防線；不讓熔斷或救援呼叫繞過契約。"""
@@ -584,17 +628,40 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                 labels = completion.missing_labels(unmet)
                 if claims_action(stream.text):
                     false_success_detected = True
-                if not completion_corrected and not last_round:
-                    completion_corrected = True
+                only_tests = set(unmet) == {"tests"}
+                mutation_seq = max((event.sequence for event in ctx.events
+                                    if event.ok and event.tool in
+                                    ("write_file", "edit_file", "apply_patch")
+                                    and event.changed is not False), default=0)
+                failed_test = any(
+                    event.tool in ("run_tests", "run_bash")
+                    and event.sequence > mutation_seq
+                    and (event.timed_out or event.returncode not in (None, 0))
+                    for event in ctx.events)
+                is_test_repair = only_tests and failed_test
+                allowance = (limits.MAX_TEST_REPAIR_CORRECTIONS
+                             if is_test_repair else 1)
+                used = (test_repair_attempts if is_test_repair
+                        else completion_corrections)
+                if used < allowance and not last_round:
+                    if is_test_repair:
+                        test_repair_attempts += 1
+                    else:
+                        completion_corrections += 1
                     phase = completion.derive_phase(contract, ctx.events).value
-                    note("任務尚未完成，阻止提前回答：" + "；".join(labels))
+                    note((f"測試驗證未通過，進入有限回修 "
+                          f"{test_repair_attempts}/{allowance}："
+                          if is_test_repair else
+                          "任務尚未完成，阻止提前回答：") + "；".join(labels))
+                    publish_checkpoint()
                     result.messages.append(_assistant_message(stream.text, []))
                     result.messages.append({
                         "role": "tool", "name": "system", "content": (
                             f"錯誤：你正要結束，但完成契約尚未滿足。"
                             f"目前階段是 {phase}；尚缺：{'；'.join(labels)}。\n"
-                            "請立刻執行缺少的動作：修改請用 edit_file/write_file；"
-                            "測試請用 run_bash 並確認退出碼是 0；圖片任務請真的呼叫 "
+                            "請立刻執行缺少的動作：修改請用 apply_patch/edit_file/"
+                            "write_file；測試優先用 run_tests 並確認退出碼是 0；"
+                            "圖片任務請真的呼叫 "
                             "generate_image。完成後再根據真實結果回答。"
                         )})
                     continue
@@ -661,6 +728,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                 note(spec_summary)
                 output, failed = execute(ctx, call.name, call.arguments)
                 used_chars += len(output)
+                publish_checkpoint()
 
             round_errors += 1 if failed else 0
             result.messages.append({
@@ -775,7 +843,10 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         model_rounds=result.iterations, tool_calls=result.tool_calls,
         input_tokens=total_in, output_tokens=total_out,
         false_success_detected=false_success_detected,
-        outcome_ok=result.ok)
+        outcome_ok=result.ok, tool_pack=config.tool_pack,
+        repair_attempts=test_repair_attempts, resumed=bool(restored))
+    if contract.is_action:
+        publish_checkpoint(clear=bool(result.completion["task_completed"]))
     if result.tool_calls:
         note(f"本回合共呼叫工具 {result.tool_calls} 次、模型 {result.iterations} 輪")
     return result

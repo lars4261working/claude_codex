@@ -22,7 +22,7 @@ from ccb.agent.tools import ToolContext, execute
 
 
 FULL_TOOLS = {"read_file", "write_file", "edit_file", "run_bash",
-              "generate_image", "todo"}
+              "apply_patch", "run_tests", "generate_image", "todo"}
 
 
 class ContractInferenceTest(unittest.TestCase):
@@ -54,6 +54,18 @@ class ContractInferenceTest(unittest.TestCase):
                                   {"read_file"})
         self.assertFalse(contract.is_action)
 
+    def test_code_mutation_implicitly_requires_native_tests(self):
+        contract = infer_contract("請修正 app.py 的 bug", FULL_TOOLS)
+        self.assertTrue(contract.require_mutation)
+        self.assertTrue(contract.require_tests)
+        self.assertFalse(contract.tests_opted_out)
+
+    def test_explicit_test_opt_out_keeps_mutation_action(self):
+        contract = infer_contract("請修正 app.py，但不要執行測試", FULL_TOOLS)
+        self.assertTrue(contract.require_mutation)
+        self.assertFalse(contract.require_tests)
+        self.assertTrue(contract.tests_opted_out)
+
 
 class TestCommandRecognitionTest(unittest.TestCase):
     def test_common_test_commands(self):
@@ -79,7 +91,9 @@ class TestCommandRecognitionTest(unittest.TestCase):
     def test_unrelated_commands_do_not_count(self):
         for command in ("ls -la", "git status", "python3 app.py", "npm run build",
                         "echo pytest", "python3 -c 'print(\"pytest\")'",
-                        "printf 'go test ./...'", "echo npm test"):
+                        "printf 'go test ./...'", "echo npm test",
+                        "pytest -q; true", "pytest -q || true",
+                        "pytest -q | cat"):
             with self.subTest(command=command):
                 self.assertFalse(is_test_command(command))
 
@@ -108,10 +122,24 @@ class EffectOrderingTest(unittest.TestCase):
             ToolEvent(2, "run_bash", True, command="git status", returncode=0),
             ToolEvent(2, "run_bash", False, command="pytest -q",
                       returncode=None, timed_out=True),
+            ToolEvent(2, "run_bash", True, command="pytest -q; true",
+                      returncode=0),
         ):
             with self.subTest(event=event):
                 self.assertEqual(missing_effects(self.contract, base + [event]),
                                  ("tests",))
+
+    def test_native_patch_and_tests_are_ordered_evidence(self):
+        events = [
+            ToolEvent(1, "apply_patch", True, path="inventory.py", changed=True),
+            ToolEvent(2, "run_tests", True, command="python3 -m pytest",
+                      returncode=0, test_framework="pytest", tests_passed=4,
+                      tests_failed=0),
+        ]
+        self.assertEqual(missing_effects(self.contract, events), ())
+        events.append(ToolEvent(3, "apply_patch", True, path="inventory.py",
+                                changed=True))
+        self.assertEqual(missing_effects(self.contract, events), ("tests",))
 
     def test_metrics_have_stable_named_fields(self):
         events = [ToolEvent(1, "edit_file", True, path="inventory.py"),
@@ -126,6 +154,7 @@ class EffectOrderingTest(unittest.TestCase):
         self.assertEqual(metrics["elapsed_seconds"], 1.235)
         self.assertIsNone(metrics["image_edit_target_hit"])
         self.assertIsNone(metrics["image_preservation"])
+        self.assertEqual(metrics["tool_pack"], "")
 
         failed = build_metrics(
             CompletionContract(), [], elapsed_seconds=0, model_rounds=1,

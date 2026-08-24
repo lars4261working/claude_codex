@@ -43,6 +43,10 @@ class Conversation:
         # 應該還是跟同一個 AI 講話。不記住的話會悄悄退回 auto，而預設路由表
         # 裡沒有 qwen，使用者就會發現「我明明開 Qwen 卻是 Claude 回話」。
         self.ui: dict = data.get("ui") or {}
+        # 一場對話最多一個未完成的 Qwen action checkpoint。舊檔沒有這欄時
+        # 自然是 None；格式驗證在 agent.checkpoint，Conversation 只負責保存。
+        checkpoint = data.get("qwen_checkpoint")
+        self.qwen_checkpoint: dict | None = checkpoint if isinstance(checkpoint, dict) else None
         # 每個後端都補齊預設，避免舊檔或未來新增後端時 build_prompt KeyError
         self.backends: dict = {
             name: {"session_id": None, "seen": 0} for name in BACKENDS
@@ -100,12 +104,15 @@ class Conversation:
     # ------------------------------------------------------------ 持久化
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "id": self.id, "title": self.title,
             "created": self.created, "updated": self.updated,
             "messages": self.messages, "backends": self.backends,
             "ui": self.ui,
         }
+        if self.qwen_checkpoint is not None:
+            data["qwen_checkpoint"] = self.qwen_checkpoint
+        return data
 
     def save(self) -> None:
         self.chat_dir.mkdir(parents=True, exist_ok=True)
@@ -118,6 +125,10 @@ class Conversation:
 
     def delete(self) -> None:
         (self.chat_dir / f"{self.id}.json").unlink(missing_ok=True)
+
+    def set_qwen_checkpoint(self, value: dict | None) -> None:
+        """Set/clear trusted machine state; caller decides when to save atomically."""
+        self.qwen_checkpoint = dict(value) if isinstance(value, dict) else None
 
     # ------------------------------------------------------------ 訊息
 

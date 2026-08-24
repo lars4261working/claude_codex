@@ -36,6 +36,10 @@ class ToolEvent:
     artifact: str | None = None
     # None 保留給舊事件／非寫入工具；False 代表工具成功回傳但內容其實沒變。
     changed: bool | None = None
+    test_framework: str | None = None
+    tests_passed: int | None = None
+    tests_failed: int | None = None
+    tests_skipped: int | None = None
 
 
 @dataclass(frozen=True)
@@ -43,6 +47,7 @@ class CompletionContract:
     require_mutation: bool = False
     require_tests: bool = False
     require_image: bool = False
+    tests_opted_out: bool = False
 
     @property
     def required_effects(self) -> tuple[str, ...]:
@@ -79,6 +84,12 @@ _READ_ONLY = re.compile(
     re.IGNORECASE,
 )
 
+_TEST_OPT_OUT = re.compile(
+    r"(?:不要|不用|不必|無需|跳過).{0,8}(?:跑|執行|運行)?(?:任何|全部|所有)?測試|"
+    r"(?:do\s+not|don't|dont)\s+(?:run\s+)?tests?|skip\s+(?:the\s+)?tests?",
+    re.IGNORECASE,
+)
+
 
 def infer_contract(text: str, tool_names: Iterable[str], *,
                    has_images: bool = False) -> CompletionContract:
@@ -95,6 +106,10 @@ def infer_contract(text: str, tool_names: Iterable[str], *,
     # 「不要只說明」其實是在加強行動要求，不能被下面的「只說明」排除。
     guard = re.sub(r"(?:不要|不可)只(?:做)?(?:說明|分析|解釋)", "", body,
                    flags=re.IGNORECASE)
+    # 「請修正，但不要跑測試」仍是 mutation；先拿掉 opt-out，避免 _READ_ONLY
+    # 裡的「不要執行」把整個動作任務誤判成唯讀。
+    tests_opted_out = bool(_TEST_OPT_OUT.search(body))
+    guard = _TEST_OPT_OUT.sub("", guard)
     read_only = bool(_READ_ONLY.search(guard))
 
     image_requested = bool(
@@ -134,13 +149,19 @@ def infer_contract(text: str, tool_names: Iterable[str], *,
     # 圖片編輯是獨立效果，不把它誤算成程式檔案 mutation。
     require_image = image_requested and "generate_image" in names and not read_only
     require_mutation = mutation_requested and bool(
-        {"write_file", "edit_file"} & names)
-    require_tests = tests_requested and "run_bash" in names
-    return CompletionContract(require_mutation, require_tests, require_image)
+        {"write_file", "edit_file", "apply_patch"} & names)
+    can_test = bool({"run_bash", "run_tests"} & names)
+    # 原生 run_tests 可用時，修改程式本身就帶驗證義務；使用者可明確 opt out。
+    require_tests = (tests_requested or
+                     (mutation_requested and "run_tests" in names)) \
+        and can_test and not tests_opted_out
+    return CompletionContract(require_mutation, require_tests, require_image,
+                              tests_opted_out=bool(mutation_requested
+                                                   and tests_opted_out))
 
 
 def is_test_command(command: str) -> bool:
-    """辨識真的位於 shell 命令位置的測試 runner，不把 echo/字串內容當證據。"""
+    """辨識退出碼可靠的測試 runner，不把 echo 或被遮蔽的失敗當證據。"""
     try:
         lexer = shlex.shlex(str(command or ""), posix=True,
                            punctuation_chars=";&|")
@@ -151,9 +172,11 @@ def is_test_command(command: str) -> bool:
         return False
 
     segments: list[list[str]] = []
+    operators: list[str] = []
     current: list[str] = []
     for token in tokens:
         if token and all(char in ";&|" for char in token):
+            operators.append(token)
             if current:
                 segments.append(current)
                 current = []
@@ -161,7 +184,11 @@ def is_test_command(command: str) -> bool:
             current.append(token)
     if current:
         segments.append(current)
-    return any(_is_test_segment(segment) for segment in segments)
+    # pipe 與 `||` 的整體退出碼不可靠；`pytest || true` 是最典型的假成功。
+    # `cd app && pytest` 則安全，因為最後退出碼仍是最後那個測試 runner。
+    if any("|" in operator or operator == "&" for operator in operators):
+        return False
+    return bool(segments and _is_test_segment(segments[-1]))
 
 
 _PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?$", re.IGNORECASE)
@@ -217,7 +244,8 @@ def satisfied_effects(contract: CompletionContract,
     items = list(events)
     satisfied: set[str] = set()
     mutation_events = [e for e in items
-                       if e.ok and e.tool in ("write_file", "edit_file")
+                       if e.ok and e.tool in ("write_file", "edit_file",
+                                              "apply_patch")
                        and e.changed is not False]
     image_events = [e for e in items if e.ok and e.tool == "generate_image"
                     and e.artifact and _artifact_exists(e.artifact)]
@@ -227,7 +255,8 @@ def satisfied_effects(contract: CompletionContract,
         satisfied.add("image")
 
     last_change = max((e.sequence for e in mutation_events + image_events), default=0)
-    if any(e.tool == "run_bash" and is_test_command(e.command or "")
+    if any(e.tool in ("run_bash", "run_tests")
+           and (e.tool == "run_tests" or is_test_command(e.command or ""))
            and not e.timed_out and e.returncode == 0 and e.sequence > last_change
            for e in items):
         satisfied.add("tests")
@@ -270,7 +299,10 @@ def build_metrics(contract: CompletionContract, events: Iterable[ToolEvent], *,
                   elapsed_seconds: float, model_rounds: int, tool_calls: int,
                   input_tokens: int, output_tokens: int,
                   false_success_detected: bool,
-                  outcome_ok: bool = True) -> dict:
+                  outcome_ok: bool = True,
+                  tool_pack: str = "",
+                  repair_attempts: int = 0,
+                  resumed: bool = False) -> dict:
     items = list(events)
     satisfied = satisfied_effects(contract, items)
     missing = [e for e in contract.required_effects if e not in satisfied]
@@ -285,6 +317,10 @@ def build_metrics(contract: CompletionContract, events: Iterable[ToolEvent], *,
         "tool_calls": int(tool_calls),
         "input_tokens": int(input_tokens),
         "output_tokens": int(output_tokens),
+        "tool_pack": str(tool_pack or ""),
+        "tests_opted_out": bool(contract.tests_opted_out),
+        "repair_attempts": max(0, int(repair_attempts)),
+        "resumed": bool(resumed),
         "image_edit_target_hit": None,
         "image_preservation": None,
     }

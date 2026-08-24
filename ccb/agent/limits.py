@@ -60,6 +60,7 @@ MAX_ITERATIONS_CEILING = 40
 DEFAULT_TURN_TIMEOUT = 900       # 一個回合的牆鐘上限（秒）
 MAX_CONSECUTIVE_TOOL_ERRORS = 3  # 連續工具錯誤達此數即熔斷（來自 Claude Code 實務值）
 MAX_REPEATED_CALLS = 3           # 同一個 (工具, 參數) 重複到第幾次就拒絕執行
+MAX_TEST_REPAIR_CORRECTIONS = 2  # 測試失敗後，模型企圖收尾時最多再給幾次修正輪
 
 # ---- 收尾（最終回答）---------------------------------------------------
 # 「收尾」那幾次模型呼叫的獨立 token 預算：關掉工具逼出答案、熔斷、補救、續寫。

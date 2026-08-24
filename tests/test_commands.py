@@ -116,6 +116,45 @@ class DispatchTest(unittest.TestCase):
         self.assertEqual(data["title"], "新標題")
 
 
+class ContinueTaskCommandTest(unittest.TestCase):
+    @staticmethod
+    def checkpoint():
+        from ccb.agent.checkpoint import build_checkpoint
+        from ccb.agent.completion import CompletionContract, ToolEvent
+        return build_checkpoint(
+            "請修正 secret-file.py", CompletionContract(
+                require_mutation=True, require_tests=True),
+            [ToolEvent(1, "edit_file", True,
+                       path="/private/secret-file.py", changed=True)], [])
+
+    def test_continue_without_checkpoint_reports_no_task(self):
+        ctl = make_controller()
+        ctl.handle_input("/continue")
+        self.assertFalse(ctl.busy)
+        self.assertTrue(any("沒有可續跑" in note for note in ctl.notices))
+
+    def test_continue_switches_to_qwen_and_passes_checkpoint(self):
+        qwen = make_fake(reply="繼續完成")
+        ctl = make_controller({"claude": make_fake(), "codex": make_fake(),
+                               "qwen": qwen})
+        ctl.conv.set_qwen_checkpoint(self.checkpoint())
+        ctl.conv.save()
+        ctl.handle_input("/continue")
+        wait_idle(ctl)
+        self.assertEqual(ctl.mode, "qwen")
+        cfg = qwen.last_call["options"]["qwen"]
+        self.assertTrue(cfg["resume_requested"])
+        self.assertEqual(cfg["resume_checkpoint"]["version"], 1)
+
+    def test_status_shows_missing_effects_but_not_raw_paths(self):
+        ctl = make_controller()
+        ctl.conv.set_qwen_checkpoint(self.checkpoint())
+        shown = "\n".join(ctl.status_lines())
+        self.assertIn("/continue", shown)
+        self.assertIn("測試", shown)
+        self.assertNotIn("/private/secret-file.py", shown)
+
+
 # ------------------------------------------------------------------ 3. 後端選擇持久化（本次的 bug）
 
 class BackendPersistenceTest(unittest.TestCase):

@@ -497,6 +497,120 @@ class CompletionContractLoopTest(LoopTestBase):
         self.assertIn("第二行", (self.root / "a.txt").read_text())
 
 
+class ResumableExecutionTest(LoopTestBase):
+    def setUp(self):
+        super().setUp()
+        (self.root / "test_ok.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n"
+            "    def test_ok(self): self.assertTrue(True)\n"
+            "if __name__ == '__main__': unittest.main()\n",
+            encoding="utf-8")
+
+    @staticmethod
+    def messages(text):
+        return [{"role": "system", "content": "系統"},
+                {"role": "user", "content": text}]
+
+    def test_code_mutation_implicitly_requires_a_later_test(self):
+        result = self.run_loop([
+            turn(tool_calls=[("edit_file", {"path": "a.txt",
+                                             "old_text": "第二行",
+                                             "new_text": "修改後"})]),
+            turn(text="已修正"),
+            turn(tool_calls=[("run_tests", {"command": "python3 test_ok.py"})]),
+            turn(text="修正與驗證完成。"),
+        ], messages=self.messages("請修正程式檔案 a.txt"), max_iterations=8)
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(result.completion["required_effects"],
+                         ["mutation", "tests"])
+        self.assertEqual(result.completion["repair_attempts"], 0)
+        self.assertTrue(any("尚未在最後修改後" in note
+                            for note in self.activities()))
+
+    def test_explicit_test_opt_out_allows_verified_mutation_only(self):
+        result = self.run_loop([
+            turn(tool_calls=[("edit_file", {"path": "a.txt",
+                                             "old_text": "第二行",
+                                             "new_text": "修改後"})]),
+            turn(text="已依要求修改，沒有跑測試。"),
+        ], messages=self.messages("請修正程式檔案 a.txt，但不要執行測試"),
+           max_iterations=5)
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(result.completion["required_effects"], ["mutation"])
+        self.assertTrue(result.completion["tests_opted_out"])
+
+    def test_failed_test_gets_bounded_repair_and_can_succeed(self):
+        result = self.run_loop([
+            turn(tool_calls=[("edit_file", {"path": "a.txt",
+                                             "old_text": "第二行",
+                                             "new_text": "壞掉"})]),
+            turn(tool_calls=[("run_tests", {"command":
+                 "python3 -m unittest definitely_missing_test_module"})]),
+            turn(text="先完成了"),
+            turn(tool_calls=[("edit_file", {"path": "a.txt",
+                                             "old_text": "壞掉",
+                                             "new_text": "修好"})]),
+            turn(tool_calls=[("run_tests", {"command": "python3 test_ok.py"})]),
+            turn(text="修正與測試完成。"),
+        ], messages=self.messages("請修正程式檔案 a.txt"), max_iterations=10)
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(result.completion["repair_attempts"], 1)
+        self.assertTrue(any("有限回修 1/2" in note for note in self.activities()))
+
+    def test_failed_tests_stop_after_two_repair_corrections(self):
+        failure = ("run_tests", {"command":
+                   "python3 -m unittest definitely_missing_test_module"})
+        result = self.run_loop([
+            turn(tool_calls=[("edit_file", {"path": "a.txt",
+                                             "old_text": "第二行",
+                                             "new_text": "壞掉"})]),
+            turn(tool_calls=[failure]),
+            turn(text="完成一"),
+            turn(tool_calls=[failure]),
+            turn(text="完成二"),
+            turn(tool_calls=[failure]),
+            turn(text="完成三"),
+        ], messages=self.messages("請修正程式檔案 a.txt"), max_iterations=12)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.completion["repair_attempts"], 2)
+        self.assertEqual(result.completion["missing_effects"], ["tests"])
+
+    def test_resume_restores_order_and_clears_only_after_success(self):
+        from ccb.agent.checkpoint import build_checkpoint
+        from ccb.agent.completion import CompletionContract, ToolEvent
+        raw = build_checkpoint(
+            "請修正程式檔案 a.txt",
+            CompletionContract(require_mutation=True, require_tests=True),
+            [ToolEvent(1, "run_tests", True, command="python3 test_ok.py",
+                       returncode=0),
+             ToolEvent(2, "edit_file", True, path=str(self.root / "a.txt"),
+                       changed=True)],
+            [{"status": "in_progress", "content": "重新跑測試"}])
+        saved = []
+        result = self.run_loop([
+            turn(tool_calls=[("run_tests", {"command": "python3 test_ok.py"})]),
+            turn(text="續跑完成。"),
+        ], messages=self.messages("繼續上次未完成的任務"),
+           resume_checkpoint=raw, checkpoint=saved.append, max_iterations=6)
+        self.assertTrue(result.ok, result.error)
+        self.assertTrue(result.completion["resumed"])
+        self.assertEqual(result.completion["missing_effects"], [])
+        self.assertIsNone(saved[-1], "驗證完成後才清 checkpoint")
+        self.assertIn("可信任的未完成任務 checkpoint",
+                      self.request(0)["messages"][0]["content"])
+
+    def test_stop_preserves_initial_action_checkpoint(self):
+        saved = []
+        result = self.run_loop(
+            [turn(text="不應呼叫")],
+            messages=self.messages("請修正程式檔案 a.txt"),
+            checkpoint=saved.append, stopped=lambda: True)
+        self.assertFalse(result.ok)
+        self.assertTrue(saved)
+        self.assertIsInstance(saved[-1], dict)
+        self.assertEqual(saved[-1]["missing_effects"], ["mutation", "tests"])
+
+
 class UncappedRoundsTest(LoopTestBase):
     """主迴圈可以不限輪數（兩份參考實作都是這樣），牆鐘接手當煞車。"""
 

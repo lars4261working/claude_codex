@@ -2,7 +2,7 @@
 
     sandbox.py   工作區邊界、權限等級、危險指令攔截
     limits.py    所有輸出上限與截斷（單一定義處）
-    tools.py     7 個工具的 schema 與實作
+    tools.py     靜態工具 registry、動態工具包與實作
     prompt.py    系統提示詞、專案記憶、代理狀態列
     client.py    mlx_lm server 串流客戶端 + tool_call 解析
     loop.py      agentic 迴圈（約束 / 驗證 / 糾正 / 收斂）

@@ -38,17 +38,21 @@
   （工具層開啟後一回合會呼叫模型多次，這不是整回合輸出上限）。
   **寫最終答案的那幾次呼叫另有預算**（`qwen_final_max_tokens`，預設 8192，
   且一律不思考）；真的還是寫不完會自動接續，不會把半句話丟給你。
-- **Qwen 工具層**：Qwen 不只是本機聊天，而是**有工具的本機代理**——內建
-  `read_file` / `write_file` / `edit_file` / `list_dir` / `glob_files` /
-  `search_text` / `run_bash` / `explore` / `generate_image` 共 9 個工具，
-  能實際讀寫專案檔案、搜尋內容、執行指令、生圖。要看很多檔案才答得出來的問題
+- **Qwen 工具層**：Qwen 不只是本機聊天，而是**有工具的本機代理**——註冊
+  15 個檔案、patch、Git、測試、shell、規劃、探索與圖片工具，並依 chat / read /
+  coding / image 任務只注入必要工具；意圖不明才保守使用完整集合。它能實際
+  讀寫專案檔案、套用 patch、解析測試結果及生圖。要看很多檔案才答得出來的問題
   可以派 `explore` 唯讀子代理去查，回到上下文的只有一段筆記，主對話不會被
   檔案原文塞爆。
+- **Qwen 任務續跑**：需要改檔、測試或改圖的回合會在起始與每個工具邊界保存
+  最小化 checkpoint；按 `/stop`、逾時或服務中斷後可用 `/continue` 接著完成。
+  checkpoint 只保留完成契約、順序化效果與待辦，不保存思考、原始工具輸出或
+  一般 shell 指令；只有修改與驗證都完成才會清除。
 - **本機生圖**：`/image <描述>` 用 mflux + MLX 跑 Qwen-Image-2512，1328×1328
   一張約兩分鐘，中文字渲染精準。自動路由判定「要生圖」時也走本機——
   **畫圖也不必離開這台電腦**。環境在 `image_root`（預設 `~/Desktop/qwen_2512`）。預設權限 `workspace-write`（限制在專案目錄內，破壞性與網路
   指令一律擋下）、預設離線（連網指令一律擋下，維持「對話不離開這台 Mac」
-  的承諾）、一個回合最多來回 12 輪「模型→工具→模型」。不開對話也能查
+  的承諾）、一個回合最多來回 20 輪「模型→工具→模型」。不開對話也能查
   目前設定：`ccb tools`。完整設定見下方表格，設計細節見
   [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 - **自動模式**（預設）：便宜模型判斷意圖後自動路由——找檔案→Claude Sonnet、
@@ -222,13 +226,14 @@ ccb sync --recent        # 重新匯入最近一個 session
 | 設定名 | 預設值 | 說明 |
 |---|---|---|
 | `qwen_tools` | `true` | 關閉後退回純聊天模式，Qwen 不會讀檔、改檔、跑指令 |
+| `qwen_dynamic_tools` | `true` | 依 chat / read / coding / image 任務只注入必要工具；意圖不明時使用完整集合 |
 | `qwen_permission` | `"workspace-write"` | 權限等級：`read-only`（只讀）/ `workspace-write`（可在專案內寫檔與執行指令，預設）/ `full-access`（解除路徑邊界與危險指令攔截，等同把 shell 交給模型） |
 | `qwen_extra_roots` | `[]` | 額外的**唯讀**根目錄，允許在專案外讀取（寫入仍只能在專案內）；也可在對話中用 `/scope <目錄>` 臨時加，差別是 `/scope` 只在本次工作階段生效 |
 | `qwen_allow_network` | `false` | 預設離線；開啟後 `curl` / `git clone` / `pip install` 等網路指令才會放行 |
-| `qwen_tool_names` | `[]` | 只開放清單內的工具；空清單＝權限允許的全部 7 個 |
+| `qwen_tool_names` | `[]` | 只開放清單內的工具；空清單＝權限允許的全部 15 個註冊工具 |
 | `qwen_bash_denylist` | `[]` | 專案自訂的指令黑名單（正規表示式），疊加在內建規則之上 |
 | `qwen_project_memory` | `true` | 是否把專案根的 `CLAUDE.md` / `AGENTS.md` / `QWEN.md` 載入系統提示詞 |
-| `qwen_max_iterations` | `12` | 一個回合最多幾輪「模型→工具→模型」；最後一輪會關閉工具，逼模型給出最終回答 |
+| `qwen_max_iterations` | `20` | 一個回合最多幾輪「模型→工具→模型」；最後一輪會關閉工具，逼模型給出最終回答 |
 | `qwen_turn_timeout` | `900` | 一個回合的牆鐘時間上限（秒） |
 | `qwen_tool_output_chars` | `20000` | 單次工具結果回給模型的字元上限（超過取頭尾） |
 | `qwen_tool_budget_chars` | `120000` | 一個回合所有工具結果加總的字元預算，用完就強制收尾 |
@@ -236,7 +241,7 @@ ccb sync --recent        # 重新匯入最近一個 session
 
 > 這些設定只影響 Qwen；Claude/Codex 的權限另由 `claude_permission` /
 > `codex_sandbox` 控制（見上方指令一覽）。設計理由（為什麼是硬邊界/軟邊界、
-> 為什麼只給 7 個工具）見 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+> 為什麼採用靜態 registry 與動態工具包）見 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ## 對話壓縮與 TUI 設定
 
@@ -290,7 +295,8 @@ claude_codex/
 │   ├── agent/               #   本機 Qwen 的代理層（工具、沙箱、迴圈）
 │   │   ├── sandbox.py       #     工作區邊界、權限等級、危險指令攔截
 │   │   ├── limits.py        #     所有輸出上限與截斷（單一定義處）
-│   │   ├── tools.py         #     7 個工具的 schema 與實作
+│   │   ├── tools.py         #     靜態工具 registry、動態工具包與實作
+│   │   ├── checkpoint.py    #     未完成 Qwen 任務的最小化斷點與恢復
 │   │   ├── prompt.py        #     系統提示詞、專案記憶、代理狀態列
 │   │   ├── client.py        #     mlx_lm server 串流客戶端 + tool_call 解析
 │   │   └── loop.py          #     agentic 迴圈（約束 / 驗證 / 糾正 / 收斂）

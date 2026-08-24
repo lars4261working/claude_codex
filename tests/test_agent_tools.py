@@ -1,4 +1,4 @@
-"""工具層測試：Workspace 沙箱（路徑邊界／權限／指令攔截）與 11 個工具。
+"""工具層測試：Workspace 沙箱（路徑邊界／權限／指令攔截）與原生工具。
 
 涵蓋 ccb/agent/sandbox.py、ccb/agent/tools.py、ccb/agent/limits.py。
 一律用 tempfile 建暫存工作區，絕不碰使用者的真實檔案；不執行任何網路或
@@ -7,6 +7,7 @@
 
 import dataclasses
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,6 +24,7 @@ from ccb.agent.tools import (
     available_tools,
     execute,
     openai_schema,
+    select_tools_for_task,
 )
 
 
@@ -139,13 +141,14 @@ class PermissionLevelTest(_TmpDirMixin, unittest.TestCase):
         ws = self.ws(permission="read-only")
         names = {spec.name for spec in available_tools(ws)}
         self.assertEqual(names, {"read_file", "list_dir", "glob_files",
-                                 "search_text", "explore", "todo", "ask_user"})
+                                 "search_text", "explore", "todo", "ask_user",
+                                 "git_status", "git_diff"})
 
     def test_workspace_write_exposes_every_tool(self):
         ws = self.ws(permission="workspace-write")
         names = {spec.name for spec in available_tools(ws)}
         self.assertEqual(names, set(TOOLS.keys()))
-        self.assertEqual(len(names), 11)
+        self.assertEqual(len(names), 15)
 
     def test_read_only_execute_rejects_write_file(self):
         ctx = self.ctx(permission="read-only")
@@ -728,6 +731,161 @@ class AskUserToolTest(_TmpDirMixin, unittest.TestCase):
         self.assertFalse(failed)
         self.assertEqual(out, "Studio")
         self.assertEqual(seen, {"q": "改成哪個字？", "o": "Studio|Channel|Anime"})
+
+
+class NativeCodingToolsTest(_TmpDirMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+
+    def test_apply_patch_changes_file_and_records_evidence(self):
+        _mk(self.root, "app.py", "old\nkeep\n")
+        patch = ("--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,2 @@\n"
+                 "-old\n+new\n keep\n")
+        ctx = self.ctx()
+        out, failed = execute(ctx, "apply_patch", {"patch": patch})
+        self.assertFalse(failed, out)
+        self.assertEqual((self.root / "app.py").read_text(), "new\nkeep\n")
+        self.assertEqual(ctx.events[-1].tool, "apply_patch")
+        self.assertTrue(ctx.events[-1].changed)
+
+    def test_apply_patch_preflight_is_atomic(self):
+        _mk(self.root, "a.txt", "one\n")
+        _mk(self.root, "b.txt", "two\n")
+        patch = ("--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+ONE\n"
+                 "--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-missing\n+TWO\n")
+        out, failed = execute(self.ctx(), "apply_patch", {"patch": patch})
+        self.assertTrue(failed)
+        self.assertIn("預檢失敗", out)
+        self.assertEqual((self.root / "a.txt").read_text(), "one\n")
+        self.assertEqual((self.root / "b.txt").read_text(), "two\n")
+
+    def test_apply_patch_rejects_escape_delete_and_rename(self):
+        cases = {
+            "escape": "--- a/../x\n+++ b/../x\n@@ -0,0 +1 @@\n+x\n",
+            "delete": "--- a/a.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n",
+            "rename": "--- a/a.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-x\n+y\n",
+        }
+        for name, patch in cases.items():
+            with self.subTest(name=name):
+                out, failed = execute(self.ctx(), "apply_patch", {"patch": patch})
+                self.assertTrue(failed)
+
+    def test_apply_patch_rejects_hidden_extended_rename_and_symlink(self):
+        cases = {
+            "extra-rename-block": (
+                "diff --git a/safe.txt b/safe.txt\n"
+                "--- a/safe.txt\n+++ b/safe.txt\n@@ -0,0 +1 @@\n+safe\n"
+                "diff --git a/old.txt b/new.txt\n"
+                "similarity index 100%\nrename from old.txt\nrename to new.txt\n"
+            ),
+            "symlink": (
+                "diff --git a/link b/link\nnew file mode 120000\n"
+                "--- /dev/null\n+++ b/link\n@@ -0,0 +1 @@\n+../outside\n"
+            ),
+        }
+        for name, patch in cases.items():
+            with self.subTest(name=name):
+                out, failed = execute(self.ctx(), "apply_patch", {"patch": patch})
+                self.assertTrue(failed, out)
+
+    def test_git_status_and_diff_work_in_read_only_mode(self):
+        _mk(self.root, "tracked.txt", "before\n")
+        subprocess.run(["git", "add", "tracked.txt"], cwd=self.root, check=True)
+        subprocess.run(["git", "-c", "user.name=Test", "-c",
+                        "user.email=test@example.com", "commit", "-qm", "base"],
+                       cwd=self.root, check=True)
+        (self.root / "tracked.txt").write_text("after\n")
+        ctx = self.ctx(permission="read-only")
+        status, failed = execute(ctx, "git_status", {})
+        self.assertFalse(failed, status)
+        self.assertIn("tracked.txt", status)
+        diff, failed = execute(ctx, "git_diff", {"path": "tracked.txt"})
+        self.assertFalse(failed, diff)
+        self.assertIn("-before", diff)
+        self.assertIn("+after", diff)
+
+    def test_run_tests_rejects_non_test_and_parses_unittest(self):
+        _mk(self.root, "tests/test_ok.py",
+            "import unittest\nclass T(unittest.TestCase):\n"
+            " def test_ok(self): self.assertTrue(True)\n")
+        ctx = self.ctx()
+        out, failed = execute(ctx, "run_tests", {"command": "echo pytest"})
+        self.assertTrue(failed)
+        self.assertIn("一般指令", out)
+
+        out, failed = execute(ctx, "run_tests", {
+            "command": "python3 -m unittest discover -s tests -v"})
+        self.assertFalse(failed, out)
+        event = ctx.events[-1]
+        self.assertTrue(event.ok)
+        self.assertEqual(event.returncode, 0)
+        self.assertEqual(event.test_framework, "python-unittest")
+        self.assertEqual(event.tests_passed, 1)
+        self.assertEqual(event.tests_failed, 0)
+
+    def test_run_tests_never_executes_shell_chains(self):
+        _mk(self.root, "tests/test_ok.py",
+            "import unittest\nclass T(unittest.TestCase):\n"
+            " def test_ok(self): self.assertTrue(True)\n")
+        marker = self.root / "should-not-exist"
+        for command in (
+                "python3 -m unittest; touch should-not-exist",
+                "touch should-not-exist; python3 -m unittest"):
+            with self.subTest(command=command):
+                out, failed = execute(self.ctx(), "run_tests", {"command": command})
+                self.assertTrue(failed, out)
+                self.assertFalse(marker.exists())
+
+    def test_run_tests_auto_detects_unittest_layout(self):
+        _mk(self.root, "tests/test_ok.py",
+            "import unittest\nclass T(unittest.TestCase):\n"
+            " def test_ok(self): self.assertEqual(1, 1)\n")
+        out, failed = execute(self.ctx(), "run_tests", {})
+        self.assertFalse(failed, out)
+        self.assertIn("runner=python-unittest", out)
+
+
+class ToolPackSelectionTest(_TmpDirMixin, unittest.TestCase):
+    def specs(self):
+        return available_tools(self.ws())
+
+    def names(self, text, *, images=False):
+        pack, specs = select_tools_for_task(self.specs(), text, has_images=images)
+        return pack, {spec.name for spec in specs}
+
+    def test_chat_pack_has_no_workspace_tools(self):
+        pack, names = self.names("你好，今天心情如何？")
+        self.assertEqual(pack, "chat")
+        self.assertEqual(names, set())
+
+    def test_coding_pack_has_native_tools_but_not_image(self):
+        pack, names = self.names("請修正 app.py 的 bug 並跑測試")
+        self.assertEqual(pack, "coding")
+        self.assertTrue({"apply_patch", "git_diff", "run_tests"} <= names)
+        self.assertNotIn("generate_image", names)
+
+    def test_document_path_mutation_gets_coding_tools(self):
+        pack, names = self.names("請更新 README.md 的安裝說明")
+        self.assertEqual(pack, "coding")
+        self.assertIn("apply_patch", names)
+
+    def test_image_pack_excludes_shell_and_code_writes(self):
+        pack, names = self.names("把裙子改成褲子，其他不變", images=True)
+        self.assertEqual(pack, "image")
+        self.assertIn("generate_image", names)
+        self.assertNotIn("run_bash", names)
+        self.assertNotIn("edit_file", names)
+
+    def test_read_and_ambiguous_fallback(self):
+        pack, names = self.names("請審查 app.py 並說明風險")
+        self.assertEqual(pack, "read")
+        self.assertIn("git_diff", names)
+        self.assertNotIn("edit_file", names)
+
+        pack, names = self.names("這個專案怎麼樣？")
+        self.assertEqual(pack, "full")
+        self.assertEqual(names, set(TOOLS))
 
 
 if __name__ == "__main__":

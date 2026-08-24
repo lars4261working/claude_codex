@@ -60,6 +60,11 @@ def _cmd_resume(ctl, arg):
     ctl.request_view("overlay", "conv")
 
 
+def _cmd_continue(ctl, arg):
+    """Continue Qwen task state; /resume remains conversation switching."""
+    ctl.continue_qwen_task()
+
+
 def _cmd_again(ctl, arg):
     """換一個 AI 重答上一題——ccb 的招牌動作。"""
     backend = arg.strip().lstrip("/").lower()
@@ -364,6 +369,8 @@ COMMANDS: tuple[Command, ...] = (
     Command("/new", "做事", "開一個新對話（沿用目前的 AI）", _cmd_new, "",
             ("/clear", "/reset")),
     Command("/resume", "做事", "切換到其他對話", _cmd_resume, "", ("/conv",)),
+    Command("/continue", "做事", "續跑上次未完成的 Qwen 任務", _cmd_continue,
+            "", ("/continue-task",)),
     # ---- 上下文
     Command("/compact", "上下文", "壓縮對話：舊訊息換成摘要（會先備份）",
             _cmd_compact, "[著重的重點]"),

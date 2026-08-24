@@ -39,11 +39,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..agent import limits as agent_limits
+from ..agent import checkpoint as checkpoint_mod
 from ..agent import prompt as prompt_mod
 from ..agent.client import ClientError, MlxClient, content_text
 from ..agent.loop import LoopConfig, run_agent_loop
 from ..agent.sandbox import Workspace
-from ..agent.tools import available_tools
+from ..agent.tools import available_tools, select_tools_for_task
 from .. import imagegen
 from ..config import CODEX_GENERATED_IMAGES_DIR
 from ..launcher import find_claude, find_codex
@@ -773,6 +774,11 @@ class QwenBackend:
             cwd, options: dict, on_event) -> dict:
         cfg = options.get("qwen") or {}
         image_cfg = options.get("image") or {}
+        resume_requested = bool(cfg.get("resume_requested"))
+        resume_raw = cfg.get("resume_checkpoint")
+        resume_state = checkpoint_mod.restore_checkpoint(resume_raw)
+        if resume_requested and resume_state is None:
+            return _fail("目前沒有有效的未完成 Qwen 任務可續跑；請直接描述新任務")
         # 一開頭就決定用哪個推論後端：底下組訊息、挑 model 欄位都要看它
         flavor = _server_flavor(cfg)
         activities: list[str] = []
@@ -812,10 +818,21 @@ class QwenBackend:
         except (OSError, ValueError) as exc:
             return _fail(f"Qwen 無法建立工作區 {root}：{exc}", activities=activities)
 
+        images_dir = cfg.get("images_dir")
+        images = find_message_images(prompt, images_dir=images_dir)
+        has_image_context = bool(images)
+        if resume_state and not has_image_context:
+            for item in reversed(cfg.get("history") or []):
+                if isinstance(item, dict) and item.get("role") == "user" \
+                        and find_message_images(str(item.get("content") or ""),
+                                                images_dir=images_dir):
+                    has_image_context = True
+                    break
         tools_on = _cfg_bool(cfg.get("qwen_tools"), True)
         names = cfg.get("qwen_tool_names")
+        explicit_tools = isinstance(names, list) and bool(names)
         specs = (available_tools(workspace,
-                                 [str(n) for n in names] if isinstance(names, list) and names
+                                 [str(n) for n in names] if explicit_tools
                                  else None)
                  if tools_on else [])
         if not _cfg_bool(cfg.get("qwen_explore"), True):
@@ -828,9 +845,20 @@ class QwenBackend:
         if not imagegen.find_runner(image_cfg.get("image_root") or ""):
             specs = [spec for spec in specs if spec.name != "generate_image"]
             image_cfg = {}
-        if specs:
-            activity(f"工具層啟用（{workspace.permission}）："
-                     + "、".join(spec.name for spec in specs))
+        if not tools_on:
+            tool_pack = "off"
+        elif explicit_tools:
+            tool_pack = "manual"
+        elif _cfg_bool(cfg.get("qwen_dynamic_tools"), True):
+            tool_pack, specs = select_tools_for_task(
+                specs, resume_state.question if resume_state else prompt,
+                has_images=has_image_context)
+        else:
+            tool_pack = "full"
+        if tools_on:
+            activity(f"工具層啟用（{workspace.permission}；pack={tool_pack}）："
+                     + ("、".join(spec.name for spec in specs)
+                        if specs else "（這回合不注入工具）"))
 
         # ---------------------------------------------------- 系統提示詞
         extra = str(cfg.get("qwen_system_prompt") or "").strip()
@@ -850,8 +878,6 @@ class QwenBackend:
         except OSError as exc:
             return _fail(f"Qwen 無法組系統提示詞：{exc}", activities=activities)
 
-        images_dir = cfg.get("images_dir")
-        images = find_message_images(prompt, images_dir=images_dir)
         if images and flavor == "mlx_vlm":
             activity("附上圖片給模型看：" + "、".join(p.name for p in images))
         elif images:
@@ -937,6 +963,9 @@ class QwenBackend:
             free_memory=(lambda: release_qwen_weights(cfg)),
             ask_timeout=_cfg_int(cfg.get("qwen_ask_timeout"),
                                  agent_limits.DEFAULT_ASK_TIMEOUT, 10, 3600),
+            tool_pack=tool_pack,
+            checkpoint=cfg.get("checkpoint"),
+            resume_checkpoint=resume_raw if resume_state else None,
         )
 
         # ---------------------------------------------------- 跑迴圈

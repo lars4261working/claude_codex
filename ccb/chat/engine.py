@@ -16,6 +16,7 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
+from ..agent import checkpoint as checkpoint_mod
 from ..config import Project
 from .backends import BACKEND_CLASSES
 from .conversation import Conversation
@@ -113,6 +114,10 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
     else:
         # 交接前言要在 add_user 之前組（gap 不含這則新訊息）
         prompt = conv.build_prompt(backend_name, text)
+    resume_requested = bool(
+        backend_name == "qwen"
+        and (options.get("resume_task") or checkpoint_mod.is_resume_request(text)))
+    resume_checkpoint = conv.qwen_checkpoint if resume_requested else None
     conv.add_user(text)
     conv.save()
     emit({"type": "assistant_start", "backend": backend_name, "model": model})
@@ -159,7 +164,8 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
                 "qwen_system_prompt",
                 # 工具層 / harness（ccb/agent/）
                 "qwen_tools", "qwen_permission", "qwen_allow_network",
-                "qwen_tool_names", "qwen_bash_denylist", "qwen_extra_roots",
+                "qwen_tool_names", "qwen_dynamic_tools", "qwen_bash_denylist",
+                "qwen_extra_roots",
                 "qwen_project_memory", "qwen_max_iterations",
                 "qwen_turn_timeout", "qwen_tool_output_chars",
                 "qwen_tool_budget_chars", "qwen_bash_timeout",
@@ -201,6 +207,14 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
         backend_options["qwen"]["ask"] = control.ask
         backend_options["qwen"]["history"] = qwen_history
         backend_options["qwen"]["history_has_other_ai"] = qwen_mixed
+        backend_options["qwen"]["resume_requested"] = resume_requested
+        backend_options["qwen"]["resume_checkpoint"] = resume_checkpoint
+
+        def persist_checkpoint(value) -> None:
+            conv.set_qwen_checkpoint(value if isinstance(value, dict) else None)
+            conv.save()
+
+        backend_options["qwen"]["checkpoint"] = persist_checkpoint
     result = backend.run(
         prompt, model or None, conv.session_id(backend_name),
         project.root, backend_options, on_ev,

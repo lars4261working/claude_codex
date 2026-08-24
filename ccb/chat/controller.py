@@ -243,6 +243,16 @@ class TuiController:
                     + ("（auto 模式由路由決定，此設定僅在手動模式生效）"
                        if self.mode == "auto" else ""))
 
+    def continue_qwen_task(self) -> None:
+        from ..agent.checkpoint import public_summary
+        summary = public_summary(self.conv.qwen_checkpoint)
+        if not summary:
+            self.notify("目前沒有可續跑的未完成 Qwen 任務")
+            return
+        self.set_mode("qwen", quiet=True)
+        self.notify(summary)
+        self.submit("繼續上次未完成的任務")
+
     def mode_label(self) -> str:
         return self._mode_label()
 
@@ -290,6 +300,7 @@ class TuiController:
         ("route_bias", "自動路由取向", ("balanced", "local", "quality", "fast")),
         ("router_backend", "意圖分類器", ("claude", "qwen", "keyword")),
         ("qwen_tools", "Qwen 工具", (True, False)),
+        ("qwen_dynamic_tools", "Qwen 動態工具包", (True, False)),
         ("qwen_permission", "Qwen 權限",
          ("workspace-write", "read-only", "full-access")),
         ("qwen_allow_network", "Qwen 網路", (False, True)),
@@ -313,6 +324,8 @@ class TuiController:
         ("qwen_tools", False): "關閉（純聊天）",
         ("qwen_allow_network", True): "允許（離線保證失效）",
         ("qwen_allow_network", False): "禁止（對話不出本機）",
+        ("qwen_dynamic_tools", True): "開（依任務只給必要工具）",
+        ("qwen_dynamic_tools", False): "關（每回合給全部允許工具）",
         ("qwen_max_iterations", 20): "20 輪（預設）",
         ("qwen_max_iterations", 36): "36 輪",
         ("qwen_max_iterations", 0): "不限（由回合時限與工具額度收尾）",
@@ -701,7 +714,7 @@ class TuiController:
         from ..launcher import find_claude, find_codex
         cfg = self.project.config
         stats = compact_mod.context_stats(self.conv)
-        return [
+        lines = [
             f"專案：{self.project.root}",
             f"對話：{self.conv.title or '（新對話）'}"
             f"（{stats['messages']} 則、約 {stats['approx_tokens']:,} tokens）",
@@ -716,6 +729,11 @@ class TuiController:
             self.qwen_memory_line(),
             f"交接檔：{self.project.handoff_file}",
         ]
+        from ..agent.checkpoint import public_summary
+        pending = public_summary(self.conv.qwen_checkpoint)
+        if pending:
+            lines.append(pending + "（用 /continue 續跑）")
+        return lines
 
     def run_sync(self) -> None:
         def work():
@@ -808,9 +826,11 @@ class TuiController:
                 detail = f"（沙箱 {self.sandbox}）"
             elif self.mode == "qwen":
                 tools_on = cfg.get("qwen_tools", True)
+                tools_label = ("動態工具包" if cfg.get("qwen_dynamic_tools", True)
+                               else "完整工具集")
                 detail = (f"（{self.qwen_permission}、"
                           f"{'離線' if not cfg.get('qwen_allow_network') else '可連網'}、"
-                          f"{'7 個工具' if tools_on else '無工具'}）")
+                          f"{tools_label if tools_on else '無工具'}）")
             lines.append(f"🤖 AI      {label}"
                          + (f" · {model}" if model else " · 預設")
                          + (f"　{detail}" if detail else ""))

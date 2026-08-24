@@ -89,6 +89,9 @@ DEFAULTS = {
     "qwen_allow_network": False,
     # 只開放這幾個工具（空清單 = 權限允許的全部）
     "qwen_tool_names": [],
+    # 依 chat/read/coding/image 任務只注入必要工具；意圖不明或明確 allowlist 時
+    # 保留完整集合。關掉可退回舊版「所有允許工具每回合全量注入」。
+    "qwen_dynamic_tools": True,
     # 專案自訂的指令黑名單（正規表示式，會疊在內建規則之上）
     "qwen_bash_denylist": [],
     # 額外的**唯讀**根目錄。要問「另一個資料夾裡那份文件在說什麼」時很需要，

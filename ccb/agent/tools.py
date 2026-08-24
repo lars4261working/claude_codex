@@ -1,11 +1,10 @@
-"""工具層：Qwen 能實際操作專案的 7 個工具。
+"""工具層：Qwen 能實際操作專案的靜態工具註冊表。
 
-為什麼是這 7 個、而且參數型別只有 string / boolean？
+為什麼是靜態註冊表＋動態工具包，而且參數型別只有 string / boolean？
 
-* **只給 7 個**：教材（AI-Agent 精讀課 ch4 實驗 4-5）實測，工具一多，
-  小模型的選擇準確率會明顯掉下來；120 個工具全量注入對 Qwen3-4B 是災難。
-  27B 好一些，但「讀/寫/改/列/找檔/找字/跑指令」已經覆蓋 90% 的實際需求，
-  再多只是稀釋注意力。
+* **每回合只給必要工具**：教材（AI-Agent 精讀課 ch4 實驗 4-5）實測，
+  工具一多，小模型的選擇準確率會明顯掉下來。所有 schema 在這裡保持靜態，
+  backend 只依任務挑選 chat/read/coding/image pack；意圖不明才退回完整集合。
 
 * **參數只用 string / boolean**：mlx_lm 會用 `tool_parsers/qwen3_coder.py`
   解析 Qwen3 的 `<function=名稱><parameter=名稱>值</parameter></function>`
@@ -22,8 +21,10 @@
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import time
@@ -83,7 +84,8 @@ class ToolContext:
     def record_event(self, tool: str, ok: bool, **details) -> None:
         allowed = {key: details[key] for key in
                    ("path", "command", "returncode", "timed_out", "artifact",
-                    "changed")
+                    "changed", "test_framework", "tests_passed",
+                    "tests_failed", "tests_skipped")
                    if key in details}
         self.events.append(ToolEvent(sequence=len(self.events) + 1,
                                      tool=tool, ok=ok, **allowed))
@@ -444,6 +446,343 @@ def _do_run_bash(ctx: ToolContext, args: dict) -> str:
     return "\n".join(parts)
 
 
+# --------------------------------------------------------------- apply_patch
+
+def _patch_path(value: str) -> str:
+    """Parse one unified-diff header path without accepting timestamps/options."""
+    raw = value.strip().split("\t", 1)[0]
+    if "\\" in raw:
+        raise ToolError("patch 路徑不可含反斜線跳脫；請直接使用 UTF-8 路徑。")
+    try:
+        pieces = shlex.split(raw)
+    except ValueError as exc:
+        raise ToolError(f"patch 路徑格式錯誤：{exc}") from exc
+    if len(pieces) != 1:
+        raise ToolError("patch 路徑含有未引用的空白，請用標準 unified diff 格式。")
+    return _strip_patch_prefix(pieces[0])
+
+
+def _strip_patch_prefix(path: str) -> str:
+    if path.startswith(("a/", "b/")):
+        path = path[2:]
+    return path
+
+
+def _patch_targets(ctx: ToolContext, patch: str) -> list[Path]:
+    """Validate every old/new header before git sees the patch."""
+    if "GIT binary patch" in patch or "Binary files " in patch:
+        raise ToolError("apply_patch 只接受文字 unified diff，不接受二進位 patch。")
+    lines = patch.splitlines()
+    targets: list[Path] = []
+    pairs = 0
+    diff_blocks = 0
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if line.startswith("diff --git "):
+            raw_paths = line[len("diff --git "):]
+            if "\\" in raw_paths:
+                raise ToolError("diff --git 路徑不可含反斜線跳脫；請直接使用 UTF-8 路徑。")
+            try:
+                pieces = shlex.split(raw_paths)
+            except ValueError as exc:
+                raise ToolError(f"diff --git 路徑格式錯誤：{exc}") from exc
+            if len(pieces) != 2:
+                raise ToolError("diff --git 必須恰好包含舊、新兩個路徑。")
+            old = _strip_patch_prefix(pieces[0])
+            new = _strip_patch_prefix(pieces[1])
+            if old != new:
+                raise ToolError("apply_patch 目前不允許重新命名檔案。")
+            target = ctx.workspace.resolve(new, for_write=True)
+            if target not in targets:
+                targets.append(target)
+            diff_blocks += 1
+            index += 1
+            continue
+        if line.startswith(("rename from ", "rename to ", "copy from ", "copy to ",
+                            "deleted file mode ", "old mode ", "new mode ")):
+            raise ToolError("apply_patch 不允許刪除、重新命名、複製或變更檔案模式。")
+        if line.startswith("new file mode "):
+            mode = line.removeprefix("new file mode ").strip()
+            if mode not in {"100644", "100755"}:
+                raise ToolError("apply_patch 只允許建立一般文字檔，不允許 symlink/submodule。")
+        if not line.startswith("--- "):
+            index += 1
+            continue
+        if index + 1 >= len(lines) or not lines[index + 1].startswith("+++ "):
+            raise ToolError("patch 的 --- 後面缺少對應的 +++ 檔案標頭。")
+        old = _patch_path(lines[index][4:])
+        new = _patch_path(lines[index + 1][4:])
+        pairs += 1
+        if new == "/dev/null":
+            raise ToolError("apply_patch 目前不允許刪除檔案；請明確告知使用者。")
+        if old != "/dev/null" and old != new:
+            raise ToolError("apply_patch 目前不允許重新命名檔案。")
+        target = ctx.workspace.resolve(new, for_write=True)
+        if target not in targets:
+            targets.append(target)
+        index += 2
+    if diff_blocks and diff_blocks != pairs:
+        raise ToolError("每個 diff --git 區塊都必須有一組 --- / +++ 文字檔標頭。")
+    if not pairs or not targets:
+        raise ToolError("找不到 unified diff 的 --- / +++ 檔案標頭。")
+    return targets
+
+
+def _git_apply(root: Path, patch: str, *, check: bool) -> subprocess.CompletedProcess:
+    cmd = ["git", "apply"]
+    if check:
+        cmd.append("--check")
+    cmd += ["--whitespace=nowarn", "-"]
+    try:
+        return subprocess.run(cmd, cwd=str(root), input=patch, text=True,
+                              encoding="utf-8", errors="replace",
+                              stdin=None, capture_output=True, timeout=30)
+    except FileNotFoundError as exc:
+        raise ToolError("找不到 git，請改用 edit_file / write_file。") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ToolError("git apply 超過 30 秒，沒有套用 patch。") from exc
+    except OSError as exc:
+        raise ToolError(f"無法執行 git apply：{exc}") from exc
+
+
+def _do_apply_patch(ctx: ToolContext, args: dict) -> str:
+    ctx.workspace.require(NEED_WRITE, "套用 patch")
+    # 不能走 _require().strip()：unified diff 的 context line 以一個空白開頭，
+    # 最後一行剛好是 context 時 strip 會把那個語法空白吃掉，整份 patch 變壞。
+    patch = _arg(args, "patch").replace("\r\n", "\n")
+    if not patch.strip():
+        raise ToolError("缺少必要參數 patch。")
+    if not patch.endswith("\n"):
+        patch += "\n"
+    targets = _patch_targets(ctx, patch)
+    before = {path: path.read_bytes() if path.is_file() else None for path in targets}
+    checked = _git_apply(ctx.workspace.root, patch, check=True)
+    if checked.returncode:
+        detail = (checked.stderr or checked.stdout or "git apply --check 失敗").strip()
+        raise ToolError("patch 預檢失敗，沒有修改任何檔案：\n" + limits.clip(detail, 4000))
+    applied = _git_apply(ctx.workspace.root, patch, check=False)
+    if applied.returncode:
+        detail = (applied.stderr or applied.stdout or "git apply 失敗").strip()
+        raise ToolError("patch 套用失敗：\n" + limits.clip(detail, 4000))
+    changed = []
+    for path in targets:
+        after = path.read_bytes() if path.is_file() else None
+        if after != before[path]:
+            changed.append(path)
+        if path.is_file():
+            ctx.read_files[str(path)] = path.stat().st_mtime
+    if not changed:
+        raise ToolError("patch 指令成功但檔案內容沒有改變。")
+    ctx.set_event_details(path=str(changed[0]), changed=True)
+    shown = "、".join(ctx.workspace.display(path) for path in changed)
+    return f"已原子套用 patch，修改 {len(changed)} 個檔案：{shown}"
+
+
+# --------------------------------------------------------------- git_status / git_diff
+
+def _run_git(ctx: ToolContext, argv: list[str]) -> str:
+    env = dict(os.environ)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        proc = subprocess.run(["git", "--no-optional-locks", *argv],
+                              cwd=str(ctx.workspace.root), env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace",
+                              timeout=30)
+    except FileNotFoundError as exc:
+        raise ToolError("找不到 git 執行檔。") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ToolError("git 指令超過 30 秒。") from exc
+    except OSError as exc:
+        raise ToolError(f"無法執行 git：{exc}") from exc
+    if proc.returncode:
+        detail = (proc.stderr or proc.stdout or "未知錯誤").strip()
+        raise ToolError("git 讀取失敗：" + limits.clip(detail, 3000))
+    return proc.stdout.rstrip()
+
+
+def _relative_git_path(ctx: ToolContext, raw: str) -> str:
+    path = ctx.workspace.resolve(raw, must_exist=True)
+    try:
+        return path.relative_to(ctx.workspace.root).as_posix()
+    except ValueError as exc:
+        raise ToolError("git 工具只接受專案根目錄內的路徑。") from exc
+
+
+def _do_git_status(ctx: ToolContext, args: dict) -> str:
+    argv = ["status", "--short", "--branch", "--untracked-files=normal"]
+    raw = _arg(args, "path").strip()
+    if raw:
+        argv += ["--", _relative_git_path(ctx, raw)]
+    output = _run_git(ctx, argv)
+    return output or "工作樹乾淨，沒有未提交變更。"
+
+
+def _do_git_diff(ctx: ToolContext, args: dict) -> str:
+    context = _as_int(args, "context", 3, 0, 20)
+    argv = ["diff", "--no-ext-diff", f"--unified={context}"]
+    if _as_bool(args, "staged", False):
+        argv.append("--cached")
+    raw = _arg(args, "path").strip()
+    if raw:
+        argv += ["--", _relative_git_path(ctx, raw)]
+    output = _run_git(ctx, argv)
+    return limits.clip(output, limits.BASH_MAX_OUTPUT_CHARS) if output else "沒有差異。"
+
+
+# --------------------------------------------------------------- run_tests
+
+def _detect_test_command(root: Path) -> tuple[str, str]:
+    if (root / "tests" / "run_all.py").is_file():
+        return "python-unittest", "python3 tests/run_all.py"
+    if any((root / name).is_file() for name in
+           ("pytest.ini", "conftest.py", "tox.ini")):
+        return "pytest", "python3 -m pytest"
+    pyproject = root / "pyproject.toml"
+    if pyproject.is_file():
+        text = _read_text(pyproject)[:100_000]
+        if "pytest" in text.lower():
+            return "pytest", "python3 -m pytest"
+    if (root / "tests").is_dir() and any((root / "tests").glob("test*.py")):
+        return "python-unittest", "python3 -m unittest discover -s tests -v"
+    package = root / "package.json"
+    if package.is_file():
+        try:
+            data = json.loads(_read_text(package))
+        except json.JSONDecodeError:
+            data = {}
+        if isinstance(data, dict) and isinstance(data.get("scripts"), dict) \
+                and data["scripts"].get("test"):
+            return "npm", "npm test"
+    choices = (
+        ("Cargo.toml", "cargo", "cargo test"),
+        ("go.mod", "go", "go test ./..."),
+        ("Package.swift", "swift", "swift test"),
+    )
+    for marker, framework, command in choices:
+        if (root / marker).is_file():
+            return framework, command
+    makefile = root / "Makefile"
+    if makefile.is_file() and re.search(r"(?m)^test\s*:", _read_text(makefile)):
+        return "make", "make test"
+    raise ToolError("無法自動判斷測試指令；請在 run_tests 的 command 明確填入。")
+
+
+def _test_framework(command: str) -> str:
+    low = command.lower()
+    for needle, name in (("pytest", "pytest"), ("unittest", "python-unittest"),
+                         ("npm", "npm"), ("cargo", "cargo"), ("go test", "go"),
+                         ("swift test", "swift"), ("xcodebuild", "xcode"),
+                         ("make", "make")):
+        if needle in low:
+            return name
+    return "test"
+
+
+def _parse_test_counts(text: str) -> tuple[int | None, int | None, int | None]:
+    passed = failed = skipped = None
+    # pytest: "12 passed, 2 failed, 1 skipped"
+    for count, label in re.findall(r"(\d+)\s+(passed|failed|errors?|skipped)",
+                                   text, re.IGNORECASE):
+        value = int(count)
+        label = label.lower()
+        if label == "passed":
+            passed = value
+        elif label.startswith("fail") or label.startswith("error"):
+            failed = (failed or 0) + value
+        elif label == "skipped":
+            skipped = value
+    # unittest: "Ran 12 tests" plus OK / FAILED (...)
+    ran = re.search(r"Ran\s+(\d+)\s+tests?", text, re.IGNORECASE)
+    if ran and passed is None:
+        total = int(ran.group(1))
+        details = re.search(r"FAILED\s*\(([^)]*)\)", text, re.IGNORECASE)
+        failures = 0
+        if details:
+            failures = sum(int(n) for n in re.findall(r"(?:failures|errors)=(\d+)",
+                                                       details.group(1)))
+        if details:
+            failed = failures
+            passed = max(0, total - failures)
+        elif re.search(r"\bOK\b", text):
+            failed, passed = 0, total
+    return passed, failed, skipped
+
+
+def _do_run_tests(ctx: ToolContext, args: dict) -> str:
+    ctx.workspace.require(NEED_EXEC, "執行測試")
+    command = _arg(args, "command").strip()
+    if command:
+        from .completion import is_test_command
+        if not is_test_command(command):
+            raise ToolError("run_tests 只接受可辨識的測試指令；一般指令請用 run_bash。")
+        framework = _test_framework(command)
+    else:
+        framework, command = _detect_test_command(ctx.workspace.root)
+    ctx.workspace.check_command(command)
+    argv, env_updates = _test_argv(command)
+    timeout = _as_int(args, "timeout", ctx.bash_timeout, 1, limits.BASH_MAX_TIMEOUT)
+    env = dict(os.environ)
+    env.update(env_updates)
+    env["CCB_AGENT"] = "1"
+    env.pop("CLAUDECODE", None)
+    started = time.time()
+    try:
+        proc = subprocess.run(argv,
+                              cwd=str(ctx.workspace.root), env=env,
+                              timeout=timeout, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, errors="replace",
+                              start_new_session=True)
+    except subprocess.TimeoutExpired as exc:
+        ctx.set_event_details(command=command, returncode=None, timed_out=True,
+                              test_framework=framework)
+        partial = ((exc.stdout or "") if isinstance(exc.stdout, str)
+                   else (exc.stdout or b"").decode("utf-8", "replace"))
+        return (f"測試逾時（{timeout} 秒）已中止；runner={framework}\n"
+                + limits.clip(partial, 4000))
+    except OSError as exc:
+        raise ToolError(f"無法執行測試：{exc}") from exc
+    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part)
+    passed, failed, skipped = _parse_test_counts(combined)
+    ctx.set_event_details(command=command, returncode=proc.returncode,
+                          timed_out=False, test_framework=framework,
+                          tests_passed=passed, tests_failed=failed,
+                          tests_skipped=skipped)
+    counts = []
+    for label, value in (("passed", passed), ("failed", failed),
+                         ("skipped", skipped)):
+        if value is not None:
+            counts.append(f"{label}={value}")
+    header = (f"測試結果：runner={framework}；exit={proc.returncode}；"
+              f"耗時={time.time() - started:.1f}s"
+              + ("；" + "；".join(counts) if counts else ""))
+    return header + ("\n" + limits.clip(combined.rstrip(),
+                                         limits.BASH_MAX_OUTPUT_CHARS)
+                     if combined.strip() else "\n（沒有輸出）")
+
+
+def _test_argv(command: str) -> tuple[list[str], dict[str, str]]:
+    """Parse one test command without giving it a shell or control operators."""
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|<>")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens = list(lexer)
+        if any(token and all(char in ";&|<>" for char in token) for token in tokens):
+            raise ToolError("run_tests 不接受 shell 串接、管線或重新導向；請直接執行單一測試 runner。")
+        argv = shlex.split(command, posix=True)
+    except ValueError as exc:
+        raise ToolError(f"測試指令格式錯誤：{exc}") from exc
+    env_updates: dict[str, str] = {}
+    while argv and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", argv[0], re.DOTALL):
+        key, value = argv.pop(0).split("=", 1)
+        env_updates[key] = value
+    if not argv:
+        raise ToolError("測試指令缺少 runner。")
+    return argv, env_updates
+
+
 # --------------------------------------------------------------- 摘要（給 UI）
 
 # 活動列的摘要「不在這裡截斷」的幾個：指令與 prompt 是使用者最想看全文的東西
@@ -777,6 +1116,83 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         summary=lambda a: f"generate_image {_full(a.get('prompt', ''))}",
     ),
     ToolSpec(
+        name="apply_patch",
+        description=(
+            "用標準 unified diff 一次套用多個精準修改。會先驗證全部 hunk 與"
+            "工作區路徑，預檢通過才原子套用；目前不允許刪檔或重新命名。"
+            "patch 必須含 `--- a/路徑`、`+++ b/路徑` 與 `@@` hunk。"
+            "小幅單點修改仍可用 edit_file。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "patch": {"type": "string",
+                          "description": "完整 unified diff 文字"},
+            },
+            "required": ["patch"],
+        },
+        need=NEED_WRITE, handler=_do_apply_patch,
+        summary=lambda a: f"apply_patch {_short(a.get('patch', '').splitlines()[0] if a.get('patch') else '')}",
+    ),
+    ToolSpec(
+        name="git_status",
+        description=(
+            "以唯讀方式查看 Git 分支與工作樹狀態，不經 shell、不修改 index。"
+            "可選填 path 只看專案內某個路徑。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string",
+                         "description": "專案內路徑，選填；空白看整個 repo"},
+            },
+            "required": [],
+        },
+        need=NEED_READ, handler=_do_git_status,
+        summary=lambda a: f"git_status {_short(a.get('path', '.') or '.')}",
+    ),
+    ToolSpec(
+        name="git_diff",
+        description=(
+            "以唯讀方式查看 Git diff，不經 shell、不修改 index/worktree。"
+            "可選 staged、path 與 context；輸出過長會明確截斷。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "專案內路徑，選填"},
+                "staged": {"type": "boolean",
+                           "description": "true 看已暫存差異，預設 false"},
+                "context": {"type": "string",
+                            "description": "每個 hunk 的上下文行數，預設 3"},
+            },
+            "required": [],
+        },
+        need=NEED_READ, handler=_do_git_diff,
+        summary=lambda a: ("git_diff " + ("--staged " if a.get("staged") else "")
+                           + _short(a.get("path", ".") or ".")),
+    ),
+    ToolSpec(
+        name="run_tests",
+        description=(
+            "執行測試並回傳結構化 runner、退出碼、耗時與可辨識的通過/失敗數。"
+            "command 留空會從專案檔案自動判斷 pytest/unittest/npm/cargo/go/swift/"
+            "make；明確填入時只接受真正的測試指令。一般指令請用 run_bash。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "command": {"type": "string",
+                            "description": "測試指令，選填；空白時自動判斷"},
+                "timeout": {"type": "string",
+                            "description": "逾時秒數，選填，預設 120，上限 600"},
+            },
+            "required": [],
+        },
+        need=NEED_EXEC, handler=_do_run_tests,
+        summary=lambda a: f"run_tests {_full(a.get('command', '') or '（自動判斷）')}",
+    ),
+    ToolSpec(
         name="run_bash",
         description=(
             "在專案根目錄執行一行 bash 指令，回傳退出碼與 stdout/stderr。"
@@ -808,6 +1224,69 @@ def available_tools(workspace: Workspace,
     names = set(allowed) if allowed else None
     return [spec for spec in TOOL_SPECS
             if workspace.allows(spec.need) and (names is None or spec.name in names)]
+
+
+_CORE_READ = {"read_file", "list_dir", "glob_files", "search_text",
+              "explore", "ask_user", "todo"}
+_GIT_READ = {"git_status", "git_diff"}
+_CODING = {"write_file", "edit_file", "apply_patch", "run_tests", "run_bash"}
+_IMAGE = {"generate_image", "ask_user", "todo"}
+
+_IMAGE_WORDS = re.compile(
+    r"(?:生圖|生成圖|畫(?:一|張|個)|改圖|修圖|編輯圖片|重繪|圖片|照片|海報|"
+    r"插圖|logo|icon|poster|image|photo|picture)", re.IGNORECASE)
+_IMAGE_ACTION = re.compile(
+    r"(?:請|幫我|直接|把|將|想要|要).{0,30}(?:生|生成|畫|修改|編輯|改成|換成|"
+    r"移除|加上)|(?:generate|draw|edit|retouch)\b", re.IGNORECASE)
+_CODE_WORDS = re.compile(
+    r"(?:程式|代碼|原始碼|code|bug|函式|類別|模組|repo|repository|專案|測試|"
+    r"pytest|unittest|git\b|\.py\b|\.js\b|\.ts\b|\.go\b|\.rs\b|\.swift\b|"
+    r"\.md\b|\.json\b|\.ya?ml\b|\.toml\b|\.sh\b|\.html?\b|\.css\b|"
+    r"\.rb\b|\.php\b|\.java\b|\.kt\b|\.c(?:pp)?\b|\.h\b|\.cs\b|\.sql\b)",
+    re.IGNORECASE)
+_CODE_ACTION = re.compile(
+    r"(?:修復|修正|修好|修改|更新|實作|實現|新增|建立|重構|套用|patch|"
+    r"跑測試|執行測試|fix\b|modify\b|update\b|implement\b|refactor\b|test\b|"
+    r"add\b|create\b|write\b|remove\b)",
+    re.IGNORECASE)
+_READ_ACTION = re.compile(
+    r"(?:找|搜尋|列出|讀取|查看|檢查|分析|審查|review|search|find|list|read|"
+    r"inspect|diff|status)", re.IGNORECASE)
+_PROJECT_HINT = re.compile(
+    r"(?:檔案|資料夾|目錄|設定|工作區|workspace|file|folder|directory|config|"
+    r"terminal|終端|shell|指令)", re.IGNORECASE)
+
+
+def select_tools_for_task(specs: list[ToolSpec], text: str, *,
+                          has_images: bool = False) -> tuple[str, list[ToolSpec]]:
+    """Return a conservative static pack; ambiguity deliberately keeps everything."""
+    body = str(text or "").strip()
+    names = {spec.name for spec in specs}
+
+    image_intent = bool(_IMAGE_WORDS.search(body) and _IMAGE_ACTION.search(body))
+    if has_images and re.search(r"(?:改成|換成|修改|編輯|重繪|移除|加上|保留)", body):
+        image_intent = True
+    code_intent = bool(_CODE_WORDS.search(body) and _CODE_ACTION.search(body))
+    read_intent = bool((_CODE_WORDS.search(body) or _PROJECT_HINT.search(body))
+                       and _READ_ACTION.search(body))
+
+    # 同時像 code 與 image（例如「修正圖片處理程式」）時不能冒險砍工具。
+    if image_intent and not code_intent:
+        wanted = _IMAGE | ({"read_file"} if not has_images else set())
+        return "image", [spec for spec in specs if spec.name in wanted]
+    if code_intent and not image_intent:
+        wanted = _CORE_READ | _GIT_READ | _CODING
+        return "coding", [spec for spec in specs if spec.name in wanted]
+    if read_intent and not image_intent:
+        wanted = _CORE_READ | _GIT_READ
+        return "read", [spec for spec in specs if spec.name in wanted]
+
+    has_workspace_hint = bool(_CODE_WORDS.search(body) or _PROJECT_HINT.search(body)
+                              or _IMAGE_WORDS.search(body))
+    if body and not has_workspace_hint:
+        return "chat", []
+    # 空輸入或有專案線索但分類不夠確定：保留全部，不讓 heuristic 變成能力缺失。
+    return "full", [spec for spec in specs if spec.name in names]
 
 
 def openai_schema(specs: list[ToolSpec]) -> list[dict]:
@@ -843,7 +1322,8 @@ def execute(ctx: ToolContext, name: str, args: dict) -> tuple[str, bool]:
         output = limits.clip(spec.handler(ctx, args), ctx.result_max_chars)
         details = ctx.take_event_details()
         event_ok = not bool(details.get("timed_out"))
-        if name == "run_bash" and details.get("returncode") not in (None, 0):
+        if name in ("run_bash", "run_tests") \
+                and details.get("returncode") not in (None, 0):
             event_ok = False
         ctx.record_event(name, event_ok, **details)
         # 非零退出碼本來就會完整回給模型，不把它提升成 ToolError；熔斷器仍只管

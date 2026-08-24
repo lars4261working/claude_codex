@@ -112,6 +112,49 @@ class QwenBackendTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("連不上", result["error"])
 
+    @staticmethod
+    def _tool_names(request):
+        return {item["function"]["name"] for item in request.get("tools") or []}
+
+    def test_dynamic_coding_pack_is_sent_to_model(self):
+        result = QwenBackend().run(
+            "請修正 app.py 的 bug 並跑測試", None, None, ".",
+            self._options(qwen_dynamic_tools=True), lambda *_: None)
+        self.assertFalse(result["ok"], "假模型沒有動工具，完成契約必須拒絕成功")
+        names = self._tool_names(_FakeQwenHandler.requests[-1])
+        self.assertTrue({"apply_patch", "git_diff", "run_tests"} <= names)
+        self.assertNotIn("generate_image", names)
+        self.assertEqual(result["completion"]["tool_pack"], "coding")
+
+    def test_dynamic_chat_pack_sends_no_tools(self):
+        result = QwenBackend().run(
+            "你好，今天心情如何？", None, None, ".",
+            self._options(qwen_dynamic_tools=True), lambda *_: None)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertFalse(_FakeQwenHandler.requests[-1].get("tools"))
+        self.assertEqual(result["completion"]["tool_pack"], "chat")
+
+    def test_explicit_allowlist_bypasses_dynamic_selection(self):
+        result = QwenBackend().run(
+            "你好", None, None, ".",
+            self._options(qwen_dynamic_tools=True,
+                          qwen_tool_names=["read_file", "run_bash"]),
+            lambda *_: None)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertEqual(self._tool_names(_FakeQwenHandler.requests[-1]),
+                         {"read_file", "run_bash"})
+        self.assertEqual(result["completion"]["tool_pack"], "manual")
+
+    def test_disabling_dynamic_selection_restores_full_permitted_set(self):
+        result = QwenBackend().run(
+            "你好", None, None, ".",
+            self._options(qwen_dynamic_tools=False), lambda *_: None)
+        self.assertTrue(result["ok"], result.get("error"))
+        names = self._tool_names(_FakeQwenHandler.requests[-1])
+        self.assertIn("apply_patch", names)
+        self.assertIn("run_tests", names)
+        self.assertEqual(result["completion"]["tool_pack"], "full")
+
     def test_stop_interrupts_stream_without_unloading_service(self):
         _FakeQwenHandler.delay = 0.4
         _FakeQwenHandler.chunks = tuple("abcdefghij")

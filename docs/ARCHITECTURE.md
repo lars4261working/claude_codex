@@ -374,7 +374,7 @@ engine.run_turn
                      ├─► MlxClient.stream() ──POST /v1/chat/completions──► mlx_lm server
                      │        ▲                                                 │
                      │        └──────────────── tool_calls ─────────────────────┘
-                     └─► tools.execute()（經 Workspace 沙箱檢查）── 7 個工具之一
+                     └─► tools.execute()（經 Workspace 沙箱檢查）── 當回合工具包之一
 ```
 
 ### 為什麼 Qwen 走 build_messages() 而不是 build_prompt()
@@ -410,10 +410,11 @@ user 訊息。
   （`ccb/agent/prompt.py` 的 `build_status_bar()`）：理由與上面相同——
   插一則假的 user 訊息會被 chat template 當成新的清界線，破壞多步推理的
   連貫性。
-- **只給 7 個工具**（`ccb/agent/tools.py`）：教材（AI-Agent 精讀課 ch4
-  實驗 4-5）實測，工具一多，小模型的選擇準確率會明顯掉下來；120 個工具
-  全量注入對 Qwen3-4B 是災難。27B 好一些，但「讀／寫／改／列／找檔／
-  找字／跑指令」已覆蓋 90% 的實際需求，再多只是稀釋注意力。
+- **15 個靜態註冊工具、每回合只注入必要工具包**（`ccb/agent/tools.py`）：
+  教材（AI-Agent 精讀課 ch4 實驗 4-5）實測，工具一多，小模型的選擇準確率
+  會明顯下降。因此 schema 維持靜態與位元組穩定，backend 再依 chat / read /
+  coding / image 意圖挑子集；有歧義或明確設定 `qwen_tool_names` 時保守保留
+  完整允許集合。這補上 patch、Git 與結構化測試能力，又避免每輪塞入全量工具。
 - **路徑邊界是硬邊界、指令黑名單是軟邊界**（`ccb/agent/sandbox.py`）：
   所有工具拿到的路徑都經 `Workspace.resolve()` 解 symlink 後比對是否仍
   在專案根目錄底下；指令黑名單擋得住「模型手滑」，擋不住蓄意繞過（macOS

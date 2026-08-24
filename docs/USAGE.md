@@ -193,7 +193,7 @@ Qwen 現在不只是離線聊天，而是**有工具的本機代理**——預�
   有餘；收尾這一次要寫整篇結論，跟工具輪共用小預算就會被腰斬。這幾次也
   **一律關閉思考**——思考跟答案共用同一個上限。被砍斷時迴圈會自動接續
   最多 2 次。
-- `qwen_max_iterations: 12`：一個回合最多來回 12 輪「模型→工具→模型」，
+- `qwen_max_iterations: 20`：一個回合最多來回 20 輪「模型→工具→模型」，
   最後一輪會強制關閉工具、逼模型直接給出最終回答。
 - `qwen_history_chars: 240000`：每回合重帶近期完整對話，但設保守字元上限。
 - 回覆中仍可點「停止」或用 `/stop`；只中斷這一回合，已載入模型保留。
@@ -206,26 +206,30 @@ Qwen 現在不只是離線聊天，而是**有工具的本機代理**——預�
 |---|---|
 | 「幫我看看 ccb/cli.py 有哪些指令」 | 自己呼叫 `read_file` 讀該檔，直接回答，不用你貼程式碼 |
 | 「ccb 專案裡哪裡有處理 session_id 的程式碼」 | 呼叫 `search_text` / `glob_files` 找，回報檔案與行號 |
-| 「跑一下測試」 | 呼叫 `run_bash` 執行 `python3 tests/run_all.py`，回報結果 |
-| 「幫我把這個函式的錯誤訊息改成中文」 | 先 `read_file` 確認實際內容，再用 `edit_file` 做精準取代 |
+| 「跑一下測試」 | 優先呼叫 `run_tests` 自動辨識 runner，回報結構化通過／失敗數 |
+| 「幫我把這個函式的錯誤訊息改成中文」 | 先 `read_file` 確認實際內容，再用 `apply_patch` 或 `edit_file` 修改 |
 
 回合進行中，畫面上會即時顯示一行行的活動列，例如：
 
 ```
 ⚙ read_file ccb/cli.py
 ⚙ search_text build_system_prompt
-⚙ run_bash python3 tests/run_all.py
+⚙ run_tests python3 tests/run_all.py
 ```
 
 `⚙` 後面是工具名稱與參數摘要（路徑、搜尋樣式、指令內容的前幾十字），
 讓你不必等回合結束就知道它正在做什麼。
 
-可用的 7 個工具：`read_file`、`write_file`、`edit_file`、`list_dir`、
-`glob_files`、`search_text`、`run_bash`。預設權限是 `workspace-write`
+靜態 registry 共 15 個工具：`read_file`、`write_file`、`edit_file`、
+`apply_patch`、`list_dir`、`glob_files`、`search_text`、`git_status`、
+`git_diff`、`run_tests`、`run_bash`、`todo`、`ask_user`、`explore`、
+`generate_image`。預設開啟 `qwen_dynamic_tools`，每回合依 chat / read /
+coding / image 意圖只把必要 schema 送給模型；意圖不明才退回完整集合。
+預設權限是 `workspace-write`
 （只能在專案目錄內讀寫、執行指令；破壞性指令如 `rm -rf` / `sudo` /
 關機，以及網路指令如 `curl` / `git push` / `pip install` 一律被安全規則
 擋下）。同一輪最多執行 4 個工具呼叫、整個回合最多來回
-`qwen_max_iterations`（預設 12）輪；單次工具輸出與整回合工具輸出都有
+`qwen_max_iterations`（預設 20）輪；單次工具輸出與整回合工具輸出都有
 字元上限，超過會自動截斷並提示「已省略」，避免把本機模型的注意力灌爆。
 
 不想開對話、也不想等模型載入，直接在終端機執行 `ccb tools` 就能看到目前
@@ -390,6 +394,7 @@ skill 選單只在 `/claude` 或 `/codex` 模式有內容（auto 模式請先切
 | `/stop` | | | 停止進行中的回覆 |
 | `/new` | | `/clear`、`/reset` | 開一個新對話（沿用目前的 AI） |
 | `/resume` | | `/conv` | 切換到其他對話 |
+| `/continue` | | `/continue-task` | 續跑目前對話裡未完成的 Qwen 任務 |
 
 #### 上下文
 
@@ -836,12 +841,13 @@ ccb --version / --help
 
   // 本機 Qwen 的工具層 / harness（ccb/agent/）
   "qwen_tools": true,                    // false = 退回純聊天模式
+  "qwen_dynamic_tools": true,            // 依任務只注入 chat/read/coding/image 工具包
   "qwen_permission": "workspace-write",  // read-only / workspace-write / full-access
   "qwen_allow_network": false,           // true 才放行 curl / git clone / pip install 等
-  "qwen_tool_names": [],                 // 只開放清單內工具，空 = 權限允許的全部 7 個
+  "qwen_tool_names": [],                 // 只開放清單內工具，空 = 權限允許的 15 個註冊工具
   "qwen_bash_denylist": [],              // 專案自訂指令黑名單（正規表示式）
   "qwen_project_memory": true,           // 是否載入 CLAUDE.md / AGENTS.md / QWEN.md
-  "qwen_max_iterations": 12,             // 一回合最多幾輪「模型→工具→模型」
+  "qwen_max_iterations": 20,             // 一回合最多幾輪「模型→工具→模型」
   "qwen_turn_timeout": 900,              // 一回合的牆鐘上限（秒）
   "qwen_tool_output_chars": 20000,       // 單次工具結果回給模型的字元上限
   "qwen_tool_budget_chars": 120000,      // 一回合所有工具結果加總的字元預算
@@ -1124,8 +1130,8 @@ Codex 沒有專案層級的 turn-end hook。替代方案：`ccb watch`（輪詢�
 - 交接檔只收**你和 AI 的對話文字**，不含工具執行過程與思考過程
   （這是刻意的：那些雜訊很大，且對方 AI 可以自己重看程式碼）。
 - 子代理（subagent）對話一律略過，避免重複與噪音。
-- Qwen 現在有 7 個檔案／指令工具（讀檔、寫檔、改檔、列目錄、找檔、找字、
-  跑指令），但沒有 Claude/Codex 的內建 skill 選單整合（`Ctrl+K` skill
+- Qwen 現在有 15 個註冊工具，依任務動態注入檔案、patch、Git、測試、shell、
+  規劃、探索或圖片能力；但沒有 Claude/Codex 的內建 skill 選單整合（`Ctrl+K` skill
   選單只在 `/claude` 或 `/codex` 模式有內容）；工具的存取範圍僅限專案
   目錄，且受 `qwen_permission` 限制。
 - Windows 未測試（路徑代稱規則與擴充套件路徑不同）。
