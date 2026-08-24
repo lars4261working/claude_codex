@@ -77,9 +77,9 @@ shell 網路後，搜尋詞／公開網頁或網路指令才會離開這台機�
   目前設定：`ccb tools`。完整設定見下方表格，設計細節見
   [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 - **自動模式**（預設）：便宜模型判斷意圖後自動路由——找檔案→Claude Sonnet、
-  生圖/寫程式→Codex，不必每則手動選。
-- **AI 生圖**：說「畫一張海報」會路由到 Codex，用它內建的 imagegen 技能
-  （你的 Max plan、免 API 金鑰）真·生圖，圖直接顯示在對話裡。
+  生圖→本機 Qwen、寫程式→Codex，不必每則手動選。
+- **Codex 生圖仍可用**：預設 image route 已改走本機 Qwen-Image；
+  想用 Codex 內建 imagegen（Max plan、免 API 金鑰）時先手動切到 `/codex`。
 - 網頁只綁 `127.0.0.1`，瀏覽器或 VSCode 的 Simple Browser 都能開。
   Host 與 Origin 會驗證精確 loopback hostname、HTTP scheme 與監聽埠；
   `localhost.evil.example`、userinfo 或錯誤埠不會因 localhost 前綴而被放行。
@@ -305,7 +305,7 @@ ccb sync --recent        # 重新匯入最近一個 session
 | `prompt_profile` | `""` | 目前套用的提示詞設定檔名稱（空字串＝不套用）。Qwen 下一則就生效；Claude/Codex 要等下一個新 session |
 | `router_backend` | `"claude"` | 自動模式的意圖分類器：`claude`（準，每則都打一次雲端）/ `qwen`（離線，僅本機服務已載入時用，否則退回關鍵字）/ `keyword`（不呼叫模型，最快最省、完全離線） |
 | `router_model` | `"haiku"` | `router_backend` 為 `claude` 時使用的分類模型 |
-| `route_bias` | `"balanced"` | 套在路由結果之上的整體取向：`balanced`（照 routes 表）/ `local`（盡量用 Qwen，生圖除外）/ `quality`（維持後端但換最強模型）/ `fast`（維持後端但換最省模型） |
+| `route_bias` | `"balanced"` | 套在路由結果之上的整體取向：`balanced`（照 routes 表）/ `local`（所有類別盡量用 Qwen，包括生圖）/ `quality`（維持後端但換最強模型）/ `fast`（維持後端但換最省模型） |
 | `routes` | 5 個預設類別 | 意圖類別 → `{backend, model, description, keywords}`；`description` 給分類器看（改它就改變分類取向），`keywords` 是分類器不可用時的 fallback；新增類別只要加一個 key |
 | `bias_models` | `{quality:{…}, fast:{…}}` | `route_bias` 為 `quality`/`fast` 時，Claude/Codex 各自要換成哪個模型（Qwen 無此設定，取向不影響它用的模型） |
 
@@ -376,7 +376,8 @@ claude_codex/
 python3 tests/run_all.py
 ```
 
-目前自動探索共 839 個測試，全數通過。自動測試**完全不呼叫真實模型、不碰你的真實資料**：
+目前自動探索共 882 個測試，最新完整回歸 `OK (skipped=4)`。
+自動測試**完全不呼叫真實模型、不碰你的真實資料**：
 後端用假 CLI / 假 MLX SSE server（可模擬慢速串流、大量 stderr、非零退出、
 resume 失敗、暫時性連線錯誤、SIGTERM 忽略等），來源目錄一律指向暫存目錄。
 涵蓋交接水位線、HTTP/SSE、busy 單工、輪替、損壞檔容錯、指令組裝、停止與
@@ -386,5 +387,6 @@ SIGKILL 升級、自動路由、生圖儲存與服務、路徑穿越防護、終
 
 ## 文件
 
+- [docs/QWEN38_CCB_FEATURES.md](docs/QWEN38_CCB_FEATURES.md) — Qwen3.8 與 ccb 現況能力、設定、邊界與驗證總覽
 - [docs/USAGE.md](docs/USAGE.md) — 詳細使用手冊：工作流、情境範例、FAQ、疑難排解
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 架構說明：資料流、檔案格式、設計決策

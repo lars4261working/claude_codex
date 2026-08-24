@@ -207,15 +207,18 @@ TUI 切換流的交接單位是「整個 session」；統一對話介面把交�
   整體偏好，才決定實際的後端＋模型。類別、分類提示詞、關鍵字表全部由
   `config.json` 的 `routes` 生成，不寫死在程式碼裡——細節見「設定驅動的
   路由與提示詞設定檔」一節。分類器逾時/失敗自動退回關鍵字判斷，永不卡住。
-- **AI 生圖**：生圖訊息路由到 Codex，它用內建 imagegen 技能（走 Max plan、
-  免 API key）產出點陣圖到 `~/.codex/generated_images/`。`backends.py` 以
-  mtime 掃出「這回合的新圖」（chat 單工，時間窗即可唯一對應），server 複製到
+- **AI 生圖／改圖**：預設 `image` 路由交給本機 Qwen，透過
+  Qwen-Image 的工作佇列執行文字生圖、圖片編輯與遮罩局部重繪；進度與
+  heartbeat 以不落盤的 `status` 事件覆寫，stepwise preview 用獨立的
+  `image_preview` 事件更新。最終圖複製到
   `.ai-shared/chat/images/<對話>/` 並經 `/api/image`（擋路徑穿越）在對話中顯示。
+  使用者若手動切到 Codex，仍可用它的內建 imagegen（Max plan、免 API key）；
+  `backends.py` 會以 mtime 掃出這回合的新圖並交給同一套圖庫持久化。
 - **seen 只在成功後推進**：後端回覆失敗時水位線不動，下次會重送缺口
   （寧可重複也不遺漏）。
 - **busy 單工**：一次一則訊息，避免兩個 CLI 同時改 repo 的競態。
-- **SSE 廣播**：多分頁一致；`delta`（回覆文字）與 `activity`（工具/指令活動）
-  即時推送。
+- **SSE 廣播**：多分頁一致；`delta`（回覆文字）、`activity`（要保存的工具／
+  指令里程碑）與 `status`（只覆寫單行、不進 Conversation 的即時進度）分流推送。
 - **對話持久化**：`.ai-shared/chat/<id>.json` 原子寫入（tmp + replace）。
 - **失效自動復原**：resume 失敗（CLI 清掉舊 session）時自動重設該後端的
   session_id 與 seen 水位線，下一則訊息以完整交接前言重開新 session。
@@ -589,8 +592,8 @@ classify(project, message)
 routes[category] 選出 (backend, model) 之後
    └─ apply_bias(project, backend, model, category) 依 route_bias 再調整一次：
         "balanced" → 原樣返回
-        "local"    → 一律改成 backend="qwen"（category=="image" 或本來就是 qwen 時不動——
-                      生圖本機做不到，這一類不能被搶走）
+        "local"    → 一律改成 backend="qwen"（本來就是 qwen 時不動；
+                      image 也包含在內）
         "quality"/"fast" → 查 bias_models[bias][backend]，有值就換成該模型；
                       Qwen 沒有對應項目，所以這兩種取向不影響 Qwen 用的模型
 ```
@@ -598,9 +601,9 @@ routes[category] 選出 (backend, model) 之後
 `classify()` 永不拋例外（分類失敗絕不能拖垮送訊息），回傳
 `{"backend", "model", "category", "reason"}`；`reason` 會標出這次是
 「模型分類」「本機分類」還是「關鍵字」判斷、以及是否套用了 bias（例如
-「模型分類 → image（取向 local → 改用本機 Qwen）」；`local` 遇到
-`image` 例外時 backend 不變，`reason` 也就不會附註 bias，因為
-`apply_bias()` 這時回傳的說明文字是空字串）。
+「模型分類 → image（取向 local → 改用本機 Qwen）」。只有原本就是
+Qwen 時 backend 不變，`reason` 也不會重複附註 bias，因為
+`apply_bias()` 這時回傳的說明文字是空字串。
 
 ### 提示詞設定檔在三個後端各走哪條路徑
 

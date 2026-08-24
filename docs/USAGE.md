@@ -1,5 +1,8 @@
 # 使用手冊
 
+> 想先掌握目前已實作的範圍，請看
+> [Qwen3.8 與 ccb 功能總覽](QWEN38_CCB_FEATURES.md)。本文聚焦實際操作方法。
+
 ## 目錄
 
 - [安裝與初始化](#安裝與初始化)
@@ -144,26 +147,27 @@ CLI／TUI 那條路（`ccb prompt`、`ccb route`、`/prompt`、`/bias`）完全�
 | 意圖 | 路由到 | 例子 |
 |---|---|---|
 | 找檔案/搜尋 | **Claude Sonnet** | 「server.py 在哪」「列出所有測試檔」 |
-| 生圖/海報 | **Codex** | 「畫一張貓咪海報」「生成一個 logo」 |
+| 生圖/海報 | **Qwen（本機）** | 「畫一張貓咪海報」「生成一個 logo」 |
 | 寫程式/重構 | **Codex** | 「重構這個函式」「修這個 bug」 |
 | 本機/離線/隱私 | **Qwen（本機）** | 「這份不要外傳,用本機模型看」「離線處理就好」 |
 | 其他問答 | Claude 預設 | 「解釋一下這個專案」 |
 
-每則訊息上方會顯示 `🧭 自動路由 → Codex（模型分類 → image）`,讓你知道它判斷成什麼。
+每則訊息上方會顯示 `🧭 自動路由 → Qwen（模型分類 → image）`,讓你知道它判斷成什麼。
 分類器若逾時/不可用,會退回關鍵字判斷,絕不卡住。
 
 想新增/調整分類、換分類器、或整體偏好用本機模型,見下一節
 [調整自動路由](#調整自動路由)。
 
-### AI 生圖(走 Codex)
+### AI 生圖（預設走本機 Qwen）
 
-Codex 有內建的 imagegen 技能,**用你的 Max plan、不需要 API 金鑰**就能真·文字生圖
-(不是畫 SVG,是真的點陣圖)。在自動模式下說「畫一張…」「生成一張…海報」,
-會自動路由到 Codex,生成的圖直接顯示在對話裡(點圖可開大圖)。
+自動模式的 `image` 類別預設路由到 Qwen，交由本機 Qwen-Image
+進行文字生圖或圖片編輯。也可以直接用 `/image <描述>` 提交圖片工作；
+用 `/inpaint <原圖> <遮罩> -- <描述>` 做真正遮罩局部重繪。產出圖會複製到
+`.ai-shared/chat/images/`，重開瀏覽器仍看得到。
 
-- 圖檔會複製一份到 `.ai-shared/chat/images/`,重開瀏覽器仍看得到。
-- Codex 有時一次生成多張候選,會全部顯示。
-- 需要透明背景/CLI 進階控制時 Codex 會另外詢問(那條路才需要 OPENAI_API_KEY)。
+Codex 的 imagegen 仍然可用：先手動切到 `/codex`，再請它生圖，就會使用
+Codex 內建的 imagegen 技能（Max plan、不需要 API 金鑰）。這是手動選擇，
+不是目前自動路由的預設。
 
 ### 本機 Qwen3.8-27B（MLX）
 
@@ -319,7 +323,7 @@ ccb tui
 ccb tui（↑↓ 選，Enter 確定，Esc 直接開始）
 ──────────────────────────────────────────────────
 📁 專案    /Users/lars/Desktop/LLM類/claude_codex
-🤖 AI      自動路由（find_files→Claude·sonnet、image→Codex、
+🤖 AI      自動路由（find_files→Claude·sonnet、image→Qwen、
            code→Codex、general→Claude）
 💬 對話    12 個，最近：「Qwen 工具層設計」（8 則 · 5 分鐘前）
 👁 唯讀範圍  /Users/lars/Desktop/筆記
@@ -383,9 +387,15 @@ ccb tui（↑↓ 選，Enter 確定，Esc 直接開始）
 | 刪除 | `Backspace` / `Delete`；`Ctrl+U` 清空 |
 | 捲動歷史 | `PgUp` / `PgDn`（暫停自動貼底，回到底自動恢復）；滑鼠滾輪（`/mouse` 關掉就沒有） |
 
+模型回覆或算圖期間，輸入框仍可正常編輯並看見草稿。這時按 `Enter` 不會把一般
+訊息插進正在執行的回合，也不會清掉草稿；等本回合完成後再按一次即可送出。
+若 Qwen 正在用 `ask_user` 等答案，`Enter` 則會立刻送出答案，並把那則回答永久
+保留在對話裡。其他忙碌階段仍可送 `/stop`、`/scope` 等斜線指令；正在等
+`ask_user` 時任何一行（即使以 `/` 開頭）都會被視為答案。
+
 **指令**（打 `/` 開頭，跟一般訊息一樣直接送出，不必額外觸發）
 
-一共 39 個，分「做事 / 上下文 / 輸出 / 設定 / 其他」五組，輸入時有補全與錯字建議；
+一共 40 個，分「做事 / 上下文 / 輸出 / 設定 / 其他」五組，輸入時有補全與錯字建議；
 完整表格見下一節 [ccb tui 的斜線指令](#ccb-tui-的斜線指令)。常用的幾個：
 
 `/auto` `/claude` `/codex` `/qwen` 切後端 · `/model <名稱>` 設模型 · `/again` 換一個 AI 重答
@@ -395,16 +405,20 @@ ccb tui（↑↓ 選，Enter 確定，Esc 直接開始）
 **底部版面**
 
 ```
-────────────────────────────────────
+─ ⠹ 圖片 img-00a2d3069b13：4/8 步 · 5m12s · 最後更新 12s前 · /stop 停止 ──
 ❯ 你的輸入…
 ────────────────────────────────────
-  [Claude·haiku] · ⏱ 12m · 🔑 default · 🪙 in 45.2k · out 3.1k · 🧮 ctx 45.2k · 💰 ~$0.12 · 回合 5 · 📊 5h 剩 1h14m
+  [Qwen 本機·Qwen3.8-27B] · ⏱ 12m · 🧮 對話估算 8.2k/120.0k (6%) · 🪙 累計 in 45.2k · out 3.1k · ↻ 上回合 in 33.8k · 回合 5
   Enter送出 · Ctrl+J換行 · Ctrl+P模型 · Ctrl+K skill · Ctrl+L對話 · Ctrl+O圖 · /help
 ```
 
-- 最底那行**快捷提示常駐**，不會被通知蓋掉（通知改顯示在最上方標題列）。
+- 輸入框上方是單一**即時工作列**：顯示目前階段、整體耗時、最後一次真實
+  進度距今多久與停止方式。圖片 heartbeat 與 step 在原地更新，不會每 15 秒
+  往聊天紀錄新增一行；若很久沒有事件，`最後更新 …前` 能區分慢步驟與失去回報。
+- `/scope` 等指令結果會短暫覆蓋即時工作列，再自動回到原本進度；因此忙碌時
+  執行指令也有立即反應。最底的快捷提示仍常駐。
 - 狀態列顯示：目前後端·模型、已用時間、權限/沙箱、本次工作階段的
-  token 用量（in/out）、約略 context 大小、費用估計、回合數。
+  token 累計（in/out）、上回合 input、約略對話 context、費用估計、回合數。
 - **額度**：`📊 5h 剩 …` 是 Claude 真實回報的 5 小時窗重置倒數（跑過 Claude 才會出現）；
   被擋或進入 overage 時會顯示 `⚠`。注意：Claude 的 `-p` 模式**只給重置時間與狀態、
   沒有百分比**，也沒有 7 天窗；Codex 完全不提供額度資訊——所以做不出 Claude Code
@@ -416,8 +430,9 @@ ccb tui（↑↓ 選，Enter 確定，Esc 直接開始）
 `.ai-shared/chat/images/<對話 id>/` 底下。
 生圖有兩條路：`/image <描述>` 直接用本機 Qwen-Image（約兩分鐘），或讓
 自動路由判給 Qwen 由它自己叫 `generate_image` 工具。
-兩條路都進同一個 process-local serial FIFO；畫面會顯示 job id、排隊位置、步數與
-elapsed。`/jobs` 查看、`/cancel <job-id>` 取消指定工作，`/stop` 取消目前正在跑的
+兩條路都進同一個 process-local serial FIFO；輸入框上方的單行工作列會原地顯示
+job id、排隊位置、步數、總耗時與最後更新時間。`/jobs` 查看、
+`/cancel <job-id>` 取消指定工作，`/stop` 取消目前正在跑的
 那一張並等整個 runner process group（含子孫行程）清理完成。重開 ccb 後工作與
 記憶體內 history 不會續跑。
 
@@ -516,10 +531,12 @@ skill 選單只在 `/claude` 或 `/codex` 模式有內容（auto 模式請先切
 | `/scope` | `[目錄\|clear]` | | 把專案外的目錄加進 Qwen 唯讀範圍 |
 | `/tools` | | | 本機 Qwen 的工具層狀態 |
 | `/unload` | | `/free` | 卸載本機模型、釋放記憶體。下次用到 Qwen 會自動重新載入 |
+| `/settings` | | `/set`、`/config` | 開啟 TUI 設定面板 |
 | `/route` | | | 自動模式的路由表（為什麼沒選到 Qwen） |
 | `/prompt` | `[名稱\|off]` | | 切換 AI 的取向（自訂提示詞設定檔） |
 | `/bias` | `[取向]` | | 自動路由取向：balanced/local/quality/fast |
 | `/mouse` | | | 切換滑鼠（預設開：滾輪＋拖曳複製＋點開思考） |
+| `/think` | | `/thinking` | 展開或收合整場對話的思考內容 |
 
 #### 其他
 
@@ -683,7 +700,7 @@ Qwen 下一句就會變簡潔；Claude/Codex 則要等它們下次開新 session
 ```jsonc
 "routes": {
   "image": {
-    "backend": "codex", "model": "",
+    "backend": "qwen", "model": "",
     "description": "要生成或編輯圖片、海報、插圖、logo 等點陣圖",
     "keywords": ["生圖", "海報", "logo", "image", "…"]
   },
@@ -711,14 +728,14 @@ Qwen 下一句就會變簡潔；Claude/Codex 則要等它們下次開新 session
 | 類別 | 後端 | 例子 |
 |---|---|---|
 | `find_files` | Claude Sonnet | 「server.py 在哪」「列出所有測試檔」 |
-| `image` | Codex | 「畫一張貓咪海報」「生成一個 logo」 |
+| `image` | **Qwen（本機）** | 「畫一張貓咪海報」「生成一個 logo」 |
 | `code` | Codex | 「重構這個函式」「修這個 bug」 |
 | `local` | **Qwen（本機）** | 「這份不要外傳」「離線處理就好」「隱私內容」 |
 | `general` | Claude 預設 | 其餘一般問答 |
 
-`local` 是新加的類別——在它之前，預設的 `routes` 表沒有任何一類會選到
-Qwen，自動模式實際上永遠只會用到 Claude/Codex；現在說「本機」「離線」
-「隱私」等字眼會被分類到 `local`，自動模式才真的會用到本機模型。
+`image` 與 `local` 預設都會使用本機 Qwen；`find_files`、`code`、
+`general` 則依路由表使用 Claude 或 Codex。分類結果會在每則訊息上方顯示，
+所以可以直接確認這次實際選到哪個後端。
 
 ### 誰來分類：`router_backend`
 
@@ -737,7 +754,7 @@ ccb route classifier keyword   # 完全不呼叫模型，只用 keywords 比對�
 
 ```bash
 ccb route bias balanced   # 照 routes 表（預設）
-ccb route bias local      # 盡量用本機 Qwen（生圖除外——本機做不到）
+ccb route bias local      # 所有類別盡量用本機 Qwen（包括生圖）
 ccb route bias quality    # 維持 routes 表選的後端，但一律換該後端最強的模型
 ccb route bias fast       # 維持 routes 表選的後端，但一律換最快最省的模型
 ```
@@ -776,8 +793,8 @@ ccb route bias local
 
 （對話中等效：`/auto` 切到自動模式後 `/bias local`。）
 
-之後除了「生圖」這個類別（本機做不到，仍會用 Codex）以外，其餘所有訊息都會
-被改路由到 Qwen——不管原本 `routes` 表把它分到哪一類。第一句仍需要載入
+之後所有訊息（包括生圖）都會被改路由到 Qwen——不管原本
+`routes` 表把它分到哪一類。第一句仍需要載入
 約 54 GB 權重，會比之後慢一些；服務會在 ccb 開著期間常駐。想確認實際會不會
 用到本機模型，`ccb route` 或對話中 `/route` 都會列出目前的路由表，沒有任何
 類別會到 Qwen 時會主動提醒。
@@ -964,9 +981,9 @@ ccb --version / --help
   // 自動模式的路由（見「調整自動路由」一節）
   "router_backend": "claude", // 分類器：claude（準）/ qwen（離線，服務未載入時退回關鍵字）/ keyword（不呼叫模型）
   "router_model": "haiku",    // router_backend 為 claude 時使用的分類模型
-  "route_bias": "balanced",   // balanced / local（盡量用 Qwen，生圖除外）/ quality（換最強模型）/ fast（換最省模型）
+  "route_bias": "balanced",   // balanced / local（所有類別盡量用 Qwen）/ quality（換最強模型）/ fast（換最省模型）
   "routes": {                 // 意圖類別 → {backend, model, description, keywords}；新增類別直接加一個 key
-    "image":      { "backend": "codex", "model": "",
+    "image":      { "backend": "qwen",  "model": "",
                      "description": "要生成或編輯圖片、海報、插圖、logo 等點陣圖",
                      "keywords": ["生圖", "海報", "logo", "image", "…"] },
     "local":      { "backend": "qwen",  "model": "",
