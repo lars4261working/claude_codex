@@ -424,6 +424,7 @@ class CompletionContractLoopTest(LoopTestBase):
             turn(text="真的已完成"),
         ], messages=list(self.ACTION_MESSAGES), max_iterations=6)
         self.assertFalse(result.ok)
+        self.assertIn("完成驗證未通過（本回合不算成功）", result.error)
         self.assertIn("尚未成功修改檔案", result.error)
         self.assertIn("尚未在最後修改後", result.error)
         self.assertNotIn("真的已完成", result.text)
@@ -861,8 +862,11 @@ class ImageToolTest(LoopTestBase):
         self.assertTrue(callable(manager.submissions[0]["runner"]))
         self.assertEqual([job_id for job_id, _ in manager.waited],
                          ["img-scripted", "img-scripted"])
-        self.assertTrue(any("已排隊" in item for item in result.activities))
-        self.assertTrue(any("3/8 步" in item for item in result.activities))
+        statuses = [payload for kind, payload in self.events if kind == "status"]
+        self.assertTrue(any("已排隊" in item for item in statuses))
+        self.assertTrue(any("3/8 步" in item for item in statuses))
+        self.assertFalse(any("3/8 步" in item for item in result.activities),
+                         "進度是暫態狀態，不應洗進永久對話紀錄")
         self.assertEqual([payload for kind, payload in self.events
                           if kind == "image"], [str(output)])
         self.assertTrue(result.completion["task_completed"])

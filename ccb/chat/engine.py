@@ -303,6 +303,11 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
 
     def on_ev(kind, payload):
         nonlocal preview_store_warned
+        if kind == "status":
+            # 暫態進度只覆寫前端的單行狀態，不加入 parts，也不落盤。
+            # 否則 15 秒圖片心跳會變成永久對話、重開後又洗一次畫面。
+            emit({"type": "status", "payload": str(payload)})
+            return
         if kind == "image":
             rel = store_image(images_dir, cid, payload)
             if rel:

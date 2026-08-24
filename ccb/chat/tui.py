@@ -3,7 +3,7 @@
 跟 `ccb chat`（網頁）共用 engine.run_turn，行為一致，只是留在終端機。
 
 功能：自動路由 / 手動選後端與模型（Ctrl+P 彈出選單）、各後端內建 skill
-（Ctrl+K）、對話清單切換（Ctrl+L）、多行輸入與游標編輯、Codex 生圖顯示路徑
+（Ctrl+K）、對話清單切換（Ctrl+L）、多行輸入與游標編輯、本機／Codex 生圖顯示路徑
 （Ctrl+O 開圖）、權限/沙箱切換（/perm、/sandbox）。
 
 設計：單執行緒事件迴圈（畫面→有 timeout 讀鍵→依 dirty 重繪）；後端串流在背景
@@ -98,6 +98,29 @@ def build_stats_line(snap: dict, *, now: float | None = None) -> str:
             tag += f" ⚠{rate_limit['status']}"
         parts.append(tag)
     return "  " + " · ".join(parts)
+
+
+_BUSY_SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+def build_turn_line(snap: dict, *, frame: int = 0) -> str:
+    """建立輸入框上方的單行工作狀態。
+
+    這一行是暫態儀表，不是對話紀錄；每次重繪原地覆寫，所以長圖片任務
+    不會每 15 秒往上洗一行。
+    """
+    if not snap.get("busy"):
+        return ""
+    spinner = _BUSY_SPINNER[frame % len(_BUSY_SPINNER)]
+    # 工具 activity 可能含 shell 換行；狀態列必須永遠只佔一個實體 row。
+    status = " ".join(str(snap.get("status") or "處理中…").split())
+    parts = [f"{spinner} {status}",
+             _fmt_dur(int(snap.get("turn_elapsed") or 0))]
+    age = int(snap.get("progress_age") or 0)
+    if age >= 10:
+        parts.append(f"最後更新 {_fmt_dur(age)}前")
+    parts.append("/stop 停止")
+    return " · ".join(parts)
 
 
 def _set_cursor_visible() -> None:
@@ -341,7 +364,7 @@ class _View:
         # 模型/skill/對話清單那種小選單則維持疊在對話上，看得到脈絡比較好選。
         if not (self.overlay and self.overlay["kind"] in ("startup", "settings")):
             self._draw_conversation(snap, 1, sep1_y - 1, cols)
-        _addstr(self.stdscr, sep1_y, 0, "─" * cols, curses.A_DIM, cols)
+        self._draw_turn_status(snap, sep1_y, cols)
         in_start = self._draw_input(snap, in_y0, input_rows, cur_row, input_h, cols)
         _addstr(self.stdscr, sep2_y, 0, "─" * cols, curses.A_DIM, cols)
         self._draw_stats(snap, stat_y, cols)
@@ -364,26 +387,39 @@ class _View:
                 "qwen": "Qwen 本機"}[snap["mode"]]
         model = snap["model"] or ""
         tag = f"[{mode}{'·' + model if model else ''}]"
-        toast = self._toast()
-        trailer = ""
-        if snap["busy"]:
-            spent = snap.get("turn_elapsed") or 0
-            trailer = (f"{'·✢✳✴✻✽✻✴✳'[self.frame % 9]} {snap['status'] or '處理中…'}"
-                       + (f" {_fmt_dur(spent)}" if spent >= 5 else ""))
-        elif toast:
-            trailer = str(toast)
-        # 欄位重要性由高到低：用哪個 AI ＞ 在哪個資料夾 ＞ 一次性的提示 ＞ 對話標題。
+        # 欄位重要性由高到低：用哪個 AI ＞ 在哪個資料夾 ＞ 對話標題。
         # 資料夾要在標題列，因為使用者會在不同專案間切換（claude_codex、mlx-lm…），
         # 只顯示對話標題的話看不出自己現在在哪裡動手。
-        h = build_header(cols, tag, snap.get("project") or "",
-                         snap["title"], trailer)
+        h = build_header(cols, tag, snap.get("project") or "", snap["title"])
         _addstr(self.stdscr, 0, 0, h.ljust(cols), curses.A_REVERSE, cols)
+
+    def _draw_turn_status(self, snap, y: int, cols: int) -> None:
+        """忙碌進度與指令回饋都在輸入框正上方，不擠標題列。"""
+        # 即使模型還在跑，/scope、/stop 等指令也要立即有視覺回饋；提示顯示
+        # 幾秒後自動讓位給 live progress。空閒時畫面不會自動重繪，所以提示
+        # 仍會停在原處，直到下一個鍵盤／狀態事件。
+        toast = self._toast()
+        label = toast or build_turn_line(snap, frame=self.frame)
+        label = " ".join(str(label or "").split())
+        if label:
+            shown = f"─ {label} "
+            shown += "─" * max(0, cols - display_width(shown))
+        else:
+            shown = "─" * cols
+        _addstr(self.stdscr, y, 0, shown, curses.A_DIM, cols)
 
     def _toast(self):
         notices = self.ctl.take_notices()
         if notices:
             self._last_notice = notices[-1]
-        return getattr(self, "_last_notice", None)
+            self._last_notice_at = time.monotonic()
+        value = getattr(self, "_last_notice", None)
+        if not value:
+            return None
+        if self.ctl.busy and time.monotonic() - getattr(
+                self, "_last_notice_at", 0.0) > 4.0:
+            return None
+        return value
 
     def _draw_conversation(self, snap, top, bottom, cols) -> None:
         view_h = bottom - top + 1
@@ -439,6 +475,11 @@ class _View:
                     "  ▶ 模型在等你回答：↑↓ 選項 · Enter 送出 · 直接打字也可以"
                     .ljust(cols), _STYLE_ATTR.get("user") or curses.A_BOLD, cols)
             return
+        if snap.get("busy"):
+            _addstr(self.stdscr, y, 0,
+                    "  回覆中仍可先輸入草稿（會保留） · Enter 暫不送出 · /stop 停止"
+                    .ljust(cols), _STYLE_ATTR.get("hint"), cols)
+            return
         hint = ("Enter送出 · Tab補全 · ↑↓/PgUp/PgDn捲動 · "
                 "Ctrl+P模型 · Ctrl+L對話 · /help")
         # 滾輪關著時要讓人知道「可以框選」也知道「滾輪去哪了」——
@@ -457,7 +498,9 @@ class _View:
             len(input_rows) > input_h else 0
         if cur_row >= start + input_h:
             start = cur_row - input_h + 1
-        prompt = "❯ " if not snap["busy"] else "⏳ "
+        # 忙碌時仍是可編輯的輸入框。沙漏放在這裡會讓人以為鍵盤被鎖住；
+        # 工作進度已改放在上方單行狀態。
+        prompt = "❯ "
         for i in range(input_h):
             ri = start + i
             line = input_rows[ri] if ri < len(input_rows) else ""

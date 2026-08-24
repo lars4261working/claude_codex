@@ -910,6 +910,9 @@ function connectSSE() {
       pendingDelta(ev.payload);
     } else if (ev.type === "activity") {
       pendingActivity(ev.payload);
+    } else if (ev.type === "status") {
+      // 圖片步數／心跳只覆寫單一狀態，不在對話泡泡每 15 秒新增一行。
+      setBusy(true, ev.payload || "處理中…");
     } else if (ev.type === "image") {
       pendingImage(ev.payload);
     } else if (ev.type === "image_preview") {

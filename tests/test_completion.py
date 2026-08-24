@@ -83,6 +83,18 @@ class ContractInferenceTest(unittest.TestCase):
         self.assertTrue(contract.require_tests)
         self.assertFalse(contract.tests_opted_out)
 
+    def test_standalone_document_writes_do_not_invent_a_test_obligation(self):
+        """建立介紹文件要驗證有寫入，但不能佇造一個沒有意義的測試義務。"""
+        for text in (
+                "幫我在 /tmp 寫入一份銀虎斑貓介紹.md 文件",
+                "請建立一個 HTML 頁面預覽這張圖並介紹",
+                "更新 README.md 的安裝說明",
+        ):
+            with self.subTest(text=text):
+                contract = infer_contract(text, FULL_TOOLS)
+                self.assertTrue(contract.require_mutation)
+                self.assertFalse(contract.require_tests)
+
     def test_explicit_test_opt_out_keeps_mutation_action(self):
         contract = infer_contract("請修正 app.py，但不要執行測試", FULL_TOOLS)
         self.assertTrue(contract.require_mutation)

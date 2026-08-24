@@ -82,6 +82,32 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(ctl.pending["images"], [])
         self.assertEqual(ctl.pending["parts"], [])
 
+    def test_ephemeral_status_updates_busy_line_without_becoming_activity(self):
+        ctl = make_controller({"claude": make_fake(), "codex": make_fake()})
+        ctl.pending = {"backend": "qwen", "model": "Q", "text": "",
+                       "activities": [], "images": [], "parts": [],
+                       "route": None}
+        ctl._emit({"type": "status", "payload": "改圖 3/8 步"})
+        self.assertEqual(ctl.status, "改圖 3/8 步")
+        self.assertEqual(ctl.pending["activities"], [])
+        self.assertEqual(ctl.pending["parts"], [])
+        self.assertLessEqual(ctl.snapshot()["progress_age"], 1)
+
+    def test_backend_status_is_not_saved_in_the_conversation(self):
+        qwen = make_fake(
+            reply="完成",
+            events=[("status", "圖片工作 img-test：3/8 步")],
+        )
+        ctl = make_controller({"claude": make_fake(), "codex": make_fake(),
+                               "qwen": qwen})
+        ctl.mode = "qwen"
+        ctl.submit("處理這張圖")
+        wait_idle(ctl)
+        assistant = ctl.conv.messages[-1]
+        self.assertEqual(assistant["text"], "完成")
+        self.assertNotIn("3/8 步", str(assistant.get("activities") or []))
+        self.assertNotIn("3/8 步", str(assistant.get("parts") or []))
+
     def test_final_text_corrections_reconcile_parts_without_losing_activities(self):
         parts = [
             {"t": "text", "v": "先看 https://guess.example/"},
@@ -106,6 +132,17 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(msgs[1]["backend"], "claude")
         self.assertIsNone(ctl.pending)          # 串流結束後緩衝清空
         self.assertFalse(ctl.busy)
+
+    def test_background_failure_leaves_a_visible_notice_after_busy_clears(self):
+        ctl = make_controller({"claude": make_fake(raise_exc=True),
+                               "codex": make_fake()})
+        ctl.mode = "claude"
+        ctl.submit("觸發假錯誤")
+        wait_idle(ctl)
+        self.assertFalse(ctl.busy)
+        notices = ctl.take_notices()
+        self.assertTrue(any("回合失敗" in item and "RuntimeError" in item
+                            for item in notices))
 
     def test_commands_switch_mode_and_model(self):
         ctl = make_controller({"claude": make_fake(), "codex": make_fake()})
@@ -348,6 +385,45 @@ class AskUserTest(unittest.TestCase):
         thread.join(timeout=3)
         self.assertEqual(box["answer"], "乙")
         self.assertIsNone(self.ctl.pending_question, "答完就不該還在等")
+        self.assertEqual(self.ctl.conv.messages[-1]["role"], "user")
+        self.assertEqual(self.ctl.conv.messages[-1]["text"], "乙",
+                         "使用者的回答要留在對話畫面，不能只當 toast")
+
+    def test_answer_remains_between_the_original_prompt_and_final_reply(self):
+        """跑完整個 engine，鎖住 save/answer/final-save 的訊息順序。"""
+        class AskingBackend:
+            name = "asking"
+
+            def stop(self):
+                pass
+
+            def run(self, prompt, model, session_id, cwd, options, on_event):
+                answer = options["qwen"]["ask"]("要寫去哪裡？", [], 5.0)
+                text = f"收到：{answer}"
+                on_event("delta", text)
+                return {
+                    "text": text, "session_id": None, "ok": True,
+                    "error": None, "activities": [], "images": [],
+                    "usage": {}, "rate_limit": {}, "completion": {},
+                    "resume_failed": False,
+                }
+
+        ctl = make_controller({"qwen": AskingBackend})
+        ctl.mode = "qwen"
+        self.assertTrue(ctl.submit("請建立介紹文件"))
+        deadline = time.time() + 3
+        while time.time() < deadline and not ctl.pending_question:
+            time.sleep(0.01)
+        self.assertIsNotNone(ctl.pending_question)
+        self.assertTrue(ctl.answer_question("存到專案內"))
+        wait_idle(ctl)
+
+        self.assertEqual(
+            [(item["role"], item["text"]) for item in ctl.conv.messages],
+            [("user", "請建立介紹文件"),
+             ("user", "存到專案內"),
+             ("assistant", "收到：存到專案內")],
+        )
 
     def test_typing_anything_counts_as_the_answer(self):
         """浮層只是快捷方式；不想選就直接打字，不必先關掉它。"""

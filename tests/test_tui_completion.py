@@ -19,7 +19,7 @@ from ccb.chat.inputbuffer import InputBuffer
 from ccb.chat import tui as tui_mod
 from ccb.chat.tui import (_DRAG, _MOUSE_IGNORE, _PRESS, _RELEASE, _WHEEL_DOWN,
                           _WHEEL_UP, _View, _common_prefix, _set_cursor_visible,
-                          build_stats_line)
+                          build_stats_line, build_turn_line)
 from ccb.config import Project
 
 
@@ -69,6 +69,23 @@ class StatsLineTest(unittest.TestCase):
         self.assertIn("累計 in 33.8k · out 1.1k", line)
         self.assertIn("上回合 in 33.8k", line)
         self.assertNotIn("🧮 ctx", line)
+
+    def test_busy_progress_is_a_single_line_above_the_input(self):
+        snap = {"busy": True, "status": "改圖 4/8 步", "turn_elapsed": 312,
+                "progress_age": 12}
+        line = build_turn_line(snap, frame=2)
+        self.assertIn("改圖 4/8 步", line)
+        self.assertIn("5m12s", line)
+        self.assertIn("最後更新 12s前", line)
+        self.assertIn("/stop", line)
+
+    def test_multiline_activity_is_flattened_for_the_status_row(self):
+        line = build_turn_line({
+            "busy": True, "status": "run_bash 第一行\n第二行",
+            "turn_elapsed": 3, "progress_age": 0,
+        })
+        self.assertNotIn("\n", line)
+        self.assertIn("run_bash 第一行 第二行", line)
 
 
 class CompletionTest(unittest.TestCase):
@@ -640,6 +657,29 @@ class AskDeliveryTest(unittest.TestCase):
         self.view._submit()
         self.assertEqual(sent, [], "沒有人在等答案時，回覆進行中照樣擋下來")
         self.assertEqual(self.view.inp.text, "一般訊息", "輸入要保留")
+
+    def test_busy_input_keeps_the_normal_typing_prompt(self):
+        self.view.stdscr = object()
+        self.view.inp.set("先打好下一句")
+        with mock.patch.object(tui_mod, "_addstr") as draw:
+            self.view._draw_input(
+                {"busy": True}, 3, ["先打好下一句"], 0, 1, 80)
+        self.assertTrue(draw.called)
+        self.assertTrue(draw.call_args_list[0].args[3].startswith("❯ "))
+        self.assertIn("先打好下一句", draw.call_args_list[0].args[3])
+
+    def test_command_notice_temporarily_overrides_busy_progress(self):
+        self.view.stdscr = object()
+        self.view.frame = 0
+        self.view.ctl.busy = True
+        self.view.ctl.notify("已加入唯讀範圍（可讀不可寫）")
+        with mock.patch.object(tui_mod, "_addstr") as draw:
+            self.view._draw_turn_status(
+                {"busy": True, "status": "改圖 4/8 步",
+                 "turn_elapsed": 312, "progress_age": 1}, 2, 100)
+        shown = draw.call_args.args[3]
+        self.assertIn("已加入唯讀範圍", shown)
+        self.assertNotIn("改圖 4/8 步", shown)
 
 
 if __name__ == "__main__":

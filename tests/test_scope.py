@@ -38,7 +38,21 @@ class SandboxExtraRootsTest(unittest.TestCase):
         self.assertEqual(path.name, "doc.md")
         with self.assertRaises(ToolError) as ctx:
             ws.resolve(str(self.outside / "new.md"), for_write=True)
-        self.assertIn("唯讀", str(ctx.exception))
+        message = str(ctx.exception)
+        self.assertIn("唯讀", message)
+        self.assertIn("/qperm full-access", message)
+        self.assertIn(str(self.proj.resolve()), message)
+        self.assertNotIn("可以用 `/scope", message,
+                         "/scope 永遠不能作為寫入補救方案")
+
+    def test_outside_write_without_scope_never_recommends_read_only_scope(self):
+        ws = Workspace(self.proj)
+        with self.assertRaises(ToolError) as ctx:
+            ws.resolve(str(self.outside / "new.md"), for_write=True)
+        message = str(ctx.exception)
+        self.assertIn("/scope", message)
+        self.assertIn("不能", message)
+        self.assertIn("/qperm full-access", message)
 
     def test_read_file_tool_works_through_scope(self):
         ws = Workspace(self.proj, extra_roots=[str(self.outside)])

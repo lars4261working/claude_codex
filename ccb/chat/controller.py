@@ -140,6 +140,7 @@ class TuiController:
         self.pending = None         # 進行中回覆：{backend,model,text,activities,images,route}
         self.pending_user = None    # 送出後、conv 尚未寫入前的即時回聲
         self.status = ""            # 暫時狀態列（分類中/回覆中/錯誤）
+        self.progress_updated_at = 0.0  # 最後一個真實後端／工具事件
         self.notices: list[str] = []  # 給使用者的一次性提示（/help 等）
         self.should_quit = False
         # 本次工作階段統計（底部狀態列用）
@@ -164,6 +165,11 @@ class TuiController:
             self.on_update()
         except Exception:
             pass
+
+    def _set_live_status(self, text: str) -> None:
+        """更新單行進度與 liveness 時間；呼叫者決定何時重繪。"""
+        self.status = str(text or "")
+        self.progress_updated_at = time.time()
 
     # ------------------------------------------------------------ 輸入處理
 
@@ -587,13 +593,18 @@ class TuiController:
             self.busy = True
 
         cfg = self.project.config
+        self.turn_started = time.time()
+        self._set_live_status("準備本機圖片工作…")
         conv = self.conv
         activities: list[str] = []
         finalized = threading.Event()
 
         def say(text: str) -> None:
-            activities.append(str(text))
-            self.status = str(text)
+            value = str(text)
+            # imagegen 每 15 秒的心跳只更新單行進度，不落進永久對話。
+            if not value.startswith(("生圖中…", "改圖中…", "遮罩改圖中…")):
+                activities.append(value)
+            self._set_live_status(value)
             self._touch()
 
         def runner(cancel_event, progress):
@@ -614,20 +625,20 @@ class TuiController:
             if snapshot.state not in imagejobs.TERMINAL_STATES:
                 self._image_job_ids.add(snapshot.id)
             if snapshot.state == imagejobs.QUEUED:
-                self.status = (f"圖片 {snapshot.id} 排隊中（第 "
-                               f"{snapshot.queue_position or 1} 位）")
+                self._set_live_status(f"圖片 {snapshot.id} 排隊中（第 "
+                                      f"{snapshot.queue_position or 1} 位）")
             elif snapshot.state == imagejobs.RUNNING:
                 if snapshot.cancel_requested:
-                    self.status = f"圖片 {snapshot.id} 停止並清理中…"
+                    self._set_live_status(f"圖片 {snapshot.id} 停止並清理中…")
                 elif snapshot.step is not None and snapshot.total:
-                    self.status = (f"圖片 {snapshot.id}：{snapshot.step}/"
-                                   f"{snapshot.total} 步 · {snapshot.elapsed:.0f} 秒")
+                    self._set_live_status(f"圖片 {snapshot.id}：{snapshot.step}/"
+                                          f"{snapshot.total} 步")
                 elif snapshot.preview_step is not None:
-                    self.status = (f"圖片 {snapshot.id}：預覽 "
-                                   f"{snapshot.preview_step}/"
-                                   f"{snapshot.preview_total or '?'}")
+                    self._set_live_status(f"圖片 {snapshot.id}：預覽 "
+                                          f"{snapshot.preview_step}/"
+                                          f"{snapshot.preview_total or '?'}")
                 else:
-                    self.status = f"圖片 {snapshot.id} 生成中…"
+                    self._set_live_status(f"圖片 {snapshot.id} 生成中…")
             elif not finalized.is_set():
                 finalized.set()
                 self._finalize_image_job(conv, prompt, activities, snapshot)
@@ -672,13 +683,17 @@ class TuiController:
             self.busy = True
 
         cfg = self.project.config
+        self.turn_started = time.time()
+        self._set_live_status("準備本機遮罩重繪…")
         conv = self.conv
         activities: list[str] = []
         finalized = threading.Event()
 
         def say(text: str) -> None:
-            activities.append(str(text))
-            self.status = str(text)
+            value = str(text)
+            if not value.startswith(("生圖中…", "改圖中…", "遮罩改圖中…")):
+                activities.append(value)
+            self._set_live_status(value)
             self._touch()
 
         def runner(cancel_event, progress):
@@ -702,21 +717,20 @@ class TuiController:
             if snapshot.state not in imagejobs.TERMINAL_STATES:
                 self._image_job_ids.add(snapshot.id)
             if snapshot.state == imagejobs.QUEUED:
-                self.status = (f"遮罩重繪 {snapshot.id} 排隊中（第 "
-                               f"{snapshot.queue_position or 1} 位）")
+                self._set_live_status(f"遮罩重繪 {snapshot.id} 排隊中（第 "
+                                      f"{snapshot.queue_position or 1} 位）")
             elif snapshot.state == imagejobs.RUNNING:
                 if snapshot.cancel_requested:
-                    self.status = f"遮罩重繪 {snapshot.id} 停止並清理中…"
+                    self._set_live_status(f"遮罩重繪 {snapshot.id} 停止並清理中…")
                 elif snapshot.preview_step is not None:
-                    self.status = (f"遮罩重繪 {snapshot.id}：預覽 "
-                                   f"{snapshot.preview_step}/"
-                                   f"{snapshot.preview_total or '?'} · "
-                                   f"{snapshot.elapsed:.0f} 秒")
+                    self._set_live_status(f"遮罩重繪 {snapshot.id}：預覽 "
+                                          f"{snapshot.preview_step}/"
+                                          f"{snapshot.preview_total or '?'}")
                 elif snapshot.step is not None and snapshot.total:
-                    self.status = (f"遮罩重繪 {snapshot.id}：{snapshot.step}/"
-                                   f"{snapshot.total} 步 · {snapshot.elapsed:.0f} 秒")
+                    self._set_live_status(f"遮罩重繪 {snapshot.id}：{snapshot.step}/"
+                                          f"{snapshot.total} 步")
                 else:
-                    self.status = f"遮罩重繪 {snapshot.id} 執行中…"
+                    self._set_live_status(f"遮罩重繪 {snapshot.id} 執行中…")
             elif not finalized.is_set():
                 finalized.set()
                 self._finalize_image_job(
@@ -867,11 +881,25 @@ class TuiController:
         """把一行輸入當成提問的答案。有在等答案才回 True。"""
         with self._ask_lock:
             pending = self._ask
-            if not pending:
+            if not pending or pending.get("answer") is not None:
                 return False
             pending["answer"] = text
+            # ask_user 正在這個 event 上等待，所以此時 engine 不會同時寫 conv。
+            # 把答案當真正 user message 落盤，畫面重繪或重開後都不會消失。
+            original_count = len(self.conv.messages)
+            original_title = self.conv.title
+            original_updated = self.conv.updated
+            try:
+                self.conv.add_user(text)
+                self.conv.save()
+            except OSError as exc:
+                del self.conv.messages[original_count:]
+                self.conv.title = original_title
+                self.conv.updated = original_updated
+                self.pending_user = text  # 至少在這回合結束前仍看得到
+                self.notify(f"回答已送出，但無法保存到對話紀錄：{exc}")
             pending["event"].set()
-        self.notify(f"已回答：{text[:40]}")
+        self._set_live_status("已收到你的回答，Qwen 繼續執行…")
         self._touch()
         return True
 
@@ -1210,7 +1238,8 @@ class TuiController:
             self.busy = True
             self.control = TurnControl()
         self.control.ask = self.ask_user
-        self.status = status
+        self.turn_started = time.time()
+        self._set_live_status(status)
         self._touch()
 
         def runner():
@@ -1251,7 +1280,7 @@ class TuiController:
         # 本回合開始的時刻。本機模型一輪可能要好幾分鐘，畫面上不顯示已經跑多久，
         # 使用者無從判斷是還在跑還是卡死了（實際問過「這是還有在跑嗎」）。
         self.turn_started = time.time()
-        self.status = "送出中…"
+        self._set_live_status("送出中…")
         self._touch()
         threading.Thread(target=self._process, args=(text,), daemon=True).start()
         return True
@@ -1268,7 +1297,10 @@ class TuiController:
                               self._emit, self.control)
             self._accumulate_usage(result)
         except Exception as exc:
-            self.status = f"錯誤：{exc}"
+            # busy 會在 finally 解除；只寫 status 的話下一次重繪就看不到錯誤。
+            # 透過 notice 留在輸入框上方，避免「突然不動、也不知道發生什麼」。
+            self.status = ""
+            self.notify(f"回合失敗：{type(exc).__name__}：{exc}")
             self.pending = None
         finally:
             self.pending_user = None
@@ -1293,7 +1325,7 @@ class TuiController:
         if etype == "user_message":
             pass  # conv.add_user 稍後會寫入；pending_user 已即時回聲
         elif etype == "routing":
-            self.status = "判斷該用哪個 AI…"
+            self._set_live_status("判斷該用哪個 AI…")
         elif etype == "route":
             self.status = ""
             note = (f"自動路由 → {self._backend_label(ev['backend'])}"
@@ -1304,7 +1336,7 @@ class TuiController:
                             "parts": [], "route": note}
         elif etype == "assistant_start":
             self.pending_user = None
-            self.status = f"{self._backend_label(ev['backend'])} 回覆中…"
+            self._set_live_status(f"{self._backend_label(ev['backend'])} 回覆中…")
             if self.pending is None:
                 self.pending = {"backend": ev["backend"], "model": ev.get("model", ""),
                                 "text": "", "activities": [], "images": [],
@@ -1316,10 +1348,14 @@ class TuiController:
             if self.pending:
                 self.pending["text"] += ev["payload"]
                 self._add_part("text", ev["payload"])
+            self._set_live_status("正在輸出回覆…")
         elif etype == "activity":
             if self.pending:
                 self.pending["activities"].append(ev["payload"])
                 self._add_part("act", ev["payload"])
+            self._set_live_status(str(ev["payload"]))
+        elif etype == "status":
+            self._set_live_status(str(ev.get("payload") or "處理中…"))
         elif etype == "image":
             if self.pending:
                 self.pending["images"].append(ev["payload"])
@@ -1518,6 +1554,8 @@ class TuiController:
             "elapsed": int(time.time() - self.started_at),
             "turn_elapsed": (int(time.time() - self.turn_started)
                              if (self.busy and self.turn_started) else 0),
+            "progress_age": (int(time.time() - self.progress_updated_at)
+                             if (self.busy and self.progress_updated_at) else 0),
             "rate_limit": dict(self.rate_limit),
             "qwen_permission": self.qwen_permission,
             "expand_thinking": self.expand_thinking,

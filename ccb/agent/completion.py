@@ -91,7 +91,18 @@ _MUTATION_VERB = (
 )
 _CODE_OBJECT = (
     r"(?:程式|代碼|原始碼|檔案|設定|功能|bug|問題|測試|專案|repo|模組|"
-    r"函式|類別|介面|工具|agent|tui|\.py\b|\.js\b|\.ts\b|\.md\b)"
+    r"函式|類別|介面|工具|文件|頁面|網站|agent|tui|html|readme|"
+    r"\.py\b|\.js\b|\.ts\b|\.md\b|\.html?\b)"
+)
+# 「需要寫檔」與「需要跑測試」是兩件事。獨立的 README、介紹 .md 或
+# 靜態 HTML 也需要 mutation 證據，但沒有可執行測試可以驗證內容。只對明確
+# 程式語境自動加上測試義務；使用者明說「跑測試」時仍不受此限制。
+_IMPLICIT_TEST_CONTEXT = re.compile(
+    r"(?:程式|代碼|原始碼|bug|測試|功能|專案|repo|模組|"
+    r"函式|類別|介面|工具|agent|tui|api|後端|前端|"
+    r"\.py\b|\.js\b|\.jsx\b|\.ts\b|\.tsx\b|\.go\b|\.rs\b|"
+    r"\.swift\b|\.java\b|\.kt\b|\.rb\b|\.php\b|\.c(?:pp)?\b)",
+    re.IGNORECASE,
 )
 _IMAGE_OBJECT = r"(?:圖|圖片|照片|海報|插圖|圖示|logo|icon|png|jpe?g|webp)"
 _IMAGE_VERB = r"(?:畫|生成|生出|製作|改圖|修圖|編輯|重繪|換成|改成)"
@@ -269,7 +280,8 @@ def infer_contract(text: str, tool_names: Iterable[str], *,
     can_test = bool({"run_bash", "run_tests"} & names)
     # 原生 run_tests 可用時，修改程式本身就帶驗證義務；使用者可明確 opt out。
     require_tests = (tests_requested or
-                     (mutation_requested and "run_tests" in names)) \
+                     (mutation_requested and "run_tests" in names
+                      and bool(_IMPLICIT_TEST_CONTEXT.search(body)))) \
         and can_test and not tests_opted_out
     require_web_source = web_requested and "read_webpage" in names
     require_download = download_requested and "download_file" in names

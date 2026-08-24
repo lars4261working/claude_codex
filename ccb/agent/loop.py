@@ -220,7 +220,11 @@ def _assistant_message(text: str, calls: list[ToolCall]) -> dict:
 def run_agent_loop(client: MlxClient, workspace: Workspace,
                    messages: list[dict], specs: list[ToolSpec],
                    config: LoopConfig, emit, is_stopped) -> LoopResult:
-    """跑完一個回合。emit(kind, payload)：kind = delta / activity。"""
+    """跑完一個回合。
+
+    ``activity`` 是會保存的工具時間線；``status`` 只是畫面上單行覆寫的
+    進度。長時間圖片工作不可把每次心跳冒充成永久 activity。
+    """
     if config.worker_mode:
         # Defense in depth: a worker caller cannot widen its schema or smuggle
         # mutable parent state through a permissive LoopConfig.
@@ -302,6 +306,13 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         except Exception:                       # noqa: BLE001 —— UI 出事不該拖垮回合
             pass
 
+    def live_status(text: str) -> None:
+        """暫態進度：前端覆寫同一行，不進 result.activities。"""
+        try:
+            emit("status", text)
+        except Exception:                       # noqa: BLE001 —— UI 觀察不影響任務
+            pass
+
     def publish_checkpoint(*, clear: bool = False) -> None:
         """Persist only trusted compact state; a UI/storage error cannot kill the turn."""
         nonlocal checkpoint_state, checkpoint_error_noted
@@ -332,7 +343,10 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         labels = completion.missing_labels(unmet)
         if claims_action(candidate or result.text):
             false_success_detected = True
-        reason = "任務未完成：" + "；".join(labels)
+        # 這是 harness 的證據判定，不是另一個背景任務。把「驗證」和結果
+        # 直接寫出來，避免 UI 上一行裸露的「Qwen 任務未完成」讓人不知道
+        # 它在講模型、工具，還是算圖工作。
+        reason = "完成驗證未通過（本回合不算成功）：" + "；".join(labels)
         result.ok = False
         if not result.error:
             result.error = reason
@@ -516,7 +530,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                                 config.ask_timeout)
         except Exception as exc:            # noqa: BLE001 —— 前端出事不該拖垮回合
             return f"錯誤：問不到使用者（{exc}）。請自己判斷並說明假設。"
-        note(f"使用者回答：{limits.clip(str(answer), 80)}")
+        live_status("已收到使用者回答，繼續執行…")
         return f"使用者回答：{answer}"
 
     def run_image(prompt: str, text_mode: str, edit_source: str,
@@ -570,30 +584,33 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
 
         def job_update(snapshot: imagejobs.ImageJobSnapshot) -> None:
             nonlocal last_notice, last_preview_seq
+            # 結構化 progress 每約 15 秒會更新 elapsed。把時間桶納入簽章，
+            # 即使同一步算很久，畫面也會持續顯示「行程仍在回報」。
             signature = (snapshot.state, snapshot.queue_position, snapshot.step,
                          snapshot.total, snapshot.preview_seq,
-                         snapshot.cancel_requested)
+                         snapshot.cancel_requested, int(snapshot.elapsed // 5))
             if signature == last_notice:
                 return
             last_notice = signature
             if snapshot.state == imagejobs.QUEUED:
-                note(f"圖片工作 {snapshot.id} 已排隊（前方 "
-                     f"{max(0, (snapshot.queue_position or 1) - 1)} 個）")
+                live_status(f"圖片工作 {snapshot.id} 已排隊（前方 "
+                            f"{max(0, (snapshot.queue_position or 1) - 1)} 個）")
             elif snapshot.state == imagejobs.RUNNING:
                 if snapshot.cancel_requested:
-                    note(f"圖片工作 {snapshot.id} 正在停止並清理子行程…")
+                    live_status(f"圖片工作 {snapshot.id} 正在停止並清理子行程…")
                 elif snapshot.step is not None and snapshot.total:
-                    note(f"圖片工作 {snapshot.id}：{snapshot.step}/{snapshot.total} 步，"
-                         f"{snapshot.elapsed:.0f} 秒")
+                    live_status(f"圖片工作 {snapshot.id}："
+                                f"{snapshot.step}/{snapshot.total} 步")
                 elif snapshot.started_at:
-                    note(f"圖片工作 {snapshot.id} 開始{verb}")
+                    live_status(f"圖片工作 {snapshot.id} 開始{verb}，"
+                                "模型載入／第 1 步可能會比較久")
                 if snapshot.preview_seq > last_preview_seq \
                         and snapshot.preview_step is not None:
                     last_preview_seq = snapshot.preview_seq
                     suffix = (f"/{snapshot.preview_total}"
                               if snapshot.preview_total else "")
-                    note(f"圖片工作 {snapshot.id}：逐步預覽 "
-                         f"{snapshot.preview_step}{suffix} 已更新")
+                    live_status(f"圖片工作 {snapshot.id}：逐步預覽 "
+                                f"{snapshot.preview_step}{suffix} 已更新")
                     if snapshot.preview_path:
                         emit("image_preview", {
                             "path": snapshot.preview_path,
@@ -603,23 +620,33 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                             "total": snapshot.preview_total,
                         })
 
+        def image_activity(text: str) -> None:
+            value = str(text)
+            # imagegen 的 15 秒心跳只是 liveness；開始模式、放掉 LLM
+            # 與完成時間才是值得保留的永久事件。
+            if value.startswith(("生圖中…", "改圖中…", "遮罩改圖中…")):
+                live_status(value)
+            else:
+                note(value)
+
         def runner(cancel_event, progress):
             stopped = lambda: is_stopped() or cancel_event.is_set()
             preview = getattr(progress, "preview", None)
             if use_fill:
                 return imagegen.fill(
                     config.image_config, prompt, fill_source, mask_path,
-                    on_activity=note, on_progress=progress,
+                    on_activity=image_activity, on_progress=progress,
                     on_preview=preview, should_stop=stopped,
                     free_memory=config.free_memory)
             if use_source:
                 return imagegen.edit(
                     config.image_config, prompt, source_images,
-                    on_activity=note, on_progress=progress, on_preview=preview,
+                    on_activity=image_activity, on_progress=progress,
+                    on_preview=preview,
                     should_stop=stopped, free_memory=config.free_memory)
             return imagegen.generate(
                 config.image_config, prompt, text_mode=mode,
-                on_activity=note, on_progress=progress, on_preview=preview,
+                on_activity=image_activity, on_progress=progress, on_preview=preview,
                 should_stop=stopped, free_memory=config.free_memory)
 
         manager = imagejobs.default_manager()

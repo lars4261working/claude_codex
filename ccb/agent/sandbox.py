@@ -237,11 +237,15 @@ class Workspace:
                           + (f"；額外唯讀範圍：{'、'.join(str(e) for e in self.extra_roots)}"
                              if self.extra_roots else "")
                           + "）")
-                how = ("這個路徑只開放唯讀，不能寫入。"
-                       if for_write and any(self._within(resolved, e)
-                                            for e in self.extra_roots)
-                       else f"請告訴使用者可以用 `/scope {resolved.parent}` "
-                            f"把它加進唯讀範圍，或用 `/qperm full-access` 解除限制。")
+                if for_write:
+                    how = (
+                        "workspace-write 只能寫入專案根目錄內；"
+                        "`/scope` 永遠只增加唯讀範圍，不能讓這個路徑可寫。"
+                        f"請改存到 {self.root} 內，或請使用者明確切換 "
+                        "`/qperm full-access`（會解除專案路徑邊界）。")
+                else:
+                    how = (f"請告訴使用者可以用 `/scope {resolved.parent}` "
+                           f"把它加進唯讀範圍，或用 `/qperm full-access` 解除限制。")
                 raise ToolError(f"路徑 {text} 不在允許的範圍內{detail}。{how}")
 
         if for_write and self.write_scopes is not None:
