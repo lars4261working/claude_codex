@@ -132,7 +132,8 @@ class Conversation:
                       ok: bool, error: str | None = None,
                       activities: list[str] | None = None,
                       images: list[str] | None = None,
-                      parts: list[dict] | None = None) -> dict:
+                      parts: list[dict] | None = None,
+                      completion: dict | None = None) -> dict:
         msg = {
             "role": "assistant", "backend": backend, "model": model,
             "text": text, "ts": time.time(), "ok": ok,
@@ -149,6 +150,10 @@ class Conversation:
             # parts 則保留**時間序**——渲染時才看得出哪段思考對應哪句話。
             # 舊對話沒有這個欄位，渲染層要能退回舊行為。
             msg["parts"] = parts
+        if completion:
+            # Qwen harness 的機器可讀完成證據；不混進文字或 activities，後續
+            # benchmark 可直接彙整，不必解析人類介面。
+            msg["completion"] = dict(completion)
         self.messages.append(msg)
         return msg
 

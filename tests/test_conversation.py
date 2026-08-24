@@ -84,6 +84,16 @@ class ConversationTest(unittest.TestCase):
         loaded = Conversation.load(self.dir, c.id)
         self.assertEqual(loaded.to_dict(), c.to_dict())
 
+    def test_completion_metrics_persist_without_entering_prompt_text(self):
+        metrics = {"task_completed": False, "missing_effects": ["tests"],
+                   "model_rounds": 3, "tool_calls": 2}
+        self.conv.add_assistant("qwen", "Qwen3.8-27B", "尚未完成", False,
+                                completion=metrics)
+        self.conv.save()
+        loaded = Conversation.load(self.dir, self.conv.id)
+        self.assertEqual(loaded.messages[-1]["completion"], metrics)
+        self.assertNotIn("task_completed", loaded.build_prompt("claude", "繼續"))
+
     def test_load_corrupt_json_returns_none(self):
         (self.dir / "bad123.json").write_text("{oops", encoding="utf-8")
         self.assertIsNone(Conversation.load(self.dir, "bad123"))

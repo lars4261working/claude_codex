@@ -19,6 +19,7 @@ def make_fake(reply: str = "假回覆", delay: float = 0.0, ok: bool = True,
               images: list[str] | None = None,
               usage: dict | None = None,
               rate_limit: dict | None = None,
+              completion: dict | None = None,
               raise_exc: bool = False):
     """回傳一個 FakeBackend 類別（server 期望的是類別，不是實例）。
 
@@ -60,6 +61,7 @@ def make_fake(reply: str = "假回覆", delay: float = 0.0, ok: bool = True,
                 "activities": activities or [], "resume_failed": resume_failed,
                 "images": images or [], "usage": usage or {},
                 "rate_limit": rate_limit or {},
+                "completion": completion or {},
             }
 
     return FakeBackend

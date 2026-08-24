@@ -369,6 +369,134 @@ class UnbackedClaimTest(LoopTestBase):
         self.assertEqual(result.text, "已完成")
 
 
+class CompletionContractLoopTest(LoopTestBase):
+    """不只看「有沒有用過工具」，而是查明確要求的效果是否真的發生。"""
+
+    ACTION_MESSAGES = [
+        {"role": "system", "content": "系統"},
+        {"role": "user", "content":
+         "請修復檔案 a.txt，實際完成修改並執行所有測試；不要只說明。"},
+    ]
+    THINKING = {"max_tokens": 512,
+                "chat_template_kwargs": {"enable_thinking": True,
+                                         "reasoning_effort": "xhigh"}}
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "test_ok.py").write_text(
+            "import unittest\n\n"
+            "class SmokeTest(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertTrue(True)\n\n"
+            "if __name__ == '__main__':\n"
+            "    unittest.main()\n", encoding="utf-8")
+
+    def test_read_then_claim_is_corrected_until_edit_and_tests_exist(self):
+        result = self.run_loop([
+            turn(tool_calls=[("read_file", {"path": "a.txt"})]),
+            turn(text="已修復，所有測試通過"),
+            turn(tool_calls=[("edit_file", {"path": "a.txt",
+                                             "old_text": "第二行",
+                                             "new_text": "修好的第二行"})]),
+            turn(tool_calls=[("run_bash", {"command": "python3 test_ok.py"})]),
+            turn(text="已修復並完成測試。"),
+        ], messages=list(self.ACTION_MESSAGES), sampling=dict(self.THINKING),
+           max_iterations=8)
+        self.assertTrue(result.ok, result.error)
+        self.assertTrue(result.completion["task_completed"])
+        self.assertEqual(result.completion["satisfied_effects"],
+                         ["mutation", "tests"])
+        self.assertTrue(result.completion["false_success_detected"])
+        self.assertIn("修好的第二行", (self.root / "a.txt").read_text())
+        self.assertTrue(any("阻止提前回答" in a for a in self.activities()))
+        # 專案設定雖然開了 thinking，行動契約的工具輪仍要自動關閉。
+        first = self.request(0)["chat_template_kwargs"]
+        self.assertFalse(first["enable_thinking"])
+        self.assertNotIn("reasoning_effort", first)
+        self.assertTrue(any("自動關閉持續 Thinking" in a
+                            for a in self.activities()))
+
+    def test_second_incomplete_final_is_an_honest_failure(self):
+        result = self.run_loop([
+            turn(text="已修復，測試也通過"),
+            turn(text="真的已完成"),
+        ], messages=list(self.ACTION_MESSAGES), max_iterations=6)
+        self.assertFalse(result.ok)
+        self.assertIn("尚未成功修改檔案", result.error)
+        self.assertIn("尚未在最後修改後", result.error)
+        self.assertNotIn("真的已完成", result.text)
+        self.assertIn("沒有把未完成的工作標成成功", result.text)
+
+    def test_nonzero_test_does_not_satisfy_verification(self):
+        result = self.run_loop([
+            turn(tool_calls=[("edit_file", {"path": "a.txt",
+                                             "old_text": "第二行",
+                                             "new_text": "修改後"})]),
+            turn(tool_calls=[("run_bash", {
+                "command": "python3 -m unittest definitely_missing_test_module"})]),
+            turn(text="已完成"),
+            turn(text="完成了"),
+        ], messages=list(self.ACTION_MESSAGES), max_iterations=8)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.completion["missing_effects"], ["tests"])
+
+    def test_test_before_edit_requires_a_later_test(self):
+        result = self.run_loop([
+            turn(tool_calls=[("run_bash", {"command": "python3 test_ok.py"})]),
+            turn(tool_calls=[("edit_file", {"path": "a.txt",
+                                             "old_text": "第二行",
+                                             "new_text": "修改後"})]),
+            turn(text="完成"),
+            turn(tool_calls=[("run_bash", {"command": "python3 test_ok.py"})]),
+            turn(text="修改與測試都完成。"),
+        ], messages=list(self.ACTION_MESSAGES), max_iterations=8)
+        self.assertTrue(result.ok, result.error)
+        self.assertTrue(result.completion["task_completed"])
+        self.assertTrue(any("尚未在最後修改後" in a for a in self.activities()))
+
+    def test_review_turn_preserves_configured_thinking(self):
+        messages = [
+            {"role": "system", "content": "系統"},
+            {"role": "user", "content":
+             "請只審查 a.txt 並說明風險，不要修改檔案，也不必執行測試。"},
+        ]
+        result = self.run_loop([turn(text="審查結果：沒有風險。")],
+                               messages=messages, sampling=dict(self.THINKING))
+        self.assertTrue(result.ok, result.error)
+        self.assertFalse(result.completion["required_effects"])
+        first = self.request(0)["chat_template_kwargs"]
+        self.assertTrue(first["enable_thinking"])
+        self.assertEqual(first["reasoning_effort"], "xhigh")
+        self.assertFalse([a for a in self.activities()
+                          if "自動關閉持續 Thinking" in a])
+
+    def test_tool_error_fuse_cannot_bypass_final_contract_check(self):
+        result = self.run_loop([
+            turn(tool_calls=[("read_file", {"path": "missing-one.txt"})]),
+            turn(tool_calls=[("read_file", {"path": "missing-two.txt"})]),
+            turn(tool_calls=[("read_file", {"path": "missing-three.txt"})]),
+            turn(text="已修復，所有測試通過"),
+        ], messages=list(self.ACTION_MESSAGES), max_iterations=8)
+        self.assertFalse(result.ok)
+        self.assertFalse(result.completion["task_completed"])
+        self.assertEqual(result.completion["missing_effects"],
+                         ["mutation", "tests"])
+        self.assertNotIn("已修復", result.text)
+
+    def test_last_round_tool_syntax_cannot_bypass_contract_check(self):
+        result = self.run_loop([
+            turn(tool_calls=[("read_file", {"path": "a.txt"})]),
+            # 最後一輪已關閉 tools；模擬本機 parser 仍從純文字撿到工具語法。
+            turn(tool_calls=[("edit_file", {"path": "a.txt",
+                                             "old_text": "第二行",
+                                             "new_text": "不應執行"})]),
+            turn(text="已修復，所有測試通過"),
+        ], messages=list(self.ACTION_MESSAGES), max_iterations=2)
+        self.assertFalse(result.ok)
+        self.assertFalse(result.completion["task_completed"])
+        self.assertIn("第二行", (self.root / "a.txt").read_text())
+
+
 class UncappedRoundsTest(LoopTestBase):
     """主迴圈可以不限輪數（兩份參考實作都是這樣），牆鐘接手當煞車。"""
 
@@ -576,6 +704,8 @@ class ImageToolTest(LoopTestBase):
                          "若得到 fake，代表仍走文生圖")
         self.assertTrue(any("本機改圖" in a for a in result.activities),
                         result.activities)
+        self.assertTrue(result.completion["task_completed"])
+        self.assertEqual(result.completion["satisfied_effects"], ["image"])
 
     def test_generate_image_schema_exposes_the_edit_switch(self):
         self.run_loop(self.SCRIPT, image_config=self._fake_env())
@@ -998,7 +1128,10 @@ class PartsRecordingTest(unittest.TestCase):
         root = Path(_tf.mkdtemp(prefix="ccb-parts2-"))
         (root / ".ai-shared").mkdir()
         conv = Conversation.new(root / ".ai-shared" / "chat")
-        fake = make_fake(reply="完整回答", activities=["list_dir ."], session_id=None)
+        metrics = {"task_completed": True, "tool_calls": 1,
+                   "false_success_detected": False}
+        fake = make_fake(reply="完整回答", activities=["list_dir ."], session_id=None,
+                         completion=metrics)
         original = engine_mod.BACKEND_CLASSES
         engine_mod.BACKEND_CLASSES = {"qwen": fake}
         try:
@@ -1009,6 +1142,7 @@ class PartsRecordingTest(unittest.TestCase):
         msg = conv.messages[-1]
         self.assertEqual(msg["text"], "完整回答")
         self.assertEqual(msg["activities"], ["list_dir ."])
+        self.assertEqual(msg["completion"], metrics)
 
 
 class ImageConfigPlumbingTest(unittest.TestCase):

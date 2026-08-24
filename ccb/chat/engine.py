@@ -226,7 +226,8 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
 
     conv.add_assistant(backend_name, model or None, result["text"],
                        result["ok"], error, result["activities"],
-                       images=stored_images, parts=parts)
+                       images=stored_images, parts=parts,
+                       completion=result.get("completion"))
     # 成功、或雖失敗但模型已產出文字（代表它看過上下文）都推進水位線
     # （含自己剛給的回覆），避免下一輪把同段內容重送進同一個 session。
     if not result.get("resume_failed") and (result["ok"] or result["text"]):
@@ -237,5 +238,5 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
     emit({"type": "assistant_done", "backend": backend_name, "model": model,
           "text": result["text"], "ok": result["ok"], "error": error,
           "activities": result["activities"], "images": stored_images,
-          "parts": parts})
+          "parts": parts, "completion": result.get("completion") or {}})
     return result

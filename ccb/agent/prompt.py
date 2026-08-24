@@ -202,7 +202,8 @@ def build_system_prompt(root: Path, *, permission: str, allow_network: bool,
 def build_status_bar(*, iteration: int, max_iterations: int, tool_calls: int,
                      used_chars: int, budget_chars: int,
                      consecutive_errors: int = 0,
-                     todos: str = "", seconds_left: int | None = None) -> str:
+                     todos: str = "", seconds_left: int | None = None,
+                     phase: str = "", missing: list[str] | None = None) -> str:
     """代理狀態列：把「還剩多少額度」這種隱式狀態變成模型看得見的文字。
 
     教材 ch2 的實測結論是這招對小模型 CP 值最高——沒有狀態列時，模型常常
@@ -226,6 +227,12 @@ def build_status_bar(*, iteration: int, max_iterations: int, tool_calls: int,
             remaining = 1
     if consecutive_errors:
         line += f" ‧ 連續錯誤 {consecutive_errors} 次"
+    if phase:
+        phase_label = {"understand": "理解", "plan": "規劃", "act": "執行",
+                       "verify": "驗證", "final": "回答"}.get(phase, phase)
+        line += f"\n[任務階段] {phase_label}"
+        if missing:
+            line += " ‧ 尚缺：" + "；".join(missing)
     if todos:
         # 清單放在狀態列裡每一輪重貼一次（R-H24）：模型不必回頭翻自己幾輪前
         # 寫過什麼，「這一項我已經試過三次了」變成當下看得見的事。

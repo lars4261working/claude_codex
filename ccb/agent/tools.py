@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import limits
+from .completion import ToolEvent
 from .sandbox import NEED_EXEC, NEED_READ, NEED_WRITE, ToolError, Workspace
 
 # 掃描時一律跳過的目錄名（省時間、也避免把 .git 內容餵給模型）
@@ -67,6 +68,25 @@ class ToolContext:
     todos: list[dict] = field(default_factory=list)
     # 問使用者（R-H25）。由 loop 注入，會**擋住**直到有答案或逾時。
     ask: Callable[[str, str], str] | None = None
+    # 完成驗證器只信這份有順序的事實紀錄，不從模型措辭或 UI 文字猜測。
+    events: list[ToolEvent] = field(default_factory=list)
+    _event_details: dict = field(default_factory=dict, repr=False)
+
+    def set_event_details(self, **details) -> None:
+        self._event_details.update(details)
+
+    def take_event_details(self) -> dict:
+        details = dict(self._event_details)
+        self._event_details.clear()
+        return details
+
+    def record_event(self, tool: str, ok: bool, **details) -> None:
+        allowed = {key: details[key] for key in
+                   ("path", "command", "returncode", "timed_out", "artifact",
+                    "changed")
+                   if key in details}
+        self.events.append(ToolEvent(sequence=len(self.events) + 1,
+                                     tool=tool, ok=ok, **allowed))
 
 
 @dataclass(frozen=True)
@@ -200,7 +220,9 @@ def _do_write_file(ctx: ToolContext, args: dict) -> str:
     ws.require(NEED_WRITE, "寫入檔案")
     path = ws.resolve(_require(args, "path"), for_write=True)
     content = _arg(args, "content")
-    if path.exists():
+    existed = path.exists()
+    original: str | None = None
+    if existed:
         if path.is_dir():
             raise ToolError(f"{ws.display(path)} 是目錄，不能當成檔案寫入。")
         # 沒讀過就覆寫是最容易造成資料遺失的一步，硬性擋下（Claude Code 同款規則）
@@ -209,12 +231,15 @@ def _do_write_file(ctx: ToolContext, args: dict) -> str:
                 f"{ws.display(path)} 已存在但你這回合還沒讀過它。"
                 f"請先用 read_file 讀過再決定要不要覆寫；"
                 f"若只是要改其中幾行，用 edit_file 更安全。")
+        original = _read_text(path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
     except OSError as exc:
         raise ToolError(f"寫入失敗：{exc}") from exc
     ctx.read_files[str(path)] = path.stat().st_mtime
+    ctx.set_event_details(path=str(path),
+                          changed=not existed or original != content)
     line_count = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
     return (f"已寫入 {ws.display(path)}（{line_count} 行，{len(content)} 字元）。")
 
@@ -251,6 +276,7 @@ def _do_edit_file(ctx: ToolContext, args: dict) -> str:
     except OSError as exc:
         raise ToolError(f"寫入失敗：{exc}") from exc
     ctx.read_files[str(path)] = path.stat().st_mtime
+    ctx.set_event_details(path=str(path), changed=True)
     where = f"{count} 處" if replace_all else "1 處"
     return f"已修改 {ws.display(path)}（取代 {where}）。"
 
@@ -379,6 +405,7 @@ def _do_run_bash(ctx: ToolContext, args: dict) -> str:
     ws = ctx.workspace
     ws.require(NEED_EXEC, "執行指令")
     command = _require(args, "command")
+    ctx.set_event_details(command=command, returncode=None, timed_out=False)
     ws.check_command(command)
     timeout = _as_int(args, "timeout", ctx.bash_timeout, 1, limits.BASH_MAX_TIMEOUT)
 
@@ -394,6 +421,7 @@ def _do_run_bash(ctx: ToolContext, args: dict) -> str:
             errors="replace", start_new_session=True,
         )
     except subprocess.TimeoutExpired as exc:
+        ctx.set_event_details(returncode=None, timed_out=True)
         partial = ((exc.stdout or "") if isinstance(exc.stdout, str)
                    else (exc.stdout or b"").decode("utf-8", "replace"))
         return (f"指令逾時（{timeout} 秒）已被中止：{command.strip()[:200]}\n"
@@ -402,6 +430,7 @@ def _do_run_bash(ctx: ToolContext, args: dict) -> str:
         raise ToolError(f"無法執行指令：{exc}") from exc
 
     elapsed = time.time() - started
+    ctx.set_event_details(returncode=proc.returncode, timed_out=False)
     parts = [f"$ {command.strip()}",
              f"（退出碼 {proc.returncode}，耗時 {elapsed:.1f} 秒）"]
     stdout = (proc.stdout or "").rstrip()
@@ -799,17 +828,33 @@ def execute(ctx: ToolContext, name: str, args: dict) -> tuple[str, bool]:
     """
     spec = TOOLS.get(name)
     if spec is None:
+        ctx.record_event(name, False)
         usable = "、".join(sorted(TOOLS))
         return (f"錯誤：沒有名為 {name} 的工具。可用的工具是：{usable}。", True)
     if not ctx.workspace.allows(spec.need):
+        ctx.record_event(name, False)
         return (f"錯誤：{name} 需要更高的權限，目前是 "
                 f"{ctx.workspace.permission} 模式。", True)
     if not isinstance(args, dict):
+        ctx.record_event(name, False)
         return (f"錯誤：{name} 的參數必須是物件，收到 {type(args).__name__}。", True)
     try:
-        return (limits.clip(spec.handler(ctx, args), ctx.result_max_chars), False)
+        ctx.take_event_details()  # 清掉任何前一個 handler 沒消耗完的暫存資料
+        output = limits.clip(spec.handler(ctx, args), ctx.result_max_chars)
+        details = ctx.take_event_details()
+        event_ok = not bool(details.get("timed_out"))
+        if name == "run_bash" and details.get("returncode") not in (None, 0):
+            event_ok = False
+        ctx.record_event(name, event_ok, **details)
+        # 非零退出碼本來就會完整回給模型，不把它提升成 ToolError；熔斷器仍只管
+        # 工具本身壞掉。完成驗證器則會從結構化 returncode 判斷測試沒通過。
+        return (output, False)
     except ToolError as exc:
+        details = ctx.take_event_details()
+        ctx.record_event(name, False, **details)
         return (f"錯誤：{exc}", True)
     except Exception as exc:                     # noqa: BLE001 —— 工具絕不能拖垮整個回合
+        details = ctx.take_event_details()
+        ctx.record_event(name, False, **details)
         return (f"錯誤：{name} 執行時發生非預期例外 "
                 f"{type(exc).__name__}：{exc}", True)

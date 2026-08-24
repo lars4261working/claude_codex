@@ -975,10 +975,11 @@ class QwenBackend:
             emit("activity", note)
 
         if self._stopped:
-            return _fail("已由使用者停止", text=outcome.text, activities=merged)
+            return _fail("已由使用者停止", text=outcome.text, activities=merged,
+                         completion=outcome.completion)
         if not outcome.ok:
             return _fail(f"Qwen {outcome.error}", text=outcome.text,
-                         activities=merged)
+                         activities=merged, completion=outcome.completion)
         if not outcome.text.strip():
             if outcome.tool_calls:
                 # 用了工具卻沒有回答，等於使用者白等。要講清楚發生什麼事、
@@ -988,15 +989,16 @@ class QwenBackend:
                     f"{outcome.tool_calls} 次，但始終沒有給出文字回答"
                     f"（它一直在輸出工具呼叫）。建議：把問題問得更具體、"
                     f"或用 /settings 把「每回合上限」調低讓它早點收斂。",
-                    activities=merged)
-            return _fail("Qwen 串流未正常完成", activities=merged)
+                    activities=merged, completion=outcome.completion)
+            return _fail("Qwen 串流未正常完成", activities=merged,
+                         completion=outcome.completion)
         usage = dict(outcome.usage)
         if usage.get("input"):
             usage["input_chars"] = sent_chars
         return {"text": outcome.text, "session_id": None, "ok": True,
                 "error": None, "activities": merged,
                 "resume_failed": False, "images": [], "usage": usage,
-                "rate_limit": {}}
+                "rate_limit": {}, "completion": outcome.completion}
 
 
 def _chat_template_kwargs(cfg: dict) -> dict:
@@ -1017,11 +1019,11 @@ def _chat_template_kwargs(cfg: dict) -> dict:
 
 def _fail(error: str, text: str = "", sid: str | None = None,
           activities: list[str] | None = None,
-          resume_failed: bool = False) -> dict:
+          resume_failed: bool = False, completion: dict | None = None) -> dict:
     return {"text": text, "session_id": sid, "ok": False,
             "error": error, "activities": activities or [],
             "resume_failed": resume_failed, "images": [], "usage": {},
-            "rate_limit": {}}
+            "rate_limit": {}, "completion": completion or {}}
 
 
 BACKEND_CLASSES = {

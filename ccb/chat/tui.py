@@ -60,6 +60,54 @@ def _fmt_dur(sec: int) -> str:
     return f"{s}s"
 
 
+def build_stats_line(snap: dict, *, now: float | None = None) -> str:
+    """組底部統計列；保持純函式，讓不同數字的語意可以被單元測試鎖住。"""
+    mode = {"auto": "自動路由", "claude": "Claude", "codex": "Codex",
+            "qwen": "Qwen 本機"}[snap["mode"]]
+    model = snap["model"] or ("" if snap["mode"] == "auto" else "預設")
+    label = f"[{mode}{'·' + model if model else ''}]"
+    session = snap["session"]
+    parts = [label, f"⏱ {_fmt_dur(snap['elapsed'])}"]
+    ctx = snap.get("context") or {}
+    if ctx.get("used"):
+        # 這是「已存對話」的字元估算，不含一個工具回合反覆重送的累計 input。
+        tag = (f"🧮 對話估算 {_fmt_n(ctx['used'])}/{_fmt_n(ctx['window'])} "
+               f"({ctx['percent']}%)")
+        if ctx["percent"] >= int(ctx["at"] * 100):
+            tag += " ⚠"
+        parts.append(tag)
+    if snap["mode"] == "claude":
+        parts.append(f"🔑 {snap['permission']}")
+    elif snap["mode"] == "codex":
+        parts.append(f"📦 {snap['sandbox']}")
+    if session["turns"]:
+        parts.append(f"🪙 累計 in {_fmt_n(session['input'])} · out "
+                     f"{_fmt_n(session['output'])}")
+        if session["last_input"]:
+            # Qwen 的 outcome 會加總同一回合所有模型輪，不能叫「目前 context」。
+            parts.append(f"↻ 上回合 in {_fmt_n(session['last_input'])}")
+        if session["cost"] > 0:
+            parts.append(f"💰 ~${session['cost']:.2f}")
+        parts.append(f"回合 {session['turns']}")
+    rate_limit = snap.get("rate_limit") or {}
+    if rate_limit.get("resetsAt"):
+        current = time.time() if now is None else now
+        remaining = int(rate_limit["resetsAt"] - current)
+        tag = "📊 5h 剩 " + (_fmt_dur(remaining) if remaining > 0 else "即將重置")
+        if rate_limit.get("status") and rate_limit["status"] != "allowed":
+            tag += f" ⚠{rate_limit['status']}"
+        parts.append(tag)
+    return "  " + " · ".join(parts)
+
+
+def _set_cursor_visible() -> None:
+    """部分最小 TERM 沒有游標能力；這不該阻止整個 TUI 啟動。"""
+    try:
+        curses.curs_set(1)
+    except curses.error:
+        pass
+
+
 def run_tui(project: Project, splash: bool | None = None) -> None:
     locale.setlocale(locale.LC_ALL, "")
     curses.wrapper(_main, project, splash)
@@ -366,38 +414,7 @@ class _View:
                                 attr | curses.A_REVERSE, cols - 1 - at)
 
     def _draw_stats(self, snap, y, cols) -> None:
-        mode = {"auto": "自動路由", "claude": "Claude", "codex": "Codex",
-                "qwen": "Qwen 本機"}[snap["mode"]]
-        model = snap["model"] or ("" if snap["mode"] == "auto" else "預設")
-        label = f"[{mode}{'·' + model if model else ''}]"
-        s = snap["session"]
-        parts = [label, f"⏱ {_fmt_dur(snap['elapsed'])}"]
-        ctx = snap.get("context") or {}
-        if ctx.get("used"):
-            # 使用者撞過記憶體牆，沒有數字就不知道離牆多遠
-            tag = f"🧮 {_fmt_n(ctx['used'])}/{_fmt_n(ctx['window'])} ({ctx['percent']}%)"
-            if ctx["percent"] >= int(ctx["at"] * 100):
-                tag += " ⚠"
-            parts.append(tag)
-        if snap["mode"] == "claude":
-            parts.append(f"🔑 {snap['permission']}")
-        elif snap["mode"] == "codex":
-            parts.append(f"📦 {snap['sandbox']}")
-        if s["turns"]:
-            parts.append(f"🪙 in {_fmt_n(s['input'])} · out {_fmt_n(s['output'])}")
-            if s["last_input"]:
-                parts.append(f"🧮 ctx {_fmt_n(s['last_input'])}")
-            if s["cost"] > 0:
-                parts.append(f"💰 ~${s['cost']:.2f}")
-            parts.append(f"回合 {s['turns']}")
-        rl = snap.get("rate_limit") or {}
-        if rl.get("resetsAt"):        # claude 5h 窗：真實重置倒數（無百分比）
-            rem = int(rl["resetsAt"] - time.time())
-            tag = "📊 5h 剩 " + (_fmt_dur(rem) if rem > 0 else "即將重置")
-            if rl.get("status") and rl["status"] != "allowed":
-                tag += f" ⚠{rl['status']}"
-            parts.append(tag)
-        _addstr(self.stdscr, y, 0, ("  " + " · ".join(parts)).ljust(cols),
+        _addstr(self.stdscr, y, 0, build_stats_line(snap).ljust(cols),
                 _STYLE_ATTR.get("meta"), cols)
 
     def _draw_hint(self, snap, y, cols) -> None:
@@ -1091,7 +1108,7 @@ class _View:
 
 
 def _main(stdscr, project: Project, splash: bool | None = None) -> None:
-    curses.curs_set(1)
+    _set_cursor_visible()
     curses.nonl()          # 不把 CR 譯成 NL：Enter=\r（送出）、Ctrl+J=\n（換行）可區分
     try:
         curses.set_escdelay(25)   # 預設 1000ms 會讓按 Esc 後的下一鍵被吞掉

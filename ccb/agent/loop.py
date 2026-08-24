@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import imagegen
-from . import limits, prompt as prompt_mod
+from . import completion, limits, prompt as prompt_mod
 from .limits import claims_action
 from .client import (ClientError, MlxClient, StreamResult, ToolCall,
                      content_text)
@@ -153,6 +153,8 @@ class LoopResult:
     continuations: int = 0
     finish_reason: str | None = None
     messages: list[dict] = field(default_factory=list)
+    phase: str = completion.TaskPhase.FINAL.value
+    completion: dict = field(default_factory=dict)
 
 
 def _args_key(call: ToolCall) -> str:
@@ -202,11 +204,14 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
     clamped = bool(specs) and config.max_iterations == 1
     if clamped:
         config = dataclasses.replace(config, max_iterations=2)
+    turn_started = time.time()
     result = LoopResult(messages=list(messages))
     # 濃縮筆記要知道這回合在問什麼——同一批工具輸出，為了不同的問題該留的重點不一樣
     question = next((content_text(m.get("content")) for m in reversed(messages)
                      if m.get("role") == "user"), "")
     source_images = _latest_message_images(messages)
+    contract = completion.infer_contract(
+        question, (spec.name for spec in specs), has_images=bool(source_images))
     schema = openai_schema(specs) if specs else None
     ctx = ToolContext(workspace=workspace, bash_timeout=config.bash_timeout,
                       result_max_chars=config.result_max_chars)
@@ -224,6 +229,8 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
     truncated = False
     forced_finish = False        # 已經逼過一次收尾了嗎（見牆鐘那段）
     corrected = False            # 「宣稱做過卻沒動手」只糾正一次（R-H26）
+    completion_corrected = False  # 完成契約缺效果時也只給一次額外工具機會
+    false_success_detected = False
 
     def note(text: str) -> None:
         result.activities.append(text)
@@ -231,6 +238,36 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             emit("activity", text)
         except Exception:                       # noqa: BLE001 —— UI 出事不該拖垮回合
             pass
+
+    def mark_incomplete(unmet: tuple[str, ...], candidate: str = "") -> None:
+        """所有收尾支線共用的最後防線；不讓熔斷或救援呼叫繞過契約。"""
+        nonlocal false_success_detected
+        labels = completion.missing_labels(unmet)
+        if claims_action(candidate or result.text):
+            false_success_detected = True
+        reason = "任務未完成：" + "；".join(labels)
+        result.ok = False
+        if not result.error:
+            result.error = reason
+        elif reason not in result.error:
+            result.error += "；" + reason
+        result.text = ("我尚未完成這項任務：" + "；".join(labels)
+                       + "。我沒有把未完成的工作標成成功。")
+
+    # 全域 Thinking 可以留給規劃、說明與審查；需要實際效果的回合則直接進工具。
+    # 這個策略讓舊專案即使把 qwen_enable_thinking 留在 true，也不會重現「分析
+    # 286 秒但一次都沒動手」。收尾本來就依 R-H18 強制關閉。
+    turn_sampling = dict(config.sampling)
+    turn_kwargs = dict(turn_sampling.get("chat_template_kwargs") or {})
+    action_thinking_overridden = contract.is_action and bool(
+        turn_kwargs.get("enable_thinking"))
+    if contract.is_action:
+        turn_kwargs.pop("reasoning_effort", None)
+        turn_kwargs["enable_thinking"] = False
+        turn_sampling["chat_template_kwargs"] = turn_kwargs
+    if action_thinking_overridden:
+        note("偵測到需要實際執行的任務，這個回合已自動關閉持續 Thinking，"
+             "改用工具效果與驗證結果推進")
 
     # 思考內容逐字送出去會洗版，所以緩衝到換行或約 100 字才吐一段。
     # 使用者要的是「看得到它在想什麼」，不是逐 token 的煙火。
@@ -260,7 +297,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         `max_tokens`，到了收尾階段該知道的都知道了，再想下去就是拿答案的
         額度去想事情。
         """
-        sampling = dict(config.sampling)
+        sampling = dict(turn_sampling)
         sampling["max_tokens"] = max(int(config.final_max_tokens),
                                      int(sampling.get("max_tokens") or 0))
         kwargs = dict(sampling.get("chat_template_kwargs") or {})
@@ -280,7 +317,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         return client.stream(
             result.messages,
             tools=schema if (with_tools and schema) else None,
-            sampling=config.sampling if sampling is None else sampling,
+            sampling=turn_sampling if sampling is None else sampling,
             on_delta=lambda piece: emit("delta", piece),
             on_reasoning=on_reasoning if config.show_thinking else None,
         )
@@ -432,6 +469,13 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             verb = "生成"
         if error or path is None:
             return f"錯誤：{error or '生圖沒有產生檔案'}"
+        try:
+            exists = path.is_file()
+        except OSError:
+            exists = False
+        if not exists:
+            return f"錯誤：圖片後端回傳了路徑，但輸出檔不存在：{path}"
+        ctx.set_event_details(artifact=str(path))
         emit("image", str(path))
         return (f"已{verb}並顯示給使用者：{path.name}。"
                 f"**使用者已經看到這張圖了**，不要再用文字描述它畫了什麼，"
@@ -533,11 +577,35 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                 note("模型的工具呼叫格式有誤（已被推論層丟棄），重試一次")
                 iteration -= 1
                 continue
+            # 任務完成契約看的是「必要效果有沒有真的發生」，不是只看曾經叫過幾個
+            # 工具。read_file 之後直接說修好了，現在也繞不過這一層。
+            unmet = completion.missing_effects(contract, ctx.events)
+            if unmet:
+                labels = completion.missing_labels(unmet)
+                if claims_action(stream.text):
+                    false_success_detected = True
+                if not completion_corrected and not last_round:
+                    completion_corrected = True
+                    phase = completion.derive_phase(contract, ctx.events).value
+                    note("任務尚未完成，阻止提前回答：" + "；".join(labels))
+                    result.messages.append(_assistant_message(stream.text, []))
+                    result.messages.append({
+                        "role": "tool", "name": "system", "content": (
+                            f"錯誤：你正要結束，但完成契約尚未滿足。"
+                            f"目前階段是 {phase}；尚缺：{'；'.join(labels)}。\n"
+                            "請立刻執行缺少的動作：修改請用 edit_file/write_file；"
+                            "測試請用 run_bash 並確認退出碼是 0；圖片任務請真的呼叫 "
+                            "generate_image。完成後再根據真實結果回答。"
+                        )})
+                    continue
+                mark_incomplete(unmet, stream.text)
+                break
             # 宣稱做過、卻一次工具都沒呼叫 → 那句話一定是編的（R-H26）。
             # 這不是語意判斷，是**事實查核**：工具呼叫次數是 0 就是 0。
             if (specs and result.tool_calls == 0 and not corrected
                     and not last_round and claims_action(stream.text)):
                 corrected = True
+                false_success_detected = True
                 note("它說做完了，但這個回合一次工具都沒呼叫——要求它動手或說實話")
                 result.messages.append(_assistant_message(stream.text, []))
                 result.messages.append({"role": "tool", "name": "system", "content": (
@@ -626,7 +694,10 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             budget_chars=config.tool_budget_chars,
             consecutive_errors=consecutive_errors,
             todos=render_todos(ctx.todos),
-            seconds_left=int(deadline - time.time()))
+            seconds_left=int(deadline - time.time()),
+            phase=completion.derive_phase(contract, ctx.events).value,
+            missing=completion.missing_labels(
+                completion.missing_effects(contract, ctx.events)))
         result.messages[-1]["content"] += "\n\n" + status
 
     # 跑了一堆工具卻一個字都沒回——對使用者來說等同「什麼都沒發生」。
@@ -690,8 +761,21 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         result.finish_reason = more.finish_reason
         settle()
 
+    # 部分支線（連續工具錯誤熔斷、最後一輪仍吐工具語法、牆鐘硬停）會直接
+    # 跳到純文字收尾；無論從哪條路離開，都必須再用同一份效果日誌查一次。
+    final_unmet = completion.missing_effects(contract, ctx.events)
+    if final_unmet:
+        mark_incomplete(final_unmet, result.text)
+
     if total_in or total_out:
         result.usage = {"input": total_in, "output": total_out, "cost": 0.0}
+    result.phase = completion.derive_phase(contract, ctx.events).value
+    result.completion = completion.build_metrics(
+        contract, ctx.events, elapsed_seconds=time.time() - turn_started,
+        model_rounds=result.iterations, tool_calls=result.tool_calls,
+        input_tokens=total_in, output_tokens=total_out,
+        false_success_detected=false_success_detected,
+        outcome_ok=result.ok)
     if result.tool_calls:
         note(f"本回合共呼叫工具 {result.tool_calls} 次、模型 {result.iterations} 輪")
     return result

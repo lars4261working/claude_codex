@@ -10,6 +10,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -17,7 +18,8 @@ from ccb.chat.controller import TuiController
 from ccb.chat.inputbuffer import InputBuffer
 from ccb.chat import tui as tui_mod
 from ccb.chat.tui import (_DRAG, _MOUSE_IGNORE, _PRESS, _RELEASE, _WHEEL_DOWN,
-                          _WHEEL_UP, _View, _common_prefix)
+                          _WHEEL_UP, _View, _common_prefix, _set_cursor_visible,
+                          build_stats_line)
 from ccb.config import Project
 
 
@@ -36,6 +38,37 @@ class CommonPrefixTest(unittest.TestCase):
         self.assertEqual(_common_prefix(["/qwen"]), "/qwen")
         self.assertEqual(_common_prefix(["/auto", "/copy"]), "/")
         self.assertEqual(_common_prefix([]), "")
+
+
+class TerminalCompatibilityTest(unittest.TestCase):
+    def test_unsupported_cursor_visibility_does_not_abort_startup(self):
+        with mock.patch.object(curses, "curs_set",
+                               side_effect=curses.error("capability missing")):
+            _set_cursor_visible()       # 不應拋出
+
+    def test_unrelated_cursor_error_is_not_hidden(self):
+        with mock.patch.object(curses, "curs_set",
+                               side_effect=RuntimeError("programming bug")):
+            with self.assertRaises(RuntimeError):
+                _set_cursor_visible()
+
+
+class StatsLineTest(unittest.TestCase):
+    def test_estimate_session_and_last_turn_have_distinct_labels(self):
+        snap = {
+            "mode": "qwen", "model": "Qwen3.8-27B", "elapsed": 70,
+            "permission": "acceptEdits", "sandbox": "workspace-write",
+            "context": {"used": 248, "window": 120000, "percent": 0,
+                        "at": 0.75},
+            "session": {"turns": 1, "input": 33800, "output": 1100,
+                        "cost": 0.0, "last_input": 33800},
+            "rate_limit": {},
+        }
+        line = build_stats_line(snap, now=0)
+        self.assertIn("對話估算 248/120.0k (0%)", line)
+        self.assertIn("累計 in 33.8k · out 1.1k", line)
+        self.assertIn("上回合 in 33.8k", line)
+        self.assertNotIn("🧮 ctx", line)
 
 
 class CompletionTest(unittest.TestCase):
