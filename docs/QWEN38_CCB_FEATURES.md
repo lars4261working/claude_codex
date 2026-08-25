@@ -13,6 +13,7 @@ Git、測試、shell、Web、圖片、任務續跑與受控 worker 能力。
 |---|---|
 | 第一次安裝並看到可用結果 | [README 快速開始](../README.md#快速開始) |
 | 查目前已經會什麼、邊界在哪裡 | 本文件 |
+| 追蹤遮罩繪製與自動分割的下一階段 | [詳細實作代辦](MASK_EDITOR_AUTO_SEGMENTATION_TODO.md) |
 | 照步驟使用指令、設定與排錯 | [使用手冊](USAGE.md) |
 | 理解資料流、安全邊界與設計取捨 | [架構說明](ARCHITECTURE.md) |
 | 查自動化與真權重驗證證據 | [測試清單](測試清單.md) |
@@ -381,6 +382,8 @@ swap 都會影響耗時，不是 SLA。
 - 沒有 MCP、應用程式 connector 或動態工具發現；Qwen 工具來自靜態 registry。
 - 沒有 PDF、Word、Excel、PowerPoint 的結構化解析或編輯工具。
 - 沒有音訊與影片生成；Qwen3.8 視覺入口目前只接圖片。
+- 沒有內建 Web canvas 遮罩繪製器；`/inpaint` 目前仍要提供已準備好的同尺寸黑白 mask。
+- 沒有人物／衣物自動分割或自動產生初始 mask；這兩項的實作邊界、工作分解與驗收條件見[詳細代辦](MASK_EDITOR_AUTO_SEGMENTATION_TODO.md)。
 - 圖片 job 與 writable worker bundle 不能跨 ccb 重啟續跑。Qwen 一般動作 checkpoint 可續跑，但不重播舊 shell 或 worker bundle。
 - 可寫 worker 不是通用多 agent 平台；只有最多 2 個明確、獨立、不重疊的程式修改。
 - 本機 27B 在高歧義、大範圍重構或需要大量工具選擇時，仍不等同於雲端前沿模型。完成契約與動態工具包能降低失敗，不能消除模型能力差異。

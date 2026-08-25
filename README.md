@@ -388,5 +388,6 @@ SIGKILL 升級、自動路由、生圖儲存與服務、路徑穿越防護、終
 ## 文件
 
 - [docs/QWEN38_CCB_FEATURES.md](docs/QWEN38_CCB_FEATURES.md) — Qwen3.8 與 ccb 現況能力、設定、邊界與驗證總覽
+- [docs/MASK_EDITOR_AUTO_SEGMENTATION_TODO.md](docs/MASK_EDITOR_AUTO_SEGMENTATION_TODO.md) — TUI／Web 遮罩繪製、自動人物／衣物分割的詳細實作代辦與驗收條件
 - [docs/USAGE.md](docs/USAGE.md) — 詳細使用手冊：工作流、情境範例、FAQ、疑難排解
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 架構說明：資料流、檔案格式、設計決策
