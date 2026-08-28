@@ -260,8 +260,11 @@ class WritableWorkerSecurityTest(unittest.TestCase):
             "  with self.assertRaises(PermissionError): Path('.git').read_text()\n"
             " def test_external_reads(self):\n"
             "  for path in ('/private/etc/hosts', '/Library/Keychains/System.keychain'):\n"
-            "   if Path(path).exists():\n"
-            "    with self.assertRaises(PermissionError): Path(path).read_bytes()\n"
+            # 不先用 exists() 探測：sandbox-exec 連 stat() 都擋，而 Path.exists()
+            # 只吞 ENOENT/ENOTDIR/EBADF/ELOOP，EPERM 會直接往外拋，探測本身就先炸
+            # 了。直接讀，兩種例外都代表讀不到——沙箱擋下，或檔案本來就不在。
+            "   with self.assertRaises((PermissionError, FileNotFoundError)):"
+            " Path(path).read_bytes()\n"
             "  with self.assertRaises(PermissionError): list(Path('/usr/local').iterdir())\n"
             " def test_environment(self):\n"
             "  self.assertNotIn('HF_TOKEN', os.environ)\n"
