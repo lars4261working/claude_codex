@@ -21,6 +21,7 @@ def make_fake(reply: str = "假回覆", delay: float = 0.0, ok: bool = True,
               usage: dict | None = None,
               rate_limit: dict | None = None,
               completion: dict | None = None,
+              metadata: dict | None = None,
               raise_exc: bool = False):
     """回傳一個 FakeBackend 類別（server 期望的是類別，不是實例）。
 
@@ -58,7 +59,7 @@ def make_fake(reply: str = "假回覆", delay: float = 0.0, ok: bool = True,
                 on_event(kind, payload)
             for img in (images or []):
                 on_event("image", img)
-            return {
+            result = {
                 "text": "\n\n".join(deltas) if deltas is not None else reply,
                 "session_id": session_id, "ok": ok, "error": error,
                 "activities": activities or [], "resume_failed": resume_failed,
@@ -66,5 +67,7 @@ def make_fake(reply: str = "假回覆", delay: float = 0.0, ok: bool = True,
                 "rate_limit": rate_limit or {},
                 "completion": completion or {},
             }
+            result.update(metadata or {})
+            return result
 
     return FakeBackend

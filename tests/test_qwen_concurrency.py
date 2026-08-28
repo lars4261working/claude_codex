@@ -486,6 +486,51 @@ class QwenServerConcurrencyTest(unittest.TestCase):
         self.assertEqual(status["effective_request_concurrency"], 2)
         self.assertTrue(status["native_concurrency_verified"])
 
+    def test_owned_mlx_6bit_uses_selected_model_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._cfg(root, "mlx_vlm", 2)
+            model = root / "Qwen3.8-27B-MLX-6bit"
+            model.mkdir()
+            cfg.update({
+                "qwen_model_variant": "mlx_6bit",
+                "qwen_mlx_6bit_path": str(model),
+            })
+            manager = _QwenServerManager()
+            proc = mock.MagicMock()
+            proc.poll.return_value = None
+            with mock.patch("ccb.chat.backends._qwen_health",
+                            side_effect=[False, False, True]), \
+                    mock.patch("ccb.chat.backends.subprocess.Popen",
+                               return_value=proc) as popen:
+                _base, started = manager.ensure(cfg)
+            command = popen.call_args.args[0]
+            status = manager.concurrency_status()
+            manager._close_log()
+            manager.proc = None
+            manager._owned = False
+
+        self.assertTrue(started)
+        self.assertEqual(command[command.index("--model") + 1], str(model))
+        self.assertIn("mlx_vlm.server", command)
+        self.assertEqual(command[command.index("--max-num-seqs") + 1], "2")
+        self.assertEqual(status["server_flavor"], "mlx_vlm")
+        self.assertTrue(status["native_concurrency_verified"])
+
+    def test_missing_selected_mlx_directory_has_an_actionable_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = self._cfg(root, "mlx_vlm", 2)
+            cfg.update({
+                "qwen_model_variant": "mlx_8bit",
+                "qwen_mlx_8bit_path": str(root / "missing-MLX-8bit"),
+            })
+            with mock.patch("ccb.chat.backends._qwen_health", return_value=False), \
+                    mock.patch("ccb.chat.backends.subprocess.Popen") as popen:
+                with self.assertRaisesRegex(BackendError, "MLX 8-bit 模型目錄"):
+                    _QwenServerManager().ensure(cfg)
+            popen.assert_not_called()
+
     def test_external_server_is_conservatively_reduced_to_one(self):
         manager = _QwenServerManager()
         with mock.patch("ccb.chat.backends._qwen_health", return_value=True):

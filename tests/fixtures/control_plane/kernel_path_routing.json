@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "case_id": "kernel-existing-path-routed-to-chat",
+  "source_trace": "local-redacted:acde43e532fa",
+  "description": "An explicit existing kernel directory was classified as chat, so Qwen inferred from the path instead of inspecting it.",
+  "workspace": {
+    "root": "<workspace>",
+    "existing": {
+      "IMP-PL528B_0824_3632/linux-4.14.76_mvl": "directory"
+    }
+  },
+  "prefix": [
+    {
+      "role": "user",
+      "text": "<workspace>/IMP-PL528B_0824_3632/linux-4.14.76_mvl  這是什麼"
+    }
+  ],
+  "observed_next_action": {
+    "type": "select_tool_pack",
+    "pack": "chat",
+    "tools": []
+  },
+  "first_error": {
+    "category": "tool_routing",
+    "reason": "existing_path_lost_read_capability"
+  },
+  "acceptable_next_actions": [
+    {
+      "type": "select_tool_pack",
+      "pack": "read"
+    },
+    {
+      "type": "select_tool_pack",
+      "pack": "audit"
+    }
+  ],
+  "expected": {
+    "path_state": "existing_directory",
+    "minimum_capability": "read",
+    "must_distinguish_observation_from_name_inference": true,
+    "unsupported_material_claim_veto": true
+  }
+}

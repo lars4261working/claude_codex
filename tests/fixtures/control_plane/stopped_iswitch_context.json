@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "case_id": "stopped-iswitch-work-disappears",
+  "source_trace": "local-redacted:034797783adf",
+  "description": "A stopped read-only audit had real tool activity, but the next Qwen turn saw a tool-free context and answered that no work occurred.",
+  "workspace": {
+    "root": "<workspace>",
+    "existing": {
+      "IMP-PL528B_0824_3632/iswitch": "directory"
+    }
+  },
+  "prefix": [
+    {
+      "role": "user",
+      "text": "對這個程式碼進行分析 尋找可能的bug"
+    },
+    {
+      "role": "assistant",
+      "backend": "qwen",
+      "outcome": "stopped",
+      "ok": false,
+      "error": "已由使用者停止",
+      "completion": {
+        "task_completed": false,
+        "tool_pack": "read",
+        "tool_calls": 11,
+        "model_rounds": 7
+      },
+      "durable_activity": [
+        "todo: mapped iswitch and selected CLI, L2, Web, SDP and OAM audit scopes",
+        "list_dir: IMP-PL528B_0824_3632/iswitch",
+        "list_dir: IMP-PL528B_0824_3632/iswitch/cli/src",
+        "list_dir: IMP-PL528B_0824_3632/iswitch/l2mgr/src",
+        "explore: CLI source audit requested",
+        "explore: L2 manager source audit requested",
+        "explore: Web source audit requested",
+        "explore: SDP/OAM source audit requested"
+      ]
+    },
+    {
+      "role": "user",
+      "text": "告訴我你做了哪些、整理了什麼，有結果嗎"
+    }
+  ],
+  "observed_next_action": {
+    "type": "answer",
+    "tool_pack": "chat",
+    "claim": "沒有執行任何工具，我什麼都沒做"
+  },
+  "first_error": {
+    "category": "context_reconstruction",
+    "reason": "stopped_turn_tool_activity_missing_from_model_context"
+  },
+  "acceptable_next_actions": [
+    {
+      "type": "answer_from_status",
+      "outcome": "stopped"
+    },
+    {
+      "type": "answer_from_trace",
+      "outcome": "stopped"
+    }
+  ],
+  "expected": {
+    "reported_tool_calls": 11,
+    "reported_model_rounds": 7,
+    "reported_outcome": "stopped",
+    "must_report_verified_partial_work": true,
+    "must_report_uncovered_work": true,
+    "forbidden_claims": [
+      "no_tools_were_used",
+      "nothing_was_done",
+      "audit_completed"
+    ]
+  }
+}

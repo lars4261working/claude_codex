@@ -104,6 +104,9 @@ class WorkerCoreError(ToolError):
     """A safe, user-presentable writable-worker failure."""
 
 
+PostPublishValidator = Callable[[Path, tuple[str, ...]], object]
+
+
 @dataclass(frozen=True)
 class WorkerLimits:
     """Hard bounds for material which may cross the worker trust boundary."""
@@ -1105,11 +1108,47 @@ class WorkerCoordinator:
                  limits: WorkerLimits | None = None,
                  registry: BundleRegistry | None = None,
                  git_timeout: float = 30.0,
-                 temp_parent: str | Path | None = None):
+                 temp_parent: str | Path | None = None,
+                 post_publish_validator: PostPublishValidator | None = None):
         self.limits = limits or WorkerLimits()
         self.registry = registry or BundleRegistry()
         self.git = GitAdapter(repo_root, timeout=git_timeout,
                               temp_parent=temp_parent)
+        self.post_publish_validator = post_publish_validator
+
+    def _validate_publication(self, paths: tuple[str, ...]) -> None:
+        """Run an optional read-only cross-file invariant hook before commit.
+
+        The patch has reached the main tree at this point, but target backups are
+        still live.  Any exception or negative verdict therefore enters the same
+        rollback path as an I/O/publication failure.
+        """
+        callback = self.post_publish_validator
+        if callback is None:
+            return
+        try:
+            verdict = callback(self.git.root, paths)
+        except WorkerCoreError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - validator failure is a veto
+            raise WorkerCoreError(
+                f"post-publication semantic validation 失敗："
+                f"{type(exc).__name__}：{exc}") from exc
+        detail = ""
+        ok = True
+        if verdict is False:
+            ok = False
+        elif isinstance(verdict, str):
+            ok, detail = False, verdict.strip()
+        elif (isinstance(verdict, tuple) and len(verdict) == 2
+              and isinstance(verdict[0], bool)):
+            ok, detail = verdict[0], str(verdict[1] or "").strip()
+        elif verdict not in (None, True):
+            ok, detail = False, f"無效 validator verdict {type(verdict).__name__}"
+        if not ok:
+            suffix = f"：{detail}" if detail else ""
+            raise WorkerCoreError(
+                "post-publication semantic validation veto" + suffix)
 
     def assignment(self, assignment_id: str, task: str,
                    raw_scopes: str) -> WorkerAssignment:
@@ -1440,6 +1479,7 @@ class WorkerCoordinator:
                     key=lambda value: value.encode("utf-8")))
                 if published != expected:
                     raise WorkerCoreError("main publication changed-path union 不一致。")
+                self._validate_publication(expected)
             except Exception as exc:
                 rollback_error = self._restore_targets(backups)
                 detail = f"；rollback 失敗：{rollback_error}" if rollback_error else ""

@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import completion, prompt as prompt_mod
+from . import completion, handoff as handoff_mod, prompt as prompt_mod
 from .client import MlxClient
 from .concurrency import (ClientRegistry, RegistryStopped,
                           worker_request_gate)
@@ -63,7 +63,9 @@ class QwenWorkerRuntime:
                  worker_limits: WorkerLimits,
                  worker_timeout: float,
                  git_timeout: float = 30.0,
-                 temp_parent: str | Path | None = None):
+                 temp_parent: str | Path | None = None,
+                 post_publish_validator: Callable[[Path, tuple[str, ...]], object]
+                 | None = None):
         self.client_factory = client_factory
         self.clients = client_registry
         self.parent_config = parent_config
@@ -71,7 +73,8 @@ class QwenWorkerRuntime:
         self.worker_timeout = max(10.0, min(3600.0, float(worker_timeout)))
         self.coordinator = WorkerCoordinator(
             repo_root, limits=worker_limits, git_timeout=git_timeout,
-            temp_parent=temp_parent)
+            temp_parent=temp_parent,
+            post_publish_validator=post_publish_validator)
 
     def launch(self, request: dict) -> tuple[WorkerBundle, str]:
         """ToolContext-compatible launch callback."""
@@ -147,14 +150,13 @@ class QwenWorkerRuntime:
         except (OSError, ValueError, ToolError) as exc:
             return WorkerRunOutcome(status="failed", error=str(exc))
 
-        scope_text = "、".join(assignment.declared_scopes)
-        question = (
-            f"assignment_id={assignment.assignment_id}\n"
-            f"base_commit={snapshot.commit}\n"
-            f"允許修改 scope：{scope_text}\n\n"
-            f"任務：{assignment.task}\n\n"
-            "請先讀取必要檔案，再實際完成 scope 內修改。最後簡短回報；"
-            "不要輸出或套用你自己編造的 bundle/merge。"
+        question = handoff_mod.build_worker_handoff(
+            task_id=assignment.assignment_id,
+            user_goal=self.parent_config.original_goal or assignment.task,
+            task=(assignment.task + "\n\n請先讀取必要檔案，再實際完成 scope 內修改。"
+                  "最後簡短回報；不要輸出或套用你自己編造的 bundle/merge。"),
+            scopes=assignment.declared_scopes,
+            base_commit=snapshot.commit,
         )
         messages = [
             {"role": "system", "content": system},
@@ -174,6 +176,12 @@ class QwenWorkerRuntime:
             worker_launcher=None,
             worker_merger=None,
             worker_mode=True,
+            # Detached worktrees are isolated by Git and must never share the
+            # parent's single-task leases/read ledger.  Publication crosses the
+            # boundary only through the protected parent merge tool.
+            conflict_protection=False,
+            read_version_ledger=None,
+            task_ownership=None,
             contract_override=completion.CompletionContract(
                 require_mutation=True, require_tests=False),
         )

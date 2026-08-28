@@ -226,15 +226,18 @@ Qwen 現在不只是離線聊天，而是**有工具的本機代理**——預�
 `⚙` 後面是工具名稱與參數摘要（路徑、搜尋樣式、指令內容的前幾十字），
 讓你不必等回合結束就知道它正在做什麼。
 
-一般靜態 registry 共 18 個工具：`read_file`、`write_file`、`edit_file`、
+一般靜態 registry 共 20 個工具：`read_file`、`write_file`、`edit_file`、
 `apply_patch`、`list_dir`、`glob_files`、`search_text`、`git_status`、
 `git_diff`、`run_tests`、`run_bash`、`todo`、`ask_user`、`explore`、
-`generate_image`、`web_search`、`read_webpage`、`download_file`。另有
+`generate_image`、`read_document`、`edit_document`、`web_search`、
+`read_webpage`、`download_file`。另有
 2 個只在功能啟用且 backend 具備生命週期控制時才提供給 parent 的工具：
 `run_writable_workers`、`merge_worker_patches`。三個 Web 工具另受
 `qwen_web_access` 控制且預設關閉。預設開啟 `qwen_dynamic_tools`，每回合依
-chat / read / coding / image / web 意圖只把必要 schema 送給模型；意圖不明才
-退回目前 capability 允許的完整集合。
+chat / read / coding / document / image / web 意圖只把必要 schema 送給模型；
+意圖不明才退回目前 capability 允許的完整集合。啟用 MCP 時，通過固定設定、
+schema 驗證與 allowlist 的 namespaced 工具才會依意圖附加；完整文件與 connector
+用法見 [Qwen 精確 token、結構化文件與 MCP](QWEN_TOKENS_DOCUMENTS_MCP.md)。
 預設權限是 `workspace-write`
 （只能在專案目錄內讀寫、執行指令；破壞性指令如 `rm -rf` / `sudo` /
 關機，以及網路指令如 `curl` / `git push` / `pip install` 一律被安全規則
@@ -408,7 +411,7 @@ ccb tui（↑↓ 選，Enter 確定，Esc 直接開始）
 ─ ⠹ 圖片 img-00a2d3069b13：4/8 步 · 5m12s · 最後更新 12s前 · /stop 停止 ──
 ❯ 你的輸入…
 ────────────────────────────────────
-  [Qwen 本機·Qwen3.8-27B] · ⏱ 12m · 🧮 對話估算 8.2k/120.0k (6%) · 🪙 累計 in 45.2k · out 3.1k · ↻ 上回合 in 33.8k · 回合 5
+  [Qwen 本機·Qwen3.8-27B] · ⏱ 12m · 🧮 對話精確 8.2k/120.0k (6%) · 🪙 累計 in 45.2k · out 3.1k · ↻ 上回合 in 33.8k · 回合 5
   Enter送出 · Ctrl+J換行 · Ctrl+P模型 · Ctrl+K skill · Ctrl+L對話 · Ctrl+O圖 · /help
 ```
 
@@ -418,7 +421,8 @@ ccb tui（↑↓ 選，Enter 確定，Esc 直接開始）
 - `/scope` 等指令結果會短暫覆蓋即時工作列，再自動回到原本進度；因此忙碌時
   執行指令也有立即反應。最底的快捷提示仍常駐。
 - 狀態列顯示：目前後端·模型、已用時間、權限/沙箱、本次工作階段的
-  token 累計（in/out）、上回合 input、約略對話 context、費用估計、回合數。
+  token 累計（in/out）、上回合 input、Qwen tokenizer 精確對話 context（helper
+  不可用時明示估算）、費用估計、回合數。
 - **額度**：`📊 5h 剩 …` 是 Claude 真實回報的 5 小時窗重置倒數（跑過 Claude 才會出現）；
   被擋或進入 overage 時會顯示 `⚠`。注意：Claude 的 `-p` 模式**只給重置時間與狀態、
   沒有百分比**，也沒有 7 天窗；Codex 完全不提供額度資訊——所以做不出 Claude Code
@@ -517,9 +521,15 @@ skill 選單只在 `/claude` 或 `/codex` 模式有內容（auto 模式請先切
 | 指令 | 參數 | 別名 | 說明 |
 |---|---|---|---|
 | `/copy` | `[第幾則]` | | 複製回覆到剪貼簿 |
-| `/export` | `[路徑]` | | 把對話匯出成 Markdown |
+| `/export` | `[模式] [路徑]` | | 匯出 Markdown；模式為 `concise`、`diagnostic-redacted`、`full-local`，舊的單一路徑語法仍有效 |
 | `/search` | `<關鍵字>` | | 在這個對話裡搜尋 |
 | `/title` | `[新標題]` | `/rename` | 重新命名這個對話 |
+
+`/export` 的隱私模式、trace 保存位置、`/status` 的語意狀態、停止後 `/continue`
+及 canary/rollback 設定，見
+[Qwen Agent 控制面、稽核與評估](QWEN_CONTROL_PLANE.md)。要把診斷交給別人時用
+`diagnostic-redacted`；`full-local` 可能含原始碼、私有路徑與 backend-emitted
+thinking，只能留在信任的本機。
 
 #### 設定
 
@@ -555,6 +565,8 @@ skill 選單只在 `/claude` 或 `/codex` 模式有內容（auto 模式請先切
 都重帶完整近期歷史**，對話一長，同一段舊內容就會被反覆重送，既拖慢速度又吃掉更多
 context。想知道現在該不該壓縮，先跑 `/context` 看目前用了多少（本機 Qwen 的
 `qwen_history_chars` 上限用了幾成也會一併顯示）；覺得吃緊了就用 `/compact`。
+`/context` 的 token 分子會套用相同 Qwen tokenizer/chat template；
+`context_window_tokens` 是可調的保守參考視窗，不是模型硬上限。
 
 `/compact [著重的重點]` 做的事：
 
@@ -921,10 +933,14 @@ ccb --version / --help
   "qwen_python": "/Users/lars/Desktop/LLM類/mlx-lm/bin/python",
   "qwen_base_url": "http://127.0.0.1:8766",
   "qwen_auto_start": true,
+  "qwen_exact_tokens": true,     // tokenizer/chat template 精確計數；失敗時明示估算
+  "qwen_tokenizer_timeout": 5,
   "qwen_enable_thinking": false,
   "qwen_max_tokens": 2048,   // 單次模型呼叫上限（工具層開啟後一回合會呼叫多次）
   "qwen_final_max_tokens": 8192,  // 寫最終答案那幾次的獨立上限（且強制不思考）
   "qwen_compact_notes": true,     // 清掉較早的工具結果前，先濃縮成筆記
+  "qwen_full_access_confirm": true, // full-access 每個回合的第一次執行要問過你
+                                  // （關掉＝切下去就整段對話敞開；這不是沙箱）
   "qwen_explore": true,           // 允許派唯讀子代理去查（只有筆記會回到上下文）
   "qwen_explore_iterations": 6,   // 子代理自己的輪數上限
   "qwen_writable_workers": true,  // 乾淨 Git 才開放隔離可寫 worker
@@ -962,7 +978,10 @@ ccb --version / --help
   "qwen_permission": "workspace-write",  // read-only / workspace-write / full-access
   "qwen_allow_network": false,           // true 才放行 curl / git clone / pip install 等
   "qwen_web_access": false,              // 受控公開 HTTPS 搜尋／讀頁／下載；不放行 shell 網路
-  "qwen_tool_names": [],                 // 空 = capability 允許的 18 個一般工具；worker 另有 2 個 parent-only 工具
+  "qwen_tool_names": [],                 // 空 = capability 允許的 20 個一般工具；worker 另有 2 個 parent-only 工具
+  "qwen_mcp_enabled": false,             // opt-in 本機 MCP stdio connectors
+  "qwen_mcp_discovery_timeout": 10,
+  "qwen_mcp_servers": {},                // 固定 argv/env/tool allowlist；見專題手冊
   "qwen_bash_denylist": [],              // 專案自訂指令黑名單（正規表示式）
   "qwen_project_memory": true,           // 是否載入 CLAUDE.md / AGENTS.md / QWEN.md
   "qwen_max_iterations": 20,             // 一回合最多幾輪「模型→工具→模型」
@@ -970,6 +989,21 @@ ccb --version / --help
   "qwen_tool_output_chars": 20000,       // 單次工具結果回給模型的字元上限
   "qwen_tool_budget_chars": 120000,      // 一回合所有工具結果加總的字元預算
   "qwen_bash_timeout": 120,              // run_bash 預設逾時秒數（上限 600）
+
+  // Qwen agent control plane（rollout/隱私細節見 QWEN_CONTROL_PLANE.md）
+  "qwen_trajectory_journal": true,       // 本機 append-only redacted shadow sidecar
+  "qwen_trajectory_enforce": false,      // 違規 fail closed；先做 ablation/canary 再開
+  "qwen_trajectory_canary_percent": 100, // enforce 開啟時的 deterministic turn 百分比
+  "qwen_control_plane_rollback": false,  // 緊急停主動控制，但不刪 journal
+  "qwen_status_v2": true,
+  "qwen_capability_escalation": false,
+  "qwen_conflict_protection": false,
+  "qwen_quality_reviewer": false,
+  "qwen_trace_capture_raw": false,       // raw source/tool payload 是敏感 opt-in
+  "qwen_trace_retention_days": 30,       // 寫入 policy metadata；目前不背景自動刪除
+  "qwen_trace_max_mb": 256,              // 單一 raw blob 上限
+  "qwen_trace_inline_chars": 2000,
+  "qwen_export_default_mode": "concise",
 
   "max_msg_chars": 2000,     // 單則訊息寫入交接檔的長度上限
   "max_handoff_kb": 64,      // 交接檔輪替門檻
@@ -1263,9 +1297,10 @@ Codex 沒有專案層級的 turn-end hook。替代方案：`ccb watch`（輪詢�
 - 交接檔只收**你和 AI 的對話文字**，不含工具執行過程與思考過程
   （這是刻意的：那些雜訊很大，且對方 AI 可以自己重看程式碼）。
 - 子代理（subagent）對話一律略過，避免重複與噪音。
-- Qwen 現在有 18 個一般工具與 2 個 feature-gated parent worker 工具，依任務
+- Qwen 現在有 20 個一般工具與 2 個 feature-gated parent worker 工具，依任務
   動態注入檔案、patch、Git、測試、shell、
-  規劃、探索、圖片或受控 Web 能力；但沒有 Claude/Codex 的內建 skill 選單整合（`Ctrl+K` skill
+  規劃、探索、結構化文件、圖片或受控 Web 能力；另可 opt-in 本機 MCP stdio
+  connectors，但沒有遠端 MCP/OAuth 或 Claude/Codex 的內建 skill 選單整合（`Ctrl+K` skill
   選單只在 `/claude` 或 `/codex` 模式有內容）；工具的存取範圍僅限專案
   目錄，且受 `qwen_permission` 限制。
 - Windows 未測試（路徑代稱規則與擴充套件路徑不同）。

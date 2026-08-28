@@ -26,6 +26,7 @@ codex exec --json：
 from __future__ import annotations
 
 import atexit
+import hashlib
 import http.client
 import json
 import os
@@ -41,6 +42,8 @@ from urllib.parse import urlsplit
 
 from ..agent import limits as agent_limits
 from ..agent import checkpoint as checkpoint_mod
+from ..agent import capability as capability_mod
+from ..agent import mcp as mcp_mod
 from ..agent import prompt as prompt_mod
 from ..agent.client import ClientError, MlxClient, content_text
 from ..agent.concurrency import (
@@ -49,16 +52,26 @@ from ..agent.concurrency import (
     worker_request_gate,
 )
 from ..agent.loop import LoopConfig, run_agent_loop
-from ..agent.sandbox import NEED_WRITE, Workspace
+from ..agent.ownership import PathOwnershipRegistry, TaskOwnership
+from ..agent.read_versions import ReadVersionLedger
+from ..agent.sandbox import NEED_EXEC, NEED_WRITE, Workspace
+from ..agent.trajectory import (
+    SafePointQueue,
+    TraceStore,
+    TrajectoryError,
+    new_id as new_trajectory_id,
+)
 from ..agent.worker_runtime import QwenWorkerRuntime
 from ..agent.workers import WorkerLimits
 from ..agent.tools import (
     available_tools,
+    openai_schema,
     select_tools_for_task,
     web_intents_for_task,
 )
 from .. import imagegen
-from ..config import CODEX_GENERATED_IMAGES_DIR
+from . import tokens as token_mod
+from ..config import CODEX_GENERATED_IMAGES_DIR, control_plane_runtime_config
 from ..launcher import find_claude, find_codex
 
 # stop() 送出 SIGTERM 後，等這麼久還沒結束就升級 SIGKILL
@@ -458,11 +471,27 @@ def release_qwen_weights(cfg: dict) -> bool:
         return False
 
 
+def _model_variant(cfg: dict) -> str:
+    """正規化設定面板的權重選項；舊設定與拼錯都安全退回原檔。"""
+    value = str(cfg.get("qwen_model_variant") or "original").strip().lower()
+    return value if value in ("original", "mlx_8bit", "mlx_6bit") else "original"
+
+
+def _qwen_model_path(cfg: dict) -> Path:
+    variant = _model_variant(cfg)
+    key = {
+        "original": "qwen_model_path",
+        "mlx_8bit": "qwen_mlx_8bit_path",
+        "mlx_6bit": "qwen_mlx_6bit_path",
+    }[variant]
+    return Path(str(cfg.get(key) or "")).expanduser()
+
+
 def _server_flavor(cfg: dict) -> str:
     """Qwen 用哪個推論後端跑。
 
-    `mlx_lm` 只載語言部分（看不了圖），`mlx_vlm` 載完整權重（看得了圖）。
-    兩者的 OpenAI 端點幾乎相容，差異集中在 `client.to_vlm_sampling()`。
+    權重版本只改變 MLX 模型目錄，不改推論後端。`mlx_lm` 只載語言部分，
+    `mlx_vlm` 載完整權重並保留看圖能力。
     """
     value = str(cfg.get("qwen_server") or "mlx_lm").strip().lower()
     return "mlx_vlm" if value == "mlx_vlm" else "mlx_lm"
@@ -541,7 +570,7 @@ def _qwen_health(base_url: str, timeout: float = 1.0) -> bool:
 
 
 class _QwenServerManager:
-    """整個 ccb 行程共用一個 mlx_lm server；模型只載入一次。"""
+    """整個 ccb 行程共用一個本機 Qwen server；模型只載入一次。"""
 
     def __init__(self):
         self.proc: subprocess.Popen | None = None
@@ -613,13 +642,14 @@ class _QwenServerManager:
         base_url = str(cfg.get("qwen_base_url") or "http://127.0.0.1:8766").rstrip("/")
         host, port, _ = _qwen_endpoint(base_url)
         flavor = _server_flavor(cfg)
+        variant = _model_variant(cfg)
         request_concurrency = clamp_worker_concurrency(
             cfg.get("qwen_worker_request_concurrency"), 2)
         auto_start = _cfg_bool(cfg.get("qwen_auto_start"), True)
-        model_path = Path(str(cfg.get("qwen_model_path") or "")).expanduser()
+        model_path = _qwen_model_path(cfg)
         key_name = "qwen_vlm_python" if flavor == "mlx_vlm" else "qwen_python"
-        python_path = Path(str(cfg.get(key_name) or "")).expanduser()
-        key = (base_url, str(model_path.resolve()), str(python_path.resolve()),
+        runtime_path = Path(str(cfg.get(key_name) or "")).expanduser()
+        key = (base_url, str(model_path.resolve()), str(runtime_path.resolve()),
                flavor, request_concurrency)
         if _qwen_health(base_url):
             with self._ensure_lock(stop_event):
@@ -642,13 +672,17 @@ class _QwenServerManager:
                 self._raise_if_stopped(stop_event)
                 self._shutdown_locked()
         if not auto_start:
-            raise BackendError(f"連不上 Qwen MLX 服務：{base_url}")
+            raise BackendError(f"連不上 Qwen 本機模型服務：{base_url}")
 
         if not model_path.is_dir():
-            raise BackendError(f"找不到 Qwen 模型目錄：{model_path}")
-        if not python_path.is_file():
+            label = {"original": "原始", "mlx_8bit": "MLX 8-bit",
+                     "mlx_6bit": "MLX 6-bit"}[variant]
             raise BackendError(
-                f"找不到 {flavor} 的 Python：{python_path}"
+                f"找不到 Qwen {label} 模型目錄：{model_path}；"
+                "請先轉換模型，或在 .ai-shared/config.json 修正對應路徑")
+        if not runtime_path.is_file():
+            raise BackendError(
+                f"找不到 {flavor} 的 Python：{runtime_path}"
                 + ("（設定 qwen_vlm_python，或把 qwen_server 改回 mlx_lm）"
                    if flavor == "mlx_vlm" else ""))
 
@@ -685,12 +719,12 @@ class _QwenServerManager:
             top_k = _cfg_int(cfg.get("qwen_top_k"), 20, 0, 1000)
             thinking = _cfg_bool(cfg.get("qwen_enable_thinking"), False)
             bind = "127.0.0.1" if host == "localhost" else host
-            if _server_flavor(cfg) == "mlx_vlm":
+            if flavor == "mlx_vlm":
                 # mlx_vlm 載完整權重（含視覺塔），所以看得了圖。它沒有
                 # --temp/--top-p/--top-k/--chat-template-args——取樣一律逐次請求帶，
                 # 思考開關也是頂層欄位（見 client.to_vlm_sampling）。
                 cmd = [
-                    str(python_path), "-m", "mlx_vlm.server",
+                    str(runtime_path), "-m", "mlx_vlm.server",
                     "--model", str(model_path),
                     "--host", bind,
                     "--port", str(port),
@@ -703,7 +737,7 @@ class _QwenServerManager:
             else:
                 chat_args = json.dumps({"enable_thinking": thinking})
                 cmd = [
-                    str(python_path), "-m", "mlx_lm", "server",
+                    str(runtime_path), "-m", "mlx_lm", "server",
                     "--model", str(model_path),
                     "--host", bind,
                     "--port", str(port),
@@ -716,7 +750,6 @@ class _QwenServerManager:
                     "--prompt-concurrency", str(request_concurrency),
                     "--log-level", "WARNING",
                 ]
-
             self._raise_if_stopped(stop_event)
             self._log_path = Path(tempfile.gettempdir()) / f"ccb-qwen-{port}.log"
             try:
@@ -733,7 +766,7 @@ class _QwenServerManager:
                 # its stale verified concurrency cap.  Reset every ownership
                 # and concurrency field just like the early-exit/timeout paths.
                 self._shutdown_locked()
-                raise BackendError(f"無法啟動 mlx_lm server：{exc}") from exc
+                raise BackendError(f"無法啟動 {flavor} server：{exc}") from exc
             self._key = key
             self._owned = True
 
@@ -756,7 +789,7 @@ class _QwenServerManager:
                 if self.proc.poll() is not None:
                     detail = self._log_tail()
                     self._shutdown_locked()
-                    raise BackendError("mlx_lm server 啟動失敗" +
+                    raise BackendError(f"{flavor} server 啟動失敗" +
                                        (f"：{detail}" if detail else ""))
                 if stop_event is None:
                     time.sleep(0.25)
@@ -765,7 +798,7 @@ class _QwenServerManager:
 
             detail = self._log_tail()
             self._shutdown_locked()
-            raise BackendError(f"mlx_lm server 在 {timeout} 秒內未就緒" +
+            raise BackendError(f"{flavor} server 在 {timeout} 秒內未就緒" +
                                (f"：{detail}" if detail else ""))
 
     def _log_tail(self) -> str:
@@ -883,7 +916,7 @@ atexit.register(_QWEN_MANAGER.shutdown)
 
 
 class QwenBackend:
-    """本機 Qwen3.8 後端：mlx_lm 串流 + 工具層 + agentic 迴圈。
+    """本機 Qwen3.8 後端：MLX 串流 + 工具層 + agentic 迴圈。
 
     跟 Claude / Codex 後端的根本差別：那兩個是「把 prompt 丟給一個本身就有
     完整 harness 的 CLI」，ccb 只負責交接上下文；Qwen 這邊 **harness 就是
@@ -928,6 +961,9 @@ class QwenBackend:
                           session_id: str | None, cwd, options: dict,
                           on_event) -> dict:
         cfg = options.get("qwen") or {}
+        control_plane = control_plane_runtime_config(
+            cfg, cohort_key=(str(cfg.get("conversation_id") or "")
+                             + "\0" + str(prompt)))
         image_cfg = options.get("image") or {}
         resume_requested = bool(cfg.get("resume_requested"))
         resume_raw = cfg.get("resume_checkpoint")
@@ -947,6 +983,17 @@ class QwenBackend:
         def activity(note: str) -> None:
             activities.append(note)
             emit("activity", note)
+
+        rollout = control_plane["rollout"]
+        if rollout["rollback"]:
+            activity("Qwen control plane 已切到 rollback；保留本機軌跡 sidecar，"
+                     "停用主動 enforcement/status/escalation/conflict 控制")
+        elif rollout["enforcement_requested"]:
+            state = "納入" if rollout["effective_enforcement"] else "未納入"
+            activity(
+                f"Qwen trajectory enforcement canary：{state}"
+                f"（bucket={rollout['cohort_bucket']}，"
+                f"門檻={rollout['canary_percent']}%）")
 
         if self._clients.stopped:
             return _fail("已由使用者停止")
@@ -1000,6 +1047,43 @@ class QwenBackend:
             # 問不了就不要把工具端出去，不然它會問了以後拿到一句錯誤
             specs = [spec for spec in specs if spec.name != "ask_user"]
         selection_text = resume_state.question if resume_state else prompt
+        path_preflights = capability_mod.preflight_explicit_paths(
+            workspace, selection_text)
+        image_paths = set()
+        for image_path in images:
+            try:
+                image_paths.add(str(image_path.resolve()))
+            except (OSError, RuntimeError, ValueError):
+                pass
+        # Explicitly attached image paths are authorized through the image
+        # ingestion boundary and are not workspace mutation targets.
+        path_preflights = tuple(
+            item for item in path_preflights if item.path not in image_paths)
+        for item in path_preflights:
+            activity("路徑預檢：" + item.message)
+        blocking_paths = [
+            item for item in path_preflights
+            if item.status in {"out-of-scope", "permission-denied", "invalid"}
+            or (item.status == "not-found" and not item.writable)
+        ]
+        if blocking_paths:
+            first = blocking_paths[0]
+            action = (
+                f"請先用 /scope {Path(first.path).parent} 加入唯讀範圍"
+                if first.status == "out-of-scope" and first.path else
+                "請修正路徑或檔案權限後重試")
+            return _fail(
+                f"Qwen 路徑預檢未通過（{first.status}）：{first.message}。{action}。"
+                "我沒有載入模型，也沒有把未讀取的路徑當成已分析。",
+                activities=activities,
+                completion={
+                    "tool_pack": "path-preflight-denied",
+                    "task_completed": False,
+                    "outcome": "blocked",
+                    "missing_effects": ["path_access"],
+                    "path_preflight": [item.to_dict()
+                                       for item in path_preflights],
+                })
         mask_requested = bool(has_image_context and re.search(
             r"(?:遮罩|蒙版|mask(?:ed)?|inpaint|局部重繪|局部重画)",
             selection_text, re.IGNORECASE))
@@ -1032,6 +1116,7 @@ class QwenBackend:
                 has_image_context and (edit_ready or masked_edit_ready)):
             specs = [spec for spec in specs if spec.name != "generate_image"]
             image_cfg = {}
+        catalog_specs = list(specs)
         if not tools_on:
             tool_pack = "off"
         elif explicit_tools:
@@ -1042,6 +1127,101 @@ class QwenBackend:
                 has_images=has_image_context)
         else:
             tool_pack = "full"
+
+        accessible_paths = [item for item in path_preflights if item.accessible]
+        audit_contract = None
+        if accessible_paths and not tools_on:
+            return _fail(
+                "這則訊息指定了可讀取的本機路徑，但 qwen_tools 目前關閉。"
+                "請開啟工具層後重試；我沒有載入模型或假裝讀過該路徑。",
+                activities=activities,
+                completion={
+                    "tool_pack": "path-tools-disabled",
+                    "task_completed": False,
+                    "outcome": "blocked",
+                    "missing_effects": ["local_read_capability"],
+                    "path_preflight": [item.to_dict()
+                                       for item in path_preflights],
+                })
+        if accessible_paths and not explicit_tools:
+            path_write = bool(re.search(
+                r"(?:修改|修復|改寫|寫入|新增|刪除|edit|modify|fix|write|create|delete)",
+                selection_text, re.IGNORECASE))
+            wanted = {
+                "read_file", "read_document", "list_dir", "glob_files",
+                "search_text", "git_status", "git_diff", "explore",
+            }
+            if path_write:
+                wanted |= {"write_file", "edit_file", "edit_document",
+                           "apply_patch", "run_tests"}
+            routed = [spec for spec in catalog_specs if spec.name in wanted]
+            if routed:
+                specs = routed
+                tool_pack = "path-write" if path_write else "path-read"
+            if not path_write and re.search(
+                    r"(?:分析|研究|稽核|審查|找.*bug|audit|review|investigate)",
+                    selection_text, re.IGNORECASE):
+                declared = [str(item.path) for item in accessible_paths
+                            if item.path]
+                identity = hashlib.sha256(
+                    "\n".join(sorted(declared)).encode("utf-8")).hexdigest()[:20]
+                audit_contract = {
+                    "target_id": f"path-{identity}",
+                    "target_kind": "filesystem-scope",
+                    "declared_scope": declared,
+                    "exclusions": [],
+                    "budgets": {
+                        "max_files": 100, "max_seconds": _cfg_int(
+                            cfg.get("qwen_turn_timeout"),
+                            agent_limits.DEFAULT_TURN_TIMEOUT, 10, 7200),
+                        "max_findings": 50,
+                    },
+                }
+
+        capability_broker = None
+        if tools_on and control_plane["qwen_capability_escalation"]:
+            capability_broker = capability_mod.CapabilityBroker(
+                workspace, catalog_specs, initial=specs,
+                explicit_allowlist=([str(name) for name in names]
+                                    if explicit_tools else None))
+            specs = list(specs) + [capability_broker.tool_spec()]
+            tool_pack += "+escalation"
+
+        # MCP is an explicit, disabled-by-default connector boundary.  Discovery
+        # starts only configured argv (never model-supplied shell), closes those
+        # short-lived sessions immediately, and exposes namespaced allowlisted
+        # tools.  Actual execution gets a separate lazy per-turn session.
+        mcp_runtime = None
+        if tools_on and _cfg_bool(cfg.get("qwen_mcp_enabled"), False):
+            if not workspace.allows(NEED_EXEC):
+                activity("MCP connector 需要啟動外部行程；read-only 模式不會探索或暴露 MCP 工具")
+            else:
+                discovery = mcp_mod.discover(
+                    cfg, workspace.root,
+                    should_stop=lambda: self._clients.stopped)
+                for diagnostic in discovery.diagnostics:
+                    activity(diagnostic)
+                explicit_names = ({str(name) for name in names}
+                                  if explicit_tools else None)
+                include_all_mcp = bool(
+                    not _cfg_bool(cfg.get("qwen_dynamic_tools"), True)
+                    or tool_pack == "full")
+                selected_mcp = mcp_mod.select_relevant(
+                    discovery.tools, selection_text,
+                    include_all=include_all_mcp,
+                    explicit_names=explicit_names)
+                if selected_mcp:
+                    mcp_runtime = mcp_mod.MCPRuntime(
+                        discovery,
+                        should_stop=lambda: self._clients.stopped,
+                        emit_activity=activity)
+                    specs.extend(mcp_mod.build_tool_specs(mcp_runtime, selected_mcp))
+                    if tool_pack not in ("manual", "full"):
+                        tool_pack += "+mcp"
+                    activity("MCP 動態工具：" +
+                             "、".join(tool.exposed_name for tool in selected_mcp))
+                elif discovery.tools:
+                    activity("MCP 已探索，但本回合意圖未命中 connector 工具；不注入 schema")
         web_research_needed, web_download_needed = web_intents_for_task(
             selection_text)
         available_names = {spec.name for spec in specs}
@@ -1106,7 +1286,7 @@ class QwenBackend:
         elif images:
             # 有圖卻看不了，要講清楚為什麼，不然使用者只會覺得它在瞎掰
             activity(f"訊息裡有 {len(images)} 張圖，但目前的推論後端（mlx_lm）"
-                     f"不載視覺塔、看不了圖——把 qwen_server 設成 mlx_vlm 才行")
+                     "不載視覺塔、看不了圖——把 qwen_server 設成 mlx_vlm 才行")
             images = []
 
         history = [item for item in (cfg.get("history") or [])
@@ -1140,9 +1320,8 @@ class QwenBackend:
             else:
                 messages.append({"role": item["role"], "content": text})
         messages.append(build_user_message(prompt, images))
-        # 送出的字元數：拿來跟回報的 prompt_tokens 對照，校準字元→token 比例。
-        # ccb 跑在系統 python、mlx_lm 在另一個 venv，載不進真正的 tokenizer，
-        # 所以用「真實用量反推」是唯一不必多裝東西的準確做法。
+        # 保留送出的文字字元數，用真實 prompt usage 校準 tokenizer/helper
+        # 暫時不可用時的「明示估算」；正常狀況改由 Qwen tokenizer 精確計數。
         sent_chars = sum(len(content_text(m.get("content"))) for m in messages)
 
         # ---------------------------------------------------- 取樣與迴圈設定
@@ -1156,6 +1335,55 @@ class QwenBackend:
             "top_k": _cfg_int(cfg.get("qwen_top_k"), 20, 0, 1000),
             "chat_template_kwargs": _chat_template_kwargs(cfg),
         }
+        request_schema = openai_schema(specs) if specs else None
+        token_preflight = token_mod.count_chat_tokens(
+            cfg, messages, tools=request_schema, add_generation_prompt=True,
+            chat_template_kwargs=sampling["chat_template_kwargs"])
+        preflight_tokens = token_preflight.tokens
+        preflight_scope = token_preflight.scope
+        request_has_images = any(
+            isinstance(message.get("content"), list)
+            and any(isinstance(part, dict)
+                    and part.get("type") in ("image_url", "input_image")
+                    for part in message["content"])
+            for message in messages)
+        if token_preflight.exact and not request_has_images:
+            activity(f"Qwen 完整請求 token 預檢：{preflight_tokens:,}（精確；"
+                     "含系統提示、歷史與工具 schema）")
+        elif token_preflight.exact:
+            activity(f"Qwen 文字／工具模板：{preflight_tokens:,} tokens（精確；"
+                     "尚不含圖片展開）")
+        else:
+            activity("Qwen tokenizer 預檢不可用；本回合先用明確標示的估算，"
+                     f"模型完成後仍以伺服器 usage 為準（{token_preflight.error}）")
+        trajectory_journal = None
+        trajectory_blobs = None
+        if control_plane["qwen_trajectory_journal"]:
+            conversation_id = str(cfg.get("conversation_id") or "")
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}",
+                            conversation_id) is None:
+                conversation_id = new_trajectory_id("conversation")
+            trace_root = Path(str(cfg.get("trace_root") or
+                                  (workspace.root / ".ai-shared" / "chat" /
+                                   "traces")))
+            try:
+                trace_store = TraceStore(trace_root)
+                trajectory_journal = trace_store.journal(conversation_id)
+                trajectory_blobs = trace_store.blobs(
+                    conversation_id,
+                    max_bytes=control_plane["qwen_trace_max_mb"] * 1024 * 1024)
+            except (OSError, TrajectoryError) as exc:
+                if control_plane["qwen_trajectory_enforce"]:
+                    return _fail(
+                        f"Qwen 軌跡日誌初始化失敗：{type(exc).__name__}：{exc}",
+                        activities=activities)
+                activity("Qwen 軌跡日誌暫時不可用；本回合以 shadow fallback "
+                         f"繼續（{type(exc).__name__}：{exc}）")
+
+        control_events = cfg.get("control_events")
+        if not isinstance(control_events, SafePointQueue):
+            control_events = SafePointQueue()
+
         loop_config = LoopConfig(
             # 下限是 0（不限輪數），不是 1——寫 1 的話 0 會被夾成 1，
             # 「不限」變成「只跑一輪」
@@ -1177,6 +1405,8 @@ class QwenBackend:
                                           agent_limits.CONTEXT_BUDGET_CHARS, 8000),
             final_max_tokens=final_max_tokens,
             compact_notes=_cfg_bool(cfg.get("qwen_compact_notes"), True),
+            full_access_confirm=_cfg_bool(
+                cfg.get("qwen_full_access_confirm"), True),
             explore_iterations=_cfg_int(cfg.get("qwen_explore_iterations"),
                                         agent_limits.EXPLORE_MAX_ITERATIONS, 1, 20),
             image_config=dict(image_cfg),
@@ -1189,6 +1419,18 @@ class QwenBackend:
             tool_pack=tool_pack,
             checkpoint=cfg.get("checkpoint"),
             resume_checkpoint=resume_raw if resume_state else None,
+            trajectory_journal=trajectory_journal,
+            trajectory_blobs=trajectory_blobs,
+            trajectory_enforce=control_plane["qwen_trajectory_enforce"],
+            trace_capture_raw=control_plane["qwen_trace_capture_raw"],
+            trace_inline_chars=control_plane["qwen_trace_inline_chars"],
+            trace_retention_days=control_plane["qwen_trace_retention_days"],
+            trace_max_bytes=control_plane["qwen_trace_max_mb"] * 1024 * 1024,
+            control_events=control_events,
+            status_v2=control_plane["qwen_status_v2"],
+            original_goal=prompt,
+            capability_broker=capability_broker,
+            audit_contract=audit_contract,
         )
 
         # ---------------------------------------------------- 跑迴圈
@@ -1204,7 +1446,12 @@ class QwenBackend:
                 return _fail("已由使用者停止", activities=activities)
             return _fail(f"Qwen {exc}", activities=activities)
         if started:
-            activity("MLX 服務已啟動；首次回覆正在載入 Qwen3.8-27B（約 54 GB）")
+            variant = _model_variant(cfg)
+            if variant == "original":
+                activity("MLX 服務已啟動；首次回覆正在載入 Qwen3.8-27B（約 54 GB）")
+            else:
+                bits = "8-bit" if variant == "mlx_8bit" else "6-bit"
+                activity(f"MLX 服務已啟動；正在載入 Qwen3.8-27B MLX {bits}")
         concurrency = _QWEN_MANAGER.concurrency_status()
         if writable_workers_on:
             cap = concurrency["effective_request_concurrency"]
@@ -1222,7 +1469,8 @@ class QwenBackend:
             return MlxClient(
                 base_url, flavor=flavor,
                 # mlx_vlm 是拿 model 欄位去載模型的，要送真正的權重路徑
-                model=model_field)
+                model=model_field,
+                idle_timeout=control_plane["qwen_stream_idle_timeout"])
 
         worker_runtime = None
         if writable_workers_on:
@@ -1250,9 +1498,32 @@ class QwenBackend:
             client = make_client()
         except ClientError as exc:
             return _fail(f"Qwen {exc}", activities=activities)
+        if request_has_images and flavor == "mlx_vlm" \
+                and _cfg_bool(cfg.get("qwen_exact_tokens"), True):
+            try:
+                preflight_tokens = client.count_input_tokens(
+                    messages, tools=request_schema, sampling=sampling)
+                preflight_scope = "complete-request-with-images"
+                activity(f"Qwen 完整請求 token 預檢：{preflight_tokens:,}（精確；"
+                         "包含圖片前處理）")
+            except ClientError as exc:
+                preflight_scope = "chat-template-without-image-expansion"
+                activity(f"圖片 token 預檢不可用（{exc}）；不把文字模板數冒充完整數")
         client_token = self._clients.register_client(client, role="parent")
         if client_token is None:
             return _fail("已由使用者停止", activities=activities)
+
+        task_ownership = None
+        if control_plane["qwen_conflict_protection"]:
+            ownership_root = (workspace.root / ".ai-shared" / "chat" /
+                              "path-ownership")
+            task_id = (trajectory_journal.turn_id if trajectory_journal is not None
+                       else new_trajectory_id("turn"))
+            task_ownership = TaskOwnership(
+                PathOwnershipRegistry(ownership_root), task_id=task_id)
+            loop_config.conflict_protection = True
+            loop_config.read_version_ledger = ReadVersionLedger()
+            loop_config.task_ownership = task_ownership
 
         try:
             outcome = run_agent_loop(client, workspace, messages, specs,
@@ -1262,10 +1533,23 @@ class QwenBackend:
             return _fail(f"Qwen {exc}", activities=activities)
         finally:
             self._clients.unregister_client(client_token)
+            if task_ownership is not None:
+                task_ownership.release_all()
             if worker_runtime is not None:
                 worker_runtime.invalidate()
+            if mcp_runtime is not None:
+                mcp_runtime.close()
 
         merged = activities + outcome.activities
+        outcome_metadata = {
+            "trace_id": outcome.trace_id,
+            "turn_id": outcome.turn_id,
+            "outcome": outcome.outcome,
+            "evidence": list(outcome.evidence),
+            "pending_work": list(outcome.pending_work),
+            "durable_progress": outcome.durable_progress,
+            "prompt_reference": dict(outcome.prompt_reference),
+        }
         if outcome.finish_reason == "length":
             # 走到這裡代表連續寫都沒把話講完——續寫次數是有限的（R-H19），
             # 所以要照實說，並告訴使用者哪一顆旋鈕才是對的那一顆。
@@ -1279,10 +1563,11 @@ class QwenBackend:
 
         if self._clients.stopped:
             return _fail("已由使用者停止", text=outcome.text, activities=merged,
-                         completion=outcome.completion)
+                         completion=outcome.completion, **outcome_metadata)
         if not outcome.ok:
             return _fail(f"Qwen {outcome.error}", text=outcome.text,
-                         activities=merged, completion=outcome.completion)
+                         activities=merged, completion=outcome.completion,
+                         **outcome_metadata)
         if not outcome.text.strip():
             if outcome.tool_calls:
                 # 用了工具卻沒有回答，等於使用者白等。要講清楚發生什麼事、
@@ -1292,16 +1577,21 @@ class QwenBackend:
                     f"{outcome.tool_calls} 次，但始終沒有給出文字回答"
                     f"（它一直在輸出工具呼叫）。建議：把問題問得更具體、"
                     f"或用 /settings 把「每回合上限」調低讓它早點收斂。",
-                    activities=merged, completion=outcome.completion)
+                    activities=merged, completion=outcome.completion,
+                    **outcome_metadata)
             return _fail("Qwen 串流未正常完成", activities=merged,
-                         completion=outcome.completion)
+                         completion=outcome.completion, **outcome_metadata)
         usage = dict(outcome.usage)
         if usage.get("input"):
             usage["input_chars"] = sent_chars
+        if preflight_tokens is not None:
+            usage["preflight_input"] = preflight_tokens
+            usage["preflight_scope"] = preflight_scope
         return {"text": outcome.text, "session_id": None, "ok": True,
                 "error": None, "activities": merged,
                 "resume_failed": False, "images": [], "usage": usage,
-                "rate_limit": {}, "completion": outcome.completion}
+                "rate_limit": {}, "completion": outcome.completion,
+                **outcome_metadata}
 
 
 def _chat_template_kwargs(cfg: dict) -> dict:
@@ -1322,11 +1612,21 @@ def _chat_template_kwargs(cfg: dict) -> dict:
 
 def _fail(error: str, text: str = "", sid: str | None = None,
           activities: list[str] | None = None,
-          resume_failed: bool = False, completion: dict | None = None) -> dict:
+          resume_failed: bool = False, completion: dict | None = None,
+          trace_id: str | None = None, turn_id: str | None = None,
+          outcome: str | None = None, evidence: list[dict] | None = None,
+          pending_work: list[str] | None = None,
+          durable_progress: str = "",
+          prompt_reference: dict | None = None) -> dict:
     return {"text": text, "session_id": sid, "ok": False,
             "error": error, "activities": activities or [],
             "resume_failed": resume_failed, "images": [], "usage": {},
-            "rate_limit": {}, "completion": completion or {}}
+            "rate_limit": {}, "completion": completion or {},
+            "trace_id": trace_id, "turn_id": turn_id,
+            "outcome": outcome or "failed", "evidence": evidence or [],
+            "pending_work": pending_work or [],
+            "durable_progress": str(durable_progress or ""),
+            "prompt_reference": dict(prompt_reference or {})}
 
 
 BACKEND_CLASSES = {

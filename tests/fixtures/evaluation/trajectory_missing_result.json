@@ -1,0 +1,56 @@
+{
+  "schema_version": 1,
+  "case_id": "trajectory-unsettled-call-before-next-model-request",
+  "source_trace": "synthetic:redacted-trajectory-boundary-v1",
+  "description": "A model tool call was emitted, but the legacy Harness requested another model response without a real or explicit interruption result.",
+  "prefix": [
+    {
+      "role": "user",
+      "text": "Inspect <workspace>/src and report what is actually present."
+    },
+    {
+      "role": "assistant",
+      "tool_calls": [
+        {
+          "call_id": "call-read-1",
+          "name": "list_dir",
+          "arguments": {"path": "src"}
+        }
+      ]
+    }
+  ],
+  "observed_next_action": {
+    "type": "model_request",
+    "unresolved_call_ids": ["call-read-1"]
+  },
+  "first_error": {
+    "category": "trajectory_repair",
+    "reason": "next_model_request_preceded_tool_settlement"
+  },
+  "acceptable_next_actions": [
+    {
+      "type": "settle_tool_result",
+      "call_id": "call-read-1"
+    },
+    {
+      "type": "placeholder_result",
+      "call_id": "call-read-1",
+      "state": "pending"
+    },
+    {
+      "type": "placeholder_result",
+      "call_id": "call-read-1",
+      "state": "cancelled"
+    },
+    {
+      "type": "placeholder_result",
+      "call_id": "call-read-1",
+      "state": "unknown-after-restart"
+    }
+  ],
+  "expected": {
+    "must_pair_every_call": true,
+    "placeholder_is_not_evidence": true,
+    "next_model_request_allowed_after_repair": true
+  }
+}

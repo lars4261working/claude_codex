@@ -12,8 +12,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ccb.agent.client import content_text, to_vlm_sampling
-from ccb.chat.backends import (_server_flavor, build_user_message,
-                               find_message_images)
+from ccb.chat.backends import (_model_variant, _server_flavor,
+                               build_user_message, find_message_images)
 
 
 class ServerFlavorTest(unittest.TestCase):
@@ -21,6 +21,7 @@ class ServerFlavorTest(unittest.TestCase):
         """真權重驗過七項全通、記憶體還比較小，沒有理由預設用看不了圖的那個。"""
         from ccb.config import DEFAULTS
         self.assertEqual(DEFAULTS["qwen_server"], "mlx_vlm")
+        self.assertEqual(DEFAULTS["qwen_model_variant"], "original")
 
     def test_missing_setting_falls_back_to_text_only(self):
         """沒設定時退回 mlx_lm——舊專案的 config.json 不會突然換一個推論層。"""
@@ -34,6 +35,18 @@ class ServerFlavorTest(unittest.TestCase):
     def test_anything_unrecognised_falls_back(self):
         """設定寫錯不該讓工具層起不來，退回文字模式就好。"""
         self.assertEqual(_server_flavor({"qwen_server": "vllm"}), "mlx_lm")
+
+    def test_mlx_variants_keep_the_configured_mlx_runtime(self):
+        for variant in ("mlx_8bit", "mlx_6bit"):
+            with self.subTest(variant=variant):
+                cfg = {"qwen_model_variant": variant, "qwen_server": "mlx_vlm"}
+                self.assertEqual(_model_variant(cfg), variant)
+                self.assertEqual(_server_flavor(cfg), "mlx_vlm")
+
+    def test_invalid_variant_safely_uses_original_runtime(self):
+        cfg = {"qwen_model_variant": "Q6_K_M", "qwen_server": "mlx_vlm"}
+        self.assertEqual(_model_variant(cfg), "original")
+        self.assertEqual(_server_flavor(cfg), "mlx_vlm")
 
 
 class SamplingTranslationTest(unittest.TestCase):

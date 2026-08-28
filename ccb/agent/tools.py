@@ -39,9 +39,13 @@ from pathlib import Path
 from typing import Callable
 
 from . import limits
+from . import provenance as provenance_mod
+from . import documents as documents_mod
+from . import read_versions as read_versions_mod
 from . import web as web_mod
 from .completion import ToolEvent
 from .git_safety import SAFE_GIT_PREFIX, safe_git_env
+from .ownership import TaskOwnership
 from .sandbox import (
     NEED_EXEC,
     NEED_READ,
@@ -50,6 +54,7 @@ from .sandbox import (
     ToolError,
     Workspace,
 )
+from .trajectory import TrajectoryError
 
 # Writable workers get a deliberately smaller authority set than their parent.
 # This constant is a security boundary, not merely a dynamic-tool hint: the loop
@@ -75,6 +80,7 @@ _BINARY_EXTS = {
     ".bz2", ".xz", ".tar", ".7z", ".mp3", ".mp4", ".mov", ".wav", ".safetensors",
     ".bin", ".pyc", ".so", ".dylib", ".o", ".a", ".class", ".jar", ".woff",
     ".woff2", ".ttf", ".otf", ".npy", ".npz", ".pkl", ".db", ".sqlite",
+    ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
 }
 
 
@@ -109,6 +115,10 @@ class ToolContext:
     # always fills this with the actual schema names.  None remains available for
     # direct trusted tool-layer callers and legacy unit tests.
     allowed_tools: frozenset[str] | None = None
+    # Per-turn dynamically discovered tools (currently MCP).  They deliberately
+    # stay out of the global registry: a name valid last turn must not remain
+    # executable after that discovery snapshot disappears.
+    dynamic_tools: dict[str, "ToolSpec"] = field(default_factory=dict, repr=False)
     # Parent-only writable-worker hooks.  launcher(args) returns
     # (opaque_bundle, bounded_summary); merger(bundle) returns a bounded summary
     # only after it has atomically published the bundle.  The registry is owned by
@@ -121,7 +131,66 @@ class ToolContext:
     # this execution-boundary bit to require OS isolation, not merely a schema
     # allowlist that a guessed call could bypass.
     worker_mode: bool = False
+    # Optional parent-worktree conflict controls.  Detached workers explicitly
+    # receive fresh contexts with these disabled; their canonical publication is
+    # checked by the parent context instead.
+    conflict_protection: bool = False
+    read_version_ledger: read_versions_mod.ReadVersionLedger | None = None
+    task_ownership: TaskOwnership | None = None
+    # 網路 provenance（跨回合、落在工作區裡）。由工具層自己 lazy 建立，
+    # 不必動 loop 的建構——邊界要跟著資料走，不需要迴圈知道這件事。
+    provenance: provenance_mod.ProvenanceStore | None = field(
+        default=None, repr=False)
+    # 降級訊息一個回合只說一次，不要每讀一個檔就重複一遍。
+    provenance_notice_sent: bool = False
+    # full-access 的執行閘門（R-T6）。授權只在這個回合有效，不跨回合累積。
+    full_access_confirm: bool = True
+    full_access_approved: bool = False
     _event_details: dict = field(default_factory=dict, repr=False)
+
+    def observe_read(self, paths: list[Path] | tuple[Path, ...]) -> dict[str, object]:
+        """Record the exact pre-read objects without weakening path checks."""
+        if not self.conflict_protection or self.read_version_ledger is None:
+            return {}
+        observed = {}
+        for path in paths:
+            version = self.read_version_ledger.observe(path)
+            observed[version.path] = version
+        return observed
+
+    def confirm_read(self, observed: dict[str, object]) -> None:
+        """Reject a read whose object changed while the handler observed it."""
+        if not observed or self.read_version_ledger is None:
+            return
+        for expected in observed.values():
+            actual = read_versions_mod.observe_path(Path(expected.path))
+            if actual != expected:
+                raise read_versions_mod.ReadVersionConflict(expected, actual)
+
+    def guard_mutation(self, paths: list[Path] | tuple[Path, ...], *,
+                       compare: list[Path] | tuple[Path, ...] | None = None) -> None:
+        """Acquire task ownership, then compare observed versions immediately."""
+        if not self.conflict_protection:
+            return
+        targets = tuple(dict.fromkeys(Path(path) for path in paths))
+        compared = tuple(dict.fromkeys(Path(path) for path in
+                                       (compare if compare is not None else targets)))
+        if self.task_ownership is not None and targets:
+            self.task_ownership.claim(targets)
+        if self.read_version_ledger is None:
+            raise ToolError("conflict protection 已開啟，但讀取版本帳本不可用")
+        # Creating a new file must remain possible.  A previously failed read of
+        # an absent path already supplies the older sentinel; otherwise admission
+        # records the current object and the second observation below closes the
+        # harness-controlled check/act window as tightly as the handler permits.
+        for path in compared:
+            if self.read_version_ledger.get(path) is None:
+                self.read_version_ledger.observe(path)
+        self.read_version_ledger.assert_current(compared)
+
+    def refresh_mutation(self, paths: list[Path] | tuple[Path, ...]) -> None:
+        if self.conflict_protection and self.read_version_ledger is not None:
+            self.read_version_ledger.refresh(paths)
 
     def set_event_details(self, **details) -> None:
         self._event_details.update(details)
@@ -234,6 +303,25 @@ def _walk(root: Path, *, follow_symlinks: bool = False):
 
 # --------------------------------------------------------------- read_file
 
+def _provenance_store(ctx: ToolContext) -> provenance_mod.ProvenanceStore:
+    """Bind this turn's context to the workspace provenance store, lazily."""
+
+    if ctx.provenance is None:
+        ctx.provenance = provenance_mod.ProvenanceStore(ctx.workspace.root)
+    return ctx.provenance
+
+
+def _provenance_notice(ctx: ToolContext,
+                       store: provenance_mod.ProvenanceStore) -> str:
+    """降級只講一次，但一定要講——沉默的降級跟沒有邊界一樣危險（R-T10）。"""
+
+    if not store.degraded or ctx.provenance_notice_sent:
+        return ""
+    ctx.provenance_notice_sent = True
+    return (f"\n\n（提醒：{store.degraded}；"
+            "這一輪無法判斷檔案是不是從網路來的。）")
+
+
 def _do_read_file(ctx: ToolContext, args: dict) -> str:
     ws = ctx.workspace
     path = ws.resolve(_require(args, "path"), must_exist=True, must_be_file=True)
@@ -275,7 +363,22 @@ def _do_read_file(ctx: ToolContext, args: dict) -> str:
         if end < total:
             header += f"，後面還有 {total - end} 行未讀"
     header += "）"
-    return header + "\n" + "\n".join(rendered)
+
+    store = _provenance_store(ctx)
+    record = store.lookup(path)
+    notice = _provenance_notice(ctx, store)
+    body = "\n".join(rendered)
+    if record is None:
+        return header + "\n" + body + notice
+    # 這個檔案是從網路進來的：內容進邊界，metadata 留在邊界外（照
+    # read_webpage 的做法，邊界外只放核心自己驗證過的欄位）。
+    #
+    # 同時把來源記進事實紀錄，子代理的筆記才知道自己引用過外部資料。
+    # 只設 url、不設 source_id：completion 判定「已讀來源」要兩個都有
+    # （completion.py:384），所以 read_file 不會被誤算成讀過網頁。
+    ctx.set_event_details(url=record.url)
+    return (header + "\n" + provenance_mod.describe(record) + "\n\n"
+            + web_mod.delimit_untrusted_content(body) + notice)
 
 
 # --------------------------------------------------------------- write_file
@@ -285,6 +388,7 @@ def _do_write_file(ctx: ToolContext, args: dict) -> str:
     ws.require(NEED_WRITE, "寫入檔案")
     path = ws.resolve(_require(args, "path"), for_write=True)
     content = _arg(args, "content")
+    ctx.guard_mutation([path])
     existed = path.exists()
     original: str | None = None
     if existed:
@@ -297,12 +401,17 @@ def _do_write_file(ctx: ToolContext, args: dict) -> str:
                 f"請先用 read_file 讀過再決定要不要覆寫；"
                 f"若只是要改其中幾行，用 edit_file 更安全。")
         original = _read_text(path)
+    # This is deliberately adjacent to the first filesystem mutation.  Earlier
+    # reads may be arbitrarily old; mtime alone is not a sufficient stale-write
+    # guard (and cannot represent an observed-absent target).
+    ctx.guard_mutation([path])
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
     except OSError as exc:
         raise ToolError(f"寫入失敗：{exc}") from exc
     ctx.read_files[str(path)] = path.stat().st_mtime
+    ctx.refresh_mutation([path])
     ctx.set_event_details(path=str(path),
                           changed=not existed or original != content)
     line_count = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
@@ -323,6 +432,7 @@ def _do_edit_file(ctx: ToolContext, args: dict) -> str:
     if old == new:
         raise ToolError("old_text 與 new_text 相同，這個編輯沒有意義。")
 
+    ctx.guard_mutation([path])
     original = _read_text(path)
     count = original.count(old)
     if count == 0:
@@ -336,14 +446,73 @@ def _do_edit_file(ctx: ToolContext, args: dict) -> str:
             f"請多帶前後文讓它唯一，或設 replace_all=true 全部取代。")
 
     updated = original.replace(old, new) if replace_all else original.replace(old, new, 1)
+    ctx.guard_mutation([path])
     try:
         path.write_text(updated, encoding="utf-8")
     except OSError as exc:
         raise ToolError(f"寫入失敗：{exc}") from exc
     ctx.read_files[str(path)] = path.stat().st_mtime
+    ctx.refresh_mutation([path])
     ctx.set_event_details(path=str(path), changed=True)
     where = f"{count} 處" if replace_all else "1 處"
     return f"已修改 {ws.display(path)}（取代 {where}）。"
+
+
+# --------------------------------------------------------------- documents
+
+def _do_read_document(ctx: ToolContext, args: dict) -> str:
+    ws = ctx.workspace
+    path = ws.resolve(_require(args, "path"), must_exist=True, must_be_file=True)
+    selector = _arg(args, "selector").strip()
+    max_items = _as_int(args, "max_items", 300, 1, documents_mod.MAX_ITEMS)
+    try:
+        result = documents_mod.inspect_document(
+            path, selector=selector, max_items=max_items)
+    except documents_mod.DocumentError as exc:
+        raise ToolError(f"文件讀取失敗：{exc}") from exc
+    try:
+        ctx.read_files[str(path)] = path.stat().st_mtime
+    except OSError as exc:
+        raise ToolError(f"文件在讀取後消失：{exc}") from exc
+    ctx.set_event_details(path=str(path))
+    return (f"{ws.display(path)} 的結構化內容：\n"
+            + json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def _do_edit_document(ctx: ToolContext, args: dict) -> str:
+    ws = ctx.workspace
+    ws.require(NEED_WRITE, "修改 Office 文件")
+    source = ws.resolve(_require(args, "path"), must_exist=True, must_be_file=True)
+    destination = ws.resolve(_require(args, "output_path"), for_write=True)
+    ctx.guard_mutation([destination], compare=[source, destination])
+    if str(source) not in ctx.read_files:
+        raise ToolError(
+            f"{ws.display(source)} 尚未在這回合用 read_document 檢查過；"
+            "先讀取結構再修改，避免覆寫錯誤內容。")
+    try:
+        if source.stat().st_mtime != ctx.read_files[str(source)]:
+            raise ToolError("來源文件在讀取後已被其他程式修改；請重新 read_document。")
+    except OSError as exc:
+        raise ToolError(f"無法重新確認來源文件：{exc}") from exc
+    if destination.exists():
+        raise ToolError(f"{ws.display(destination)} 已存在；edit_document 不會覆寫檔案。")
+    # The destination is the owned mutation target; both source and destination
+    # are version-compared so a source replacement or absent-then-created output
+    # cannot slip through after read_document.
+    ctx.guard_mutation([destination], compare=[source, destination])
+    try:
+        operations = documents_mod.parse_operations(_require(args, "operations"))
+        report = documents_mod.edit_document(source, destination, operations)
+    except documents_mod.DocumentError as exc:
+        raise ToolError(f"文件修改失敗：{exc}") from exc
+    try:
+        ctx.read_files[str(destination)] = destination.stat().st_mtime
+    except OSError as exc:
+        raise ToolError(f"文件寫入後無法驗證：{exc}") from exc
+    ctx.refresh_mutation([source, destination])
+    ctx.set_event_details(path=str(destination), artifact=str(destination), changed=True)
+    return (f"已建立 {ws.display(destination)}；來源 {ws.display(source)} 未變更。\n"
+            + json.dumps(report, ensure_ascii=False, indent=2))
 
 
 # --------------------------------------------------------------- list_dir
@@ -489,12 +658,44 @@ def _do_search_text(ctx: ToolContext, args: dict) -> str:
 
 # --------------------------------------------------------------- run_bash
 
+def _require_full_access_confirmation(ctx: ToolContext, command: str) -> None:
+    """full-access 的第一次執行要問過人。
+
+    R-T6 已經誠實寫明：指令攔截是軟邊界，黑名單擋得住手滑、擋不住蓄意繞過，
+    所以 `full-access` 等於把 shell 交給模型。原本那是一個開關——切下去之後
+    整段對話都是敞開的。這裡把它改成「一個回合問一次」：使用者看得到實際要跑
+    的指令，而授權不會累積到下一個回合。
+
+    問不到人時**擋下來**（fail closed）。沒有人在環的 full-access 就只是
+    「模型可以在這台機器上跑任何東西」，那個組合不該預設成立。
+    """
+
+    if ctx.workspace.level < PERMISSION_LEVELS["full-access"]:
+        return                      # workspace-write 有硬路徑邊界，維持原樣
+    if not ctx.full_access_confirm or ctx.full_access_approved:
+        return
+    if ctx.ask is None:
+        raise ToolError(
+            "full-access 要先問過使用者才能執行指令，但這個回合問不到人。"
+            "請改用 workspace-write，或在 TUI／Web 介面裡執行。")
+    answer = ctx.ask(
+        "要用 full-access（沒有路徑邊界）執行這個指令嗎？\n\n"
+        + limits.clip(command, 800),
+        "允許這個回合|不要")
+    if "允許" not in str(answer):
+        raise ToolError(
+            "使用者沒有同意執行這個指令。請換一個做法，"
+            "或說明為什麼非它不可、需要什麼授權。")
+    ctx.full_access_approved = True
+
+
 def _do_run_bash(ctx: ToolContext, args: dict) -> str:
     ws = ctx.workspace
     ws.require(NEED_EXEC, "執行指令")
     command = _require(args, "command")
     ctx.set_event_details(command=command, returncode=None, timed_out=False)
     ws.check_command(command)
+    _require_full_access_confirmation(ctx, command)
     timeout = _as_int(args, "timeout", ctx.bash_timeout, 1, limits.BASH_MAX_TIMEOUT)
 
     env = dict(os.environ)
@@ -648,11 +849,15 @@ def _do_apply_patch(ctx: ToolContext, args: dict) -> str:
     if not patch.endswith("\n"):
         patch += "\n"
     targets = _patch_targets(ctx, patch)
+    ctx.guard_mutation(targets)
     before = {path: path.read_bytes() if path.is_file() else None for path in targets}
     checked = _git_apply(ctx, patch, check=True)
     if checked.returncode:
         detail = (checked.stderr or checked.stdout or "git apply --check 失敗").strip()
         raise ToolError("patch 預檢失敗，沒有修改任何檔案：\n" + limits.clip(detail, 4000))
+    # git apply --check can take observable time.  Recompare immediately before
+    # the single mutating apply, while the task ownership lease remains held.
+    ctx.guard_mutation(targets)
     applied = _git_apply(ctx, patch, check=False)
     if applied.returncode:
         detail = (applied.stderr or applied.stdout or "git apply 失敗").strip()
@@ -666,6 +871,7 @@ def _do_apply_patch(ctx: ToolContext, args: dict) -> str:
             ctx.read_files[str(path)] = path.stat().st_mtime
     if not changed:
         raise ToolError("patch 指令成功但檔案內容沒有改變。")
+    ctx.refresh_mutation(targets)
     ctx.set_event_details(path=str(changed[0]), changed=True)
     shown = "、".join(ctx.workspace.display(path) for path in changed)
     return f"已原子套用 patch，修改 {len(changed)} 個檔案：{shown}"
@@ -1248,11 +1454,23 @@ def _do_merge_worker_patches(ctx: ToolContext, args: dict) -> str:
     bundle = ctx.worker_bundles.pop(bundle_id, marker)
     if bundle is marker:
         raise ToolError("worker bundle 不存在、已使用，或不屬於這個 parent 回合")
+    changed_paths: list[Path] = []
+    for result in getattr(bundle, "results", ()):
+        for raw in getattr(result, "changed_paths", ()):
+            target = ctx.workspace.resolve(str(raw), for_write=True)
+            if target not in changed_paths:
+                changed_paths.append(target)
+    if ctx.conflict_protection and not changed_paths:
+        raise ToolError("worker bundle 沒有可驗證的 changed_paths，不會發布")
+    if changed_paths:
+        ctx.guard_mutation(changed_paths)
     summary = ctx.worker_merger(bundle)
     # The callback contract is strict: returning means the combined patch has
     # already passed preflight and was atomically published to the parent tree.
     # Any failure must raise, in which case execute() records ok=False and never
     # observes these mutation details.
+    if changed_paths:
+        ctx.refresh_mutation(changed_paths)
     ctx.set_event_details(path=str(ctx.workspace.root), changed=True)
     return (str(summary or "worker patches 已原子合併到 parent 工作樹。")
             + "\nworker 內部測試只是參考；現在必須由 parent 另行執行 "
@@ -1536,9 +1754,17 @@ def _do_download_file(ctx: ToolContext, args: dict) -> str:
                           content_type=response.content_type,
                           byte_count=response.byte_count,
                           sha256=response.sha256)
+    # 邊界要跟著資料走：記下這個路徑是從哪個 URL 來的，之後 read_file 讀到它
+    # 才知道要把內容當成外部資料。記不起來是降級，不是失敗——檔案已經好好地
+    # 落地了，不能因為記錄寫不進去就把成功的下載說成失敗。
+    store = _provenance_store(ctx)
+    record = store.record(path, url=url, tool="download_file")
+    trace = ("" if record is not None else
+             f"\n注意：這個檔案的來源沒記起來（{store.degraded}），"
+             "之後讀它不會自動標示成外部資料。")
     return (f"已下載 {ctx.workspace.display(path)}（{response.byte_count} bytes；"
             f"Content-Type={response.content_type or '未提供'}；"
-            f"SHA-256={response.sha256}）。檔案未解壓、未執行。")
+            f"SHA-256={response.sha256}）。檔案未解壓、未執行。" + trace)
 
 
 TOOL_SPECS: tuple[ToolSpec, ...] = (
@@ -1563,6 +1789,28 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         },
         need=NEED_READ, handler=_do_read_file,
         summary=lambda a: f"read_file {_short(a.get('path', ''))}",
+    ),
+    ToolSpec(
+        name="read_document",
+        description=(
+            "結構化讀取 PDF、DOCX、XLSX 或 PPTX。PDF 回傳 metadata 與指定頁文字；"
+            "DOCX 回傳段落/表格；XLSX 回傳 sheet/cell/formula；PPTX 回傳 slide 段落。"
+            "selector 可填 PDF/PPTX 的 2-8，或 XLSX sheet 名（多個用逗號分隔）。"
+            "要修改 Office 文件前必須先用這個工具讀過來源。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "PDF/DOCX/XLSX/PPTX 路徑"},
+                "selector": {"type": "string",
+                             "description": "頁/slide 範圍或 sheet 名，選填"},
+                "max_items": {"type": "string",
+                              "description": "最多回傳幾個結構項目，選填，預設 300"},
+            },
+            "required": ["path"],
+        },
+        need=NEED_READ, handler=_do_read_document,
+        summary=lambda a: f"read_document {_short(a.get('path', ''))}",
     ),
     ToolSpec(
         name="write_file",
@@ -1602,6 +1850,30 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
         },
         need=NEED_WRITE, handler=_do_edit_file,
         summary=lambda a: f"edit_file {_short(a.get('path', ''))}",
+    ),
+    ToolSpec(
+        name="edit_document",
+        description=(
+            "把已用 read_document 讀過的 DOCX/XLSX/PPTX 修改後另存新檔，絕不覆寫來源。"
+            "DOCX/PPTX operations 是 JSON replacements 陣列，例如 "
+            "[{\"old\":\"舊字\",\"new\":\"新字\"}]；XLSX 是 cell 陣列，例如 "
+            "[{\"sheet\":\"Sheet1\",\"cell\":\"B2\",\"value\":42}]，"
+            "也可用 formula。PDF 修改不支援。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "已讀過的來源 Office 文件"},
+                "output_path": {"type": "string",
+                                "description": "不存在的新輸出路徑；副檔名須相同"},
+                "operations": {"type": "string",
+                               "description": "格式化操作的 JSON 陣列字串"},
+            },
+            "required": ["path", "output_path", "operations"],
+        },
+        need=NEED_WRITE, handler=_do_edit_document,
+        summary=lambda a: (f"edit_document {_short(a.get('path', ''))} → "
+                           f"{_short(a.get('output_path', ''))}"),
     ),
     ToolSpec(
         name="list_dir",
@@ -2035,6 +2307,8 @@ _CODING = {"write_file", "edit_file", "apply_patch", "run_tests", "run_bash",
 _IMAGE = {"generate_image", "todo"}
 _WEB_READ = {"web_search", "read_webpage", "ask_user", "todo"}
 _WEB_DOWNLOAD = {"download_file", "ask_user", "todo"}
+_DOCUMENT_READ = {"read_document", "ask_user", "todo"}
+_DOCUMENT_WRITE = _DOCUMENT_READ | {"edit_document"}
 
 _IMAGE_WORDS = re.compile(
     r"(?:生圖|生成圖|畫(?:一|張|個)|改圖|修圖|編輯圖片|重繪|圖片|照片|海報|"
@@ -2043,8 +2317,14 @@ _IMAGE_ACTION = re.compile(
     r"(?:請|幫我|直接|把|將|想要|要).{0,30}(?:生|生成|畫|修改|編輯|改成|換成|"
     r"移除|加上)|(?:generate|draw|retouch)\b|(?<!image )(?<!image-)edit\b",
     re.IGNORECASE)
+_DOCUMENT_WORDS = re.compile(
+    r"(?:PDF|DOCX|XLSX|PPTX|Word|Excel|PowerPoint|試算表|簡報|文件|工作簿|投影片)",
+    re.IGNORECASE)
+_DOCUMENT_EDIT = re.compile(
+    r"(?:修改|編輯|更新|取代|替換|改成|寫入|填入|另存|輸出|edit|modify|replace|"
+    r"update|write|save)", re.IGNORECASE)
 _CODE_WORDS = re.compile(
-    r"(?:程式|代碼|原始碼|功能|code|bug|函式|類別|模組|repo|repository|專案|測試|"
+    r"(?:程式|代碼|原始碼|功能|code|bug|函式|類別|模組|repo\b|repository|專案|測試|"
     r"pytest|unittest|git\b|\.py\b|\.js\b|\.ts\b|\.go\b|\.rs\b|\.swift\b|"
     r"\.md\b|\.json\b|\.ya?ml\b|\.toml\b|\.sh\b|\.html?\b|\.css\b|"
     r"\.rb\b|\.php\b|\.java\b|\.kt\b|\.c(?:pp)?\b|\.h\b|\.cs\b|\.sql\b)",
@@ -2168,6 +2448,8 @@ def select_tools_for_task(specs: list[ToolSpec], text: str, *,
     if has_images and re.search(r"(?:改成|換成|修改|編輯|重繪|移除|加上|保留)", body):
         image_intent = True
     code_intent = bool(_CODE_WORDS.search(body) and _CODE_ACTION.search(body))
+    document_intent = bool(_DOCUMENT_WORDS.search(body))
+    document_edit = bool(document_intent and _DOCUMENT_EDIT.search(body))
     read_intent = bool((_CODE_WORDS.search(body) or _PROJECT_HINT.search(body))
                        and _READ_ACTION.search(body))
     web_research, web_download = web_intents_for_task(body)
@@ -2182,7 +2464,11 @@ def select_tools_for_task(specs: list[ToolSpec], text: str, *,
     if web_download:
         wanted_web |= _WEB_DOWNLOAD
 
-    # 同時像 code 與 image（例如「修正圖片處理程式」）時不能冒險砍工具。
+    # 同時像 code、document、image 時不能冒險砍工具。
+    if document_intent and not image_intent and not code_intent and not web_intent:
+        wanted = _DOCUMENT_WRITE if document_edit else _DOCUMENT_READ
+        return ("document-write" if document_edit else "document-read",
+                [spec for spec in specs if spec.name in wanted])
     if image_intent and not code_intent and not web_intent:
         wanted = _IMAGE | ({"read_file"} if not has_images else set())
         return "image", [spec for spec in specs if spec.name in wanted]
@@ -2214,9 +2500,90 @@ def openai_schema(specs: list[ToolSpec]) -> list[dict]:
     """轉成 OpenAI /v1/chat/completions 的 tools 欄位格式。"""
     return [{"type": "function",
              "function": {"name": spec.name,
-                          "description": spec.description,
+                          "description": _guided_description(spec),
                           "parameters": spec.parameters}}
             for spec in specs]
+
+
+def _example_arguments(parameters: dict) -> dict:
+    properties = parameters.get("properties") if isinstance(parameters, dict) else {}
+    required = parameters.get("required") if isinstance(parameters, dict) else []
+    if not isinstance(properties, dict):
+        return {}
+    names = list(required or []) or list(properties)[:1]
+    example = {}
+    for name in names[:6]:
+        schema = properties.get(name) or {}
+        if schema.get("enum"):
+            value = schema["enum"][0]
+        elif schema.get("type") in ("integer", "number"):
+            value = schema.get("minimum", 1)
+        elif schema.get("type") == "boolean":
+            value = True
+        elif schema.get("type") == "array":
+            value = []
+        elif schema.get("type") == "object":
+            value = {}
+        else:
+            value = f"<{name}>"
+        example[str(name)] = value
+    return example
+
+
+def _guided_description(spec: ToolSpec) -> str:
+    need = {NEED_READ: "read permission", NEED_WRITE: "workspace write permission",
+            NEED_EXEC: "workspace execution permission"}.get(
+                spec.need, f"permission level {spec.need}")
+    if spec.requires_web:
+        need += " plus qwen_web_access"
+    example = json.dumps(_example_arguments(spec.parameters), ensure_ascii=False,
+                         sort_keys=True)
+    return (
+        f"{spec.description.rstrip()}\n\n"
+        f"Use guidance: call this only when its documented effect is required. "
+        f"Boundary: requires {need}; the Harness still enforces path, allowlist, "
+        f"network, and runtime policy. Failure semantics: an error result means the "
+        f"effect did not occur and must not be reported as success. "
+        f"Example arguments: {example}"
+    )
+
+
+def lint_tool_schemas(specs: list[ToolSpec]) -> list[str]:
+    """Return stable quality errors for schemas exposed to a model."""
+
+    errors = []
+    names = set()
+    for spec in specs:
+        if spec.name in names:
+            errors.append(f"{spec.name}: duplicate tool name")
+        names.add(spec.name)
+        rendered = _guided_description(spec)
+        for marker in ("Use guidance:", "Boundary:", "Failure semantics:",
+                       "Example arguments:"):
+            if marker not in rendered:
+                errors.append(f"{spec.name}: missing {marker}")
+        params = spec.parameters
+        if not isinstance(params, dict) or params.get("type") != "object":
+            errors.append(f"{spec.name}: parameters must be an object schema")
+        elif not isinstance(params.get("properties", {}), dict):
+            errors.append(f"{spec.name}: properties must be an object")
+    return errors
+
+
+_VERSIONED_READ_TOOLS = frozenset({
+    "read_file", "read_document", "list_dir", "glob_files", "search_text",
+})
+
+
+def _versioned_read_paths(ctx: ToolContext, name: str, args: dict) -> list[Path]:
+    """Resolve only local read subjects through the existing sandbox boundary."""
+    if not ctx.conflict_protection or name not in _VERSIONED_READ_TOOLS:
+        return []
+    if name in {"read_file", "read_document"}:
+        raw = _require(args, "path")
+    else:
+        raw = _arg(args, "path", ".") or "."
+    return [ctx.workspace.resolve(raw)]
 
 
 def execute(ctx: ToolContext, name: str, args: dict) -> tuple[str, bool]:
@@ -2234,10 +2601,11 @@ def execute(ctx: ToolContext, name: str, args: dict) -> tuple[str, bool]:
         usable = "、".join(sorted(ctx.allowed_tools)) or "（無）"
         return (f"錯誤：{name} 不在這個執行上下文的硬性 allowlist 內。"
                 f"可用工具只有：{usable}。", True)
-    spec = TOOLS.get(name) or PARENT_TOOLS.get(name)
+    spec = ctx.dynamic_tools.get(name) or TOOLS.get(name) or PARENT_TOOLS.get(name)
     if spec is None:
         ctx.record_event(name, False)
-        usable = "、".join(sorted(set(TOOLS) | set(PARENT_TOOLS)))
+        usable = "、".join(sorted(set(TOOLS) | set(PARENT_TOOLS)
+                                  | set(ctx.dynamic_tools)))
         return (f"錯誤：沒有名為 {name} 的工具。可用的工具是：{usable}。", True)
     if not ctx.workspace.allows(spec.need):
         ctx.record_event(name, False)
@@ -2252,7 +2620,11 @@ def execute(ctx: ToolContext, name: str, args: dict) -> tuple[str, bool]:
         return (f"錯誤：{name} 的參數必須是物件，收到 {type(args).__name__}。", True)
     try:
         ctx.take_event_details()  # 清掉任何前一個 handler 沒消耗完的暫存資料
+        # Record absence as well as content/type.  Keeping the pre-read value on
+        # handler failure lets a later create detect absent-then-created races.
+        observed = ctx.observe_read(_versioned_read_paths(ctx, name, args))
         output = limits.clip(spec.handler(ctx, args), ctx.result_max_chars)
+        ctx.confirm_read(observed)
         details = ctx.take_event_details()
         event_ok = not bool(details.get("timed_out"))
         if name in ("run_bash", "run_tests") \
@@ -2263,6 +2635,10 @@ def execute(ctx: ToolContext, name: str, args: dict) -> tuple[str, bool]:
         # 工具本身壞掉。完成驗證器則會從結構化 returncode 判斷測試沒通過。
         return (output, False)
     except ToolError as exc:
+        details = ctx.take_event_details()
+        ctx.record_event(name, False, **details)
+        return (f"錯誤：{exc}", True)
+    except TrajectoryError as exc:
         details = ctx.take_event_details()
         ctx.record_event(name, False, **details)
         return (f"錯誤：{exc}", True)

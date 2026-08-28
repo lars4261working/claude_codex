@@ -71,6 +71,68 @@ def to_vlm_sampling(sampling: dict) -> dict:
     return out
 
 
+def chat_to_responses_input(messages: list[dict]) -> list[dict]:
+    """Convert Chat Completions history to equivalent Responses input items.
+
+    The MLX-VLM input-token endpoint accepts Responses input, while the agent
+    loop uses Chat Completions messages. Tool calls/results must be expanded to
+    their Responses item forms or a multi-step request would be under-counted.
+    """
+    items: list[dict] = []
+    for raw in messages or []:
+        if not isinstance(raw, dict):
+            continue
+        role = str(raw.get("role") or "user")
+        content = raw.get("content")
+        if role == "tool":
+            items.append({
+                "type": "function_call_output",
+                "call_id": str(raw.get("tool_call_id") or ""),
+                "output": content_text(content),
+            })
+            continue
+
+        if content_text(content) or isinstance(content, list):
+            converted = content
+            if isinstance(content, list):
+                converted = []
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    kind = part.get("type")
+                    if kind in ("text", "input_text", "output_text"):
+                        converted.append({
+                            "type": "output_text" if role == "assistant"
+                            else "input_text",
+                            "text": str(part.get("text") or ""),
+                        })
+                    elif kind in ("image_url", "input_image"):
+                        value = part.get("image_url")
+                        if isinstance(value, dict):
+                            value = value.get("url")
+                        converted.append({"type": "input_image",
+                                          "image_url": value})
+            items.append({"type": "message", "role": role,
+                          "content": converted})
+
+        for call in raw.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            function = call.get("function") or {}
+            if not isinstance(function, dict) or not function.get("name"):
+                continue
+            arguments = function.get("arguments") or "{}"
+            if not isinstance(arguments, str):
+                arguments = json.dumps(arguments, ensure_ascii=False)
+            items.append({
+                "type": "function_call",
+                "call_id": str(call.get("id") or uuid.uuid4().hex[:12]),
+                "name": str(function["name"]),
+                "arguments": arguments,
+            })
+    return items
+
+
 @dataclass
 class ToolCall:
     id: str
@@ -196,13 +258,17 @@ def _normalise_native_call(raw: dict) -> ToolCall | None:
 # ------------------------------------------------------------ 客戶端
 
 class MlxClient:
-    """對 mlx_lm server 的 /v1/chat/completions 做串流呼叫。執行緒安全的 close()。"""
+    """對 MLX 的 OpenAI 相容 server 做串流呼叫。執行緒安全的 close()。"""
 
     def __init__(self, base_url: str, timeout: float = 600.0,
-                 flavor: str = "mlx_lm", model: str = "default_model"):
+                 flavor: str = "mlx_lm", model: str = "default_model",
+                 idle_timeout: float | None = None):
         self.host, self.port, self.prefix = parse_endpoint(base_url)
         self.timeout = timeout
-        # 兩個推論後端的 OpenAI 端點幾乎一樣，差在思考開關放哪裡（見 to_vlm_sampling）
+        self.idle_timeout = (max(1.0, float(idle_timeout))
+                             if idle_timeout is not None else float(timeout))
+        # 兩個推論後端的 OpenAI 端點幾乎一樣，差在思考開關放哪裡
+        # （見 to_vlm_sampling）。
         self.flavor = flavor if flavor in ("mlx_lm", "mlx_vlm") else "mlx_lm"
         # 請求裡的 model 欄位兩邊意思不同，見 stream() 的說明
         self.model = model or "default_model"
@@ -254,8 +320,8 @@ class MlxClient:
             payload["tools"] = tools
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
-        connection = http.client.HTTPConnection(self.host, self.port,
-                                                timeout=self.timeout)
+        connection = http.client.HTTPConnection(
+            self.host, self.port, timeout=min(self.timeout, self.idle_timeout))
         with self._lock:
             if self._closed:
                 raise ClientError("已由使用者停止")
@@ -372,3 +438,64 @@ class MlxClient:
         # mlx 說有 tool call、卻一個都沒送出來 → 是它解析失敗丟掉了
         result.dropped_tool_calls = (result.finish_reason == "tool_calls")
         return result
+
+    def count_input_tokens(self, messages: list[dict], *,
+                           tools: list[dict] | None = None,
+                           sampling: dict | None = None) -> int:
+        """Ask MLX-VLM to count the fully preprocessed request, including images."""
+        if self.flavor != "mlx_vlm":
+            raise ClientError("目前只有 mlx_vlm 支援完整 input token 預檢")
+        if self.closed:
+            raise ClientError("已由使用者停止")
+        translated = to_vlm_sampling(sampling or {})
+        payload = {
+            "model": self.model,
+            "input": chat_to_responses_input(messages),
+        }
+        for key in ("enable_thinking", "reasoning_effort", "thinking_budget",
+                    "thinking_start_token", "thinking_end_token", "tool_choice"):
+            if key in translated:
+                payload[key] = translated[key]
+        if tools:
+            payload["tools"] = tools
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        connection = http.client.HTTPConnection(
+            self.host, self.port, timeout=min(self.timeout, self.idle_timeout))
+        with self._lock:
+            if self._closed:
+                raise ClientError("已由使用者停止")
+            self._connection = connection
+        try:
+            connection.request(
+                "POST", f"{self.prefix}/v1/responses/input_tokens", body=body,
+                headers={"Content-Type": "application/json",
+                         "Content-Length": str(len(body))})
+            response = connection.getresponse()
+            with self._lock:
+                self._response = response
+            raw = response.read(1_048_577)
+            if response.status != 200:
+                detail = raw.decode("utf-8", errors="replace")
+                raise ClientError(f"input token 預檢 HTTP {response.status}：{detail[:500]}")
+            if len(raw) > 1_048_576:
+                raise ClientError("input token 預檢回覆超過 1MB")
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+                count = int(parsed.get("input_tokens"))
+            except (AttributeError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                raise ClientError("input token 預檢回覆格式錯誤") from exc
+            if count < 0:
+                raise ClientError("input token 預檢回傳負數")
+            return count
+        except (OSError, http.client.HTTPException, TimeoutError) as exc:
+            if self.closed:
+                raise ClientError("已由使用者停止") from exc
+            raise ClientError(f"input token 預檢失敗：{exc}") from exc
+        finally:
+            try:
+                connection.close()
+            except OSError:
+                pass
+            with self._lock:
+                self._response = None
+                self._connection = None

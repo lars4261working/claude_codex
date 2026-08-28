@@ -34,12 +34,50 @@ def char_width(ch: str) -> int:
     return 1
 
 
+def _text(value) -> str:
+    """Tolerate legacy/non-string trace values without crashing curses."""
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value[:65_536].decode("utf-8", "replace") \
+            + ("…（bytes 截斷）" if len(value) > 65_536 else "")
+    try:
+        return str(value)
+    except Exception:  # pragma: no cover - hostile legacy object's __str__
+        return f"<{type(value).__name__}>"
+
+
 def display_width(s: str) -> int:
-    return sum(char_width(c) for c in s)
+    return sum(char_width(c) for c in _text(s))
+
+
+def _bounded_prefix(text: str, width: int) -> tuple[str, bool]:
+    """回傳塞得進 ``width`` 的前綴，以及是否還有內容被省略。
+
+    收合列只需要知道螢幕上放得下的那一小段，不能為了判斷是否超寬而掃過
+    整則工具輸出。字元數上限也防止大量零寬字元讓這個判斷退化成全字串掃描。
+    """
+    text = _text(text)
+    width = max(0, width)
+    char_limit = max(64, width * 4 + 1)
+    out: list[str] = []
+    used = 0
+    for index, ch in enumerate(text):
+        if index >= char_limit:
+            return "".join(out), True
+        ch_width = char_width(ch)
+        if used + ch_width > width:
+            return "".join(out), True
+        out.append(ch)
+        used += ch_width
+    return text, False
 
 
 def wrap_text(text: str, width: int) -> list[str]:
     """依顯示寬度換行，保留原有換行；寬字元不會被切半。"""
+    text = _text(text)
     if width < 1:
         width = 1
     lines: list[str] = []
@@ -87,6 +125,7 @@ def _activity_line(text: str) -> tuple[str, str]:
     思考（💭 開頭）本身就有記號了，再加一個 ⚙ 會變成「⚙ 💭 …」很醜，
     而且思考跟工具是兩種不同的東西，視覺上該分得開。
     """
+    text = _text(text)
     if text.startswith("💭"):
         return text, "hint"
     return f"⚙ {text}", "meta"
@@ -101,18 +140,53 @@ def _tidy(text: str) -> str:
     它常在工具呼叫前後多打好幾個換行，畫面上就是一大片空白，
     看起來像壞掉（實際回報：「還可以看到不開看的地方」）。
     """
-    return _BLANK_RUN.sub("\n\n", text.strip())
+    return _BLANK_RUN.sub("\n\n", _text(text).strip())
 
 
 def _is_thinking(value: str) -> bool:
-    return value.startswith("💭")
+    return _text(value).startswith("💭")
 
 
 # 點擊目標的命名空間：思考區塊用 `ts#序號`，圖片用這個前綴加相對路徑。
 IMAGE_HIT_PREFIX = "img:"
+WINDOW_HIT_PREFIX = "window:"
 # 長活動（例如 run_bash 的整段 heredoc）收合成一行時，尾巴要講怎麼看全文
 _MORE_CLICK = "…（點一下展開）"
 _MORE_PLAIN = "…"
+_EXPANDED_WINDOW_LINES = 200
+_EXPANDED_WINDOW_CHARS = 32_768
+
+
+def wrap_text_window(text: str, width: int, *, start: int = 0,
+                     max_lines: int = _EXPANDED_WINDOW_LINES,
+                     max_chars: int = _EXPANDED_WINDOW_CHARS) \
+        -> tuple[list[str], int, bool]:
+    """Wrap one bounded character window and return (lines, next, has_more)."""
+    value = _text(text)
+    width = max(1, int(width))
+    index = max(0, min(int(start), len(value)))
+    hard_end = min(len(value), index + max(1, int(max_chars)))
+    lines: list[str] = []
+    current: list[str] = []
+    current_width = 0
+    while index < hard_end and len(lines) < max(1, int(max_lines)):
+        char = value[index]
+        if char == "\n":
+            lines.append("".join(current))
+            current, current_width = [], 0
+            index += 1
+            continue
+        width_of_char = char_width(char)
+        if current and current_width + width_of_char > width:
+            lines.append("".join(current))
+            current, current_width = [], 0
+            continue
+        current.append(char)
+        current_width += width_of_char
+        index += 1
+    if current and len(lines) < max(1, int(max_lines)):
+        lines.append("".join(current))
+    return lines, index, index < len(value)
 
 
 def image_line(rel: str, clickable: bool) -> str:
@@ -122,7 +196,7 @@ def image_line(rel: str, clickable: bool) -> str:
     怎麼打開它（實際回報：「他圖片放在哪裡 我要怎麼看」）。
     """
     how = "點一下開啟" if clickable else "Ctrl+O 開最新一張"
-    return f"🖼 圖片：{rel}（{how}）"
+    return f"🖼 圖片：{_text(rel)}（{how}）"
 
 
 def preview_line(rel: str, step, total, clickable: bool) -> str:
@@ -151,7 +225,8 @@ def thinking_key(msg: dict, ordinal: int) -> str:
 
 def _render_body(add, msg: dict, expand_thinking: bool = False,
                  live: bool = False, expanded=frozenset(),
-                 clickable: bool = False) -> None:
+                 clickable: bool = False,
+                 activity_windows: dict | None = None) -> None:
     """畫一則 AI 回覆的內容。
 
     有 parts（時間序）就照順序交錯畫——思考、工具、說明本來就是交替發生的，
@@ -168,6 +243,8 @@ def _render_body(add, msg: dict, expand_thinking: bool = False,
     ordinal = 0
     act_ordinal = 0
 
+    windows = activity_windows if isinstance(activity_windows, dict) else {}
+
     def draw_act(value: str) -> None:
         """一則活動。太長就收合成一行，點一下看全文（R-U20b）。
 
@@ -175,10 +252,13 @@ def _render_body(add, msg: dict, expand_thinking: bool = False,
         跟思考同一個取捨，所以用同一套機制。
         """
         nonlocal act_ordinal
-        line, style = _activity_line(value)
+        line, style = _activity_line(_text(value))
         key = activity_key(msg, act_ordinal)
         act_ordinal += 1
-        add(line, style, indent="  ", hit=key, collapse=key not in expanded)
+        open_ = key in expanded
+        add(line, style, indent="  ", hit=key, collapse=not open_,
+            window_key=key if open_ else None,
+            window_start=windows.get(key, 0))
 
     def draw_block(block: list[str]) -> None:
         nonlocal ordinal
@@ -189,16 +269,24 @@ def _render_body(add, msg: dict, expand_thinking: bool = False,
                          clickable=clickable)
 
     parts = msg.get("parts")
-    if parts:
+    if isinstance(parts, list) and parts:
         index = 0
         while index < len(parts):
             part = parts[index]
-            kind, value = part.get("t"), part.get("v", "")
+            if not isinstance(part, dict):
+                draw_act(part)
+                index += 1
+                continue
+            kind, value = part.get("t"), _text(part.get("v", ""))
             if kind == "act" and _is_thinking(value):
                 block = []
-                while (index < len(parts) and parts[index].get("t") == "act"
-                       and _is_thinking(parts[index].get("v", ""))):
-                    block.append(parts[index]["v"])
+                while index < len(parts):
+                    candidate = parts[index]
+                    if not isinstance(candidate, dict) \
+                            or candidate.get("t") != "act" \
+                            or not _is_thinking(candidate.get("v", "")):
+                        break
+                    block.append(_text(candidate.get("v", "")))
                     index += 1
                 draw_block(block)
                 continue
@@ -211,16 +299,19 @@ def _render_body(add, msg: dict, expand_thinking: bool = False,
                 add(_tidy(value), "text", indent="  ")
             index += 1
         return
-    thinking = [a for a in msg.get("activities", []) if _is_thinking(a)]
+    activities = (msg.get("activities")
+                  if isinstance(msg.get("activities"), list) else [])
+    thinking = [_text(a) for a in activities if _is_thinking(a)]
     if thinking:
         draw_block(thinking)
-    for act in msg.get("activities", []):
+    for act in activities:
         if _is_thinking(act):
             continue
-        draw_act(act)
+        draw_act(_text(act))
     if (msg.get("text") or "").strip():
         add(_tidy(msg["text"]), "text", indent="  ")
-    for rel in msg.get("images", []):
+    for rel in (msg.get("images") or []):
+        rel = _text(rel)
         add(image_line(rel, clickable), "img", indent="  ",
             hit=IMAGE_HIT_PREFIX + rel)
 
@@ -283,20 +374,42 @@ def build_lines_with_hits(
     clickable = bool(snapshot.get("mouse"))
 
     def add(text: str, style: str, indent: str = "", hit: str | None = None,
-            collapse: bool = False):
+            collapse: bool = False, window_key: str | None = None,
+            window_start=0):
+        text = _text(text)
         avail = max(1, width - len(indent))
         if collapse:
-            if display_width(text) > avail:
+            _, clipped = _bounded_prefix(text, avail)
+            if clipped:
                 tail = _MORE_CLICK if clickable else _MORE_PLAIN
-                body, _ = col_slice(text, 0,
-                                    max(1, avail - display_width(tail)))
-                # col_slice 不切半個寬字元，所以可能多出一欄——多的話再削回來，
-                # 不然「收合成一行」會變成兩行，而且 `…` 孤零零掉在第二行
-                while body and display_width(body) + display_width(tail) > avail:
-                    body = body[:-1]
-                text = body + tail
+                visible_tail, tail_clipped = _bounded_prefix(tail, avail)
+                if tail_clipped:
+                    # 終端窄到連完整提示都放不下時，至少保持單行。
+                    text = visible_tail
+                else:
+                    body, _ = _bounded_prefix(
+                        text, avail - display_width(visible_tail))
+                    text = body + visible_tail
             else:
                 hit = None      # 沒有東西可展開，就不要讓它看起來可點
+        if window_key is not None:
+            try:
+                start = max(0, int(window_start or 0))
+            except (TypeError, ValueError):
+                start = 0
+            wrapped, next_offset, more = wrap_text_window(
+                text, avail, start=start)
+            if start:
+                previous = max(0, start - _EXPANDED_WINDOW_CHARS)
+                out.append((indent + f"… 上一頁（offset {previous}）", "hint"))
+                hits.append(f"{WINDOW_HIT_PREFIX}{previous}:{window_key}")
+            for ln in wrapped:
+                out.append((indent + ln, style))
+                hits.append(hit)
+            if more:
+                out.append((indent + f"… 下一頁（offset {next_offset}）", "hint"))
+                hits.append(f"{WINDOW_HIT_PREFIX}{next_offset}:{window_key}")
+            return
         for ln in wrap_text(text, avail):
             out.append((indent + ln, style))
             hits.append(hit)
@@ -314,8 +427,25 @@ def build_lines_with_hits(
             b = msg.get("backend", "claude")
             head = f"{_backend_label(b)}" + (f"·{msg['model']}" if msg.get("model") else "")
             add(head + "：", b)
+            semantic = msg.get("outcome")
+            if semantic in {"complete", "partial", "stopped", "blocked", "failed"}:
+                labels = {"complete": "完成", "partial": "部分完成",
+                          "stopped": "已停止", "blocked": "受阻",
+                          "failed": "失敗"}
+                evidence = msg.get("evidence") if isinstance(msg.get("evidence"), list) else []
+                verified = sum(1 for item in evidence
+                               if isinstance(item, dict) and item.get("verified"))
+                pending_count = len(msg.get("pending_work") or [])
+                trace = _text(msg.get("turn_id") or msg.get("trace_id") or "")
+                suffix = f" · trace {trace[:20]}" if trace else ""
+                style = "err" if semantic in {"blocked", "failed"} else "meta"
+                add(f"◇ {labels[semantic]} · 驗證證據 {verified}/{len(evidence)}"
+                    f" · 待處理 {pending_count}{suffix}", style, indent="  ")
+            elif b == "qwen":
+                add("◇ 舊記錄／未驗證 outcome", "hint", indent="  ")
             _render_body(add, msg, snapshot.get("expand_thinking", False),
-                         expanded=expanded, clickable=clickable)
+                         expanded=expanded, clickable=clickable,
+                         activity_windows=snapshot.get("activity_windows"))
             if msg.get("error"):
                 add(f"⚠ {msg['error']}", "err", indent="  ")
         out.append(("", "text"))   # 訊息間空行
@@ -336,7 +466,8 @@ def build_lines_with_hits(
         if p.get("route"):
             add(f"🧭 {p['route']}", "meta", indent="  ")
         _render_body(add, p, snapshot.get("expand_thinking", False), live=True,
-                     expanded=expanded, clickable=clickable)
+                     expanded=expanded, clickable=clickable,
+                     activity_windows=snapshot.get("activity_windows"))
         preview = p.get("preview")
         if isinstance(preview, dict) and preview.get("image"):
             rel = str(preview["image"])

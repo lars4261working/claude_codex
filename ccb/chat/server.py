@@ -100,12 +100,13 @@ class ChatServer:
     _ENUMS = {
         "route_bias": ("balanced", "local", "quality", "fast"),
         "router_backend": ("claude", "qwen", "keyword"),
+        "qwen_model_variant": ("original", "mlx_8bit", "mlx_6bit"),
         "qwen_permission": ("read-only", "workspace-write", "full-access"),
         "claude_permission": ("default", "acceptEdits", "bypassPermissions"),
         "codex_sandbox": ("read-only", "workspace-write", "danger-full-access"),
         "qwen_reasoning_effort": ("low", "medium", "xhigh"),
     }
-    _BOOLS = ("qwen_tools", "qwen_writable_workers",
+    _BOOLS = ("qwen_tools", "qwen_writable_workers", "qwen_mcp_enabled",
               "qwen_allow_network", "qwen_web_access",
               "qwen_project_memory",
               "qwen_enable_thinking", "qwen_show_thinking", "auto_compact",
@@ -135,6 +136,18 @@ class ChatServer:
                 "context_window_tokens": cfg.get("context_window_tokens", 120000)}
         for key in list(self._ENUMS) + list(self._BOOLS):
             data[key] = cfg.get(key)
+        variant_paths = {
+            "original": ("qwen_model_path", True),
+            "mlx_8bit": ("qwen_mlx_8bit_path", True),
+            "mlx_6bit": ("qwen_mlx_6bit_path", True),
+        }
+        data["qwen_model_variants"] = {}
+        for variant, (key, wants_dir) in variant_paths.items():
+            path = Path(str(cfg.get(key) or "")).expanduser()
+            data["qwen_model_variants"][variant] = {
+                "available": path.is_dir() if wants_dir else path.is_file(),
+                "path": str(path),
+            }
         return data
 
     def update_settings(self, patch: dict) -> tuple[bool, str]:
@@ -192,6 +205,8 @@ class ChatServer:
                 pass
             note = ("已切換取向——Qwen 下一則就生效，"
                     "Claude／Codex 要等它們開新 session 才讀得到")
+        elif "qwen_model_variant" in clean:
+            note = "已切換 Qwen 權重；下次使用 Qwen 時會重啟本機模型服務"
         return True, note
 
     def broadcast(self, event: dict) -> None:

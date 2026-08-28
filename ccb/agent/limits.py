@@ -94,6 +94,11 @@ EXPLORE_TOOL_BUDGET_CHARS = 60_000
 EXPLORE_CONTEXT_BUDGET_CHARS = 40_000
 EXPLORE_RESULT_MAX_CHARS = 6_000  # 回給上層的筆記上限
 EXPLORE_MAX_CALLS = 3            # 一個回合最多派幾次；派太多就失去省上下文的意義
+# 子代理的階段性文字會直接顯示給使用者。每則與中止摘要都要有界，避免本來
+# 用來解決「完全不知道它做到哪」的訊息反過來把整個對話洗掉。
+EXPLORE_PROGRESS_MAX_CHARS = 1_200
+EXPLORE_PROGRESS_MAX_ITEMS = 6
+EXPLORE_STOP_SUMMARY_MAX_CHARS = 3_000
 
 # ---- 問使用者（R-H25）--------------------------------------------------
 ASK_MAX_OPTIONS = 4          # 選項多到要捲動就不是「快速選一個」了

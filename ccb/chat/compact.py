@@ -206,14 +206,13 @@ def compact(conv, summary: str, keep_recent: int = KEEP_RECENT_DEFAULT
     return cut, backup
 
 
-def context_tokens(conv, ratio: float | None = None) -> int:
-    from .tokens import DEFAULT_CHARS_PER_TOKEN, estimate_tokens
-    if ratio is None:
-        ratio = (conv.ui or {}).get("chars_per_token", DEFAULT_CHARS_PER_TOKEN)
-    return estimate_tokens(context_stats(conv)["chars"], ratio)
+def context_tokens(conv, ratio: float | None = None,
+                   config: dict | None = None) -> int:
+    """Stored-conversation tokens; exact with Qwen tokenizer, labelled fallback."""
+    return context_stats(conv, config=config, ratio=ratio)["tokens"]
 
 
-def auto_compact_state(project, conv) -> dict:
+def auto_compact_state(project, conv, *, blocking: bool = True) -> dict:
     """自動壓縮的判斷依據，同時給狀態列顯示用。"""
     cfg = project.config
     try:
@@ -224,11 +223,16 @@ def auto_compact_state(project, conv) -> dict:
         at = min(0.99, max(0.1, float(cfg.get("auto_compact_at") or 0.75)))
     except (TypeError, ValueError):
         at = 0.75
-    used = context_tokens(conv)
+    stats = context_stats(conv, config=cfg, blocking=blocking)
+    used = stats["tokens"]
     return {"used": used, "window": window, "at": at,
             "percent": int(used * 100 / window) if window else 0,
             "enabled": bool(cfg.get("auto_compact", True)),
-            "due": bool(cfg.get("auto_compact", True)) and used >= window * at}
+            "due": bool(cfg.get("auto_compact", True)) and used >= window * at,
+            "exact": stats["token_exact"],
+            "source": stats["token_source"],
+            "scope": stats["token_scope"],
+            "error": stats["token_error"]}
 
 
 def maybe_auto_compact(project, conv, note) -> bool:
@@ -244,7 +248,8 @@ def maybe_auto_compact(project, conv, note) -> bool:
     if len(conv.messages) <= keep:
         return False
     backend, _ = resolve_backend(project, project.config.get("compact_backend"))
-    note(f"上下文已達 {state['percent']}%（約 {state['used']:,} tokens），"
+    note(f"上下文已達 {state['percent']}%（"
+         f"{'精確' if state.get('exact') else '估算'} {state['used']:,} tokens），"
          f"自動壓縮中…（{backend}）")
     summary, error = summarize(project, conv.messages, backend=backend,
                                model=str(project.config.get("compact_model") or ""))
@@ -263,20 +268,33 @@ def maybe_auto_compact(project, conv, note) -> bool:
     return bool(covered)
 
 
-def context_stats(conv) -> dict:
-    """/context 用：粗估這個對話目前佔多少上下文。"""
+def context_stats(conv, config: dict | None = None,
+                  ratio: float | None = None, *, blocking: bool = True) -> dict:
+    """`/context` data with exact Qwen tokenization and an honest fallback."""
+    from .tokens import (DEFAULT_CHARS_PER_TOKEN, count_conversation,
+                         estimate_tokens)
     per_role = {"user": 0, "assistant": 0, "summary": 0}
     chars = 0
     for msg in conv.messages:
         size = len(msg.get("text") or "")
         chars += size
         per_role[msg["role"] if msg["role"] in per_role else "assistant"] += size
+    if ratio is None:
+        ratio = (conv.ui or {}).get("chars_per_token", DEFAULT_CHARS_PER_TOKEN)
+    approximate = estimate_tokens(chars, ratio)
+    count = count_conversation(config or {}, conv.messages, ratio=ratio,
+                               blocking=blocking)
     return {
         "messages": len(conv.messages),
         "chars": chars,
         "user_chars": per_role["user"],
         "assistant_chars": per_role["assistant"],
         "summary_chars": per_role["summary"],
-        # CJK 大致 1 字元 ≈ 1 token，英文約 4 字元 ≈ 1 token；取保守的中間值
-        "approx_tokens": int(chars / 1.6),
+        # Keep this compatibility field for API/tests, but never present it as exact.
+        "approx_tokens": approximate,
+        "tokens": count.tokens,
+        "token_exact": count.exact,
+        "token_scope": count.scope,
+        "token_source": count.source,
+        "token_error": count.error,
     }

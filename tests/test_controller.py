@@ -93,6 +93,26 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(ctl.pending["parts"], [])
         self.assertLessEqual(ctl.snapshot()["progress_age"], 1)
 
+    def test_agent_status_projects_journal_without_persisting_as_activity(self):
+        ctl = make_controller({"claude": make_fake(), "codex": make_fake()})
+        ctl.busy = True
+        ctl.pending = {"backend": "qwen", "model": "Q", "text": "",
+                       "activities": [], "images": [], "parts": [],
+                       "route": None}
+        payload = {
+            "phase": "research", "outcome": "running",
+            "current_subgoal": "read the target",
+            "counters": {"model_rounds": 2, "tool_calls": 4},
+            "evidence": {"verified": 1},
+            "pending": {"calls": ["call-1"], "workers": []},
+        }
+        ctl._emit({"type": "agent_status", "payload": payload})
+        self.assertEqual(ctl.snapshot()["live_agent_status"], payload)
+        self.assertIn("research", ctl.status)
+        self.assertIn("模型 2 輪", ctl.status)
+        self.assertEqual(ctl.pending["activities"], [])
+        self.assertTrue(any("journal 投影" in line for line in ctl.status_lines()))
+
     def test_backend_status_is_not_saved_in_the_conversation(self):
         qwen = make_fake(
             reply="完成",
@@ -346,6 +366,16 @@ class ThinkingBlockTest(unittest.TestCase):
         self.ctl.toggle_thinking_block("1.000000#0")
         self.assertFalse(self.ctl.expand_thinking)
         self.assertIn("expanded_thinking", self.ctl.snapshot())
+
+    def test_activity_window_navigation_keeps_record_expanded(self):
+        key = "1.000000#a0"
+        self.ctl.toggle_thinking_block(key)
+        self.ctl.toggle_thinking_block(f"window:32768:{key}")
+        self.assertIn(key, self.ctl.expanded_thinking)
+        self.assertEqual(self.ctl.activity_windows[key], 32768)
+        self.ctl.toggle_thinking_block(key)
+        self.assertNotIn(key, self.ctl.expanded_thinking)
+        self.assertNotIn(key, self.ctl.activity_windows)
 
     def test_live_keys_are_promoted_when_the_turn_finishes(self):
         """進行中用 p#N 當鍵；寫進對話後要接到真正的 ts，不然會自己收起來。"""

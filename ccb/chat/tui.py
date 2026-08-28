@@ -70,8 +70,9 @@ def build_stats_line(snap: dict, *, now: float | None = None) -> str:
     parts = [label, f"⏱ {_fmt_dur(snap['elapsed'])}"]
     ctx = snap.get("context") or {}
     if ctx.get("used"):
-        # 這是「已存對話」的字元估算，不含一個工具回合反覆重送的累計 input。
-        tag = (f"🧮 對話估算 {_fmt_n(ctx['used'])}/{_fmt_n(ctx['window'])} "
+        # This is stored-conversation context, not aggregate input across agent rounds.
+        accuracy = "精確" if ctx.get("exact") else "估算"
+        tag = (f"🧮 對話{accuracy} {_fmt_n(ctx['used'])}/{_fmt_n(ctx['window'])} "
                f"({ctx['percent']}%)")
         if ctx["percent"] >= int(ctx["at"] * 100):
             tag += " ⚠"
@@ -116,6 +117,17 @@ def build_turn_line(snap: dict, *, frame: int = 0) -> str:
     status = " ".join(str(snap.get("status") or "處理中…").split())
     parts = [f"{spinner} {status}",
              _fmt_dur(int(snap.get("turn_elapsed") or 0))]
+    live = snap.get("live_agent_status")
+    if isinstance(live, dict) and live:
+        counters = live.get("counters") if isinstance(live.get("counters"), dict) else {}
+        evidence = live.get("evidence") if isinstance(live.get("evidence"), dict) else {}
+        pending = live.get("pending") if isinstance(live.get("pending"), dict) else {}
+        parts.append(
+            "journal "
+            f"M{int(counters.get('model_rounds') or 0)}/"
+            f"T{int(counters.get('tool_calls') or 0)} · "
+            f"驗證{int(evidence.get('verified') or 0)} · "
+            f"待處理{len(pending.get('calls') or []) + len(pending.get('workers') or [])}")
     age = int(snap.get("progress_age") or 0)
     if age >= 10:
         parts.append(f"最後更新 {_fmt_dur(age)}前")
@@ -673,15 +685,21 @@ class _View:
     def loop(self) -> None:
         self.stdscr.timeout(60)
         while not self.ctl.should_quit:
-            # 每一圈都要消化。**背景執行緒排的請求（例如模型在問問題）不會等到
-            # 使用者按鍵**——原本只在 _submit() 之後消化，於是提問卡片要等到
-            # 使用者自己送出點什麼才會冒出來，看起來就像根本沒有卡片。
-            self._apply_view_requests()
-            if self.dirty.is_set() or self.ctl.busy:
-                self.dirty.clear()
-                if self.ctl.busy:
-                    self.frame += 1
-                self.draw()
+            try:
+                # 每一圈都要消化。**背景執行緒排的請求（例如模型在問問題）不會等到
+                # 使用者按鍵**——原本只在 _submit() 之後消化，於是提問卡片要等到
+                # 使用者自己送出點什麼才會冒出來，看起來就像根本沒有卡片。
+                self._apply_view_requests()
+                if self.dirty.is_set() or self.ctl.busy:
+                    self.dirty.clear()
+                    if self.ctl.busy:
+                        self.frame += 1
+                    self.draw()
+            except KeyboardInterrupt:
+                # Ctrl+C 可能落在畫面重繪，而不只落在下面的讀鍵盤階段。
+                # 兩處都走同一條正常停止/退出流程，才不會洩出 traceback。
+                self._on_ctrl_c()
+                continue
             try:
                 key = self._next_key()
             except curses.error:

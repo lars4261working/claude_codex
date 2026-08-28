@@ -410,6 +410,10 @@ commands.py 的 handler          controller.request_view(kind, payload)
 
 ## 本機 Qwen 的代理層
 
+> trajectory、AgentStatus、semantic outcome、evidence、restart、衝突保護、
+> 隱私匯出與 rollout 的完整控制面見
+> [Qwen Agent 控制面、稽核與評估](QWEN_CONTROL_PLANE.md)。
+
 Claude 與 Codex 各是「把 prompt 丟給一個本身就有完整 harness 的 CLI」——
 工具、權限、截斷、收斂全部是 `claude` / `codex` 自己的事，ccb 只負責交接
 上下文。Qwen 沒有這種 CLI，所以 **harness 是 ccb 自己實作的**，全部放在
@@ -479,13 +483,31 @@ user 訊息。
   （`ccb/agent/prompt.py` 的 `build_status_bar()`）：理由與上面相同——
   插一則假的 user 訊息會被 chat template 當成新的清界線，破壞多步推理的
   連貫性。
-- **18 個一般工具加 2 個 feature-gated parent 工具、每回合只注入必要工具包**
+- **20 個一般工具加 2 個 feature-gated parent 工具、每回合只注入必要工具包**
   （`ccb/agent/tools.py`）：
   教材（AI-Agent 精讀課 ch4 實驗 4-5）實測，工具一多，小模型的選擇準確率
   會明顯下降。因此 schema 維持靜態與位元組穩定，backend 再依 chat / read /
-  coding / image / web 意圖挑子集；研究 Web pack 不含下載寫檔能力，只有明確
+  coding / document / image / web 意圖挑子集；研究 Web pack 不含下載寫檔能力，只有明確
   下載意圖才加入 `download_file`；有歧義或明確設定 `qwen_tool_names` 時保守保留
   完整允許集合。這補上 patch、Git 與結構化測試能力，又避免每輪塞入全量工具。
+- **token 精確性必須帶 scope 與 provenance**（`ccb/chat/tokens.py`）：system
+  Python 不複製 ML dependency，而是在 MLX venv 用常駐 helper 載入設定模型的
+  tokenizer/chat template；純文字請求連工具 schema 一起計數，含圖請求改用
+  MLX-VLM `/v1/responses/input_tokens` 計入 vision preprocessing。helper 或 endpoint
+  不可用時只允許標成 estimate，模型完成後的 server usage 仍是權威觀測值。
+- **Office package 是不執行的資料，不是一般 ZIP**（`ccb/agent/documents.py`）：
+  所有 DOCX/XLSX/PPTX 先做 member count/path/encryption/expanded-size/compression/XML
+  limits，再以 ElementTree 讀必要 parts，不把 member 解壓到 workspace。修改要求
+  同回合 read-before-write、來源 mtime 未變、不同且不存在的同副檔名輸出；暫存
+  package 重驗後用 atomic no-overwrite link 發布。PDF 只經有 timeout 的 Poppler
+  probes 讀取，不提供假 edit。
+- **MCP discovery、model schema 與 execution authority 是三層**
+  （`ccb/agent/mcp.py`）：功能預設關閉，只執行 user config 的固定 argv；MCP
+  initialize/tools-list 得到的 schema 先做大小與結構驗證，再和 per-server allowlist
+  取交集並 namespace。相關性選擇只決定「送哪些 schema」，真正 execute 還要通過
+  per-turn `ToolContext.allowed_tools` 與預設首次確認。execution session lazy 啟動，
+  呼叫前重新驗證 schema，timeout/stop/protocol error 會清掉該 process group，回合
+  結束再關閉其餘 session。annotations 不受信任，binary/base64 不進模型 context。
 - **路徑邊界是硬邊界、指令黑名單是軟邊界**（`ccb/agent/sandbox.py`）：
   所有工具拿到的路徑都經 `Workspace.resolve()` 解 symlink 後比對是否仍
   在專案根目錄底下；parent 的 generic `run_bash` 指令黑名單擋得住「模型手滑」，
@@ -631,10 +653,11 @@ Qwen 時 backend 不變，`reason` 也不會重複附註 bias，因為
 
 ## 設計決策記錄
 
-- **為什麼用檔案而不是 MCP server？** 檔案對兩邊都是原生支援
+- **為什麼 Claude/Codex 的交接仍用檔案而不是 MCP server？** 檔案對兩邊都是原生支援
   （CLAUDE.md / AGENTS.md 開場自動讀），零設定、零常駐程序、
   VSCode 擴充套件與終端機 CLI 行為一致；MCP 需要兩邊各自設定且 Codex
-  端支援程度不一。
+  端支援程度不一。這不妨礙 Qwen 另外以 opt-in MCP stdio client 連接使用者設定的
+  應用程式工具；兩者解決的是不同問題。
 - **為什麼擷取原文而不是叫 AI 摘要？** 摘要要多花一次模型呼叫
   （消耗 Max Plan 額度），而且會有資訊遺失。原文 + 截斷 + 輪替
   已經把大小控制住。

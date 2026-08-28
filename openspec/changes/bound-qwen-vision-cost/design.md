@@ -30,7 +30,16 @@ The controller process keeps its no-third-party-dependency rule, so resizing she
 
 Images at or under the ceiling are passed through untouched, so the common case of a small screenshot costs nothing. Downscaled copies are content-addressed by source path, mtime, and target edge, and stored beside the conversation's images, so a repeated question about the same file reuses the copy.
 
-The default ceiling is a long edge of 1536. It preserves readable UI text and document headings at typical screenshot densities while cutting a phone photo's pixel count by roughly an order of magnitude. The user can raise it, lower it, or bypass it per message.
+The default ceiling is a long edge of 1536, and the cost it removes is arithmetic rather than guesswork. Qwen3.8-27B declares `patch_size=16`, `merge_size=2` and `max_pixels=16,777,216`, so a visual token covers a 32x32 block and the automatic cap almost never fires. Running the model's own `smart_resize` (transformers, no weights loaded) gives:
+
+| source | original | visual tokens | at 1536 | saved |
+|---|---|---|---|---|
+| phone photo | 4032x3024 | 11,844 | 1,728 | 85.4% |
+| retina full screen | 2880x1800 | 5,040 | 1,440 | 71.4% |
+| ordinary screenshot | 1920x1080 | 2,040 | 1,296 | 36.5% |
+| small screenshot | 1280x800 | 1,000 | 1,000 | 0% (passes through) |
+
+A phone photo therefore costs about 11.8k tokens of vision prefill today, and every follow-up that re-attaches it pays that again. 1536 keeps UI text and document headings readable at typical screenshot densities while removing most of that cost, and small images are untouched. The user can raise it, lower it, or bypass it per message.
 
 ### A vision digest is written once and reused deliberately
 

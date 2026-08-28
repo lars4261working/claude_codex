@@ -119,6 +119,8 @@ class TuiController:
         # 被個別點開的思考區塊（鍵見 tuiview.thinking_key）。/think 是整場對話的
         # 總開關，這個是「只想看眼前這一段」用的。
         self.expanded_thinking: set[str] = set()
+        self.activity_windows: dict[str, int] = {}
+        self.live_agent_status: dict = {}
         self.busy = False
         self.busy_lock = threading.Lock()
         self.control = TurnControl()
@@ -313,8 +315,11 @@ class TuiController:
         ("prompt_profile", "AI 取向", None),
         ("route_bias", "自動路由取向", ("balanced", "local", "quality", "fast")),
         ("router_backend", "意圖分類器", ("claude", "qwen", "keyword")),
+        ("qwen_model_variant", "Qwen 權重版本",
+         ("original", "mlx_8bit", "mlx_6bit")),
         ("qwen_tools", "Qwen 工具", (True, False)),
         ("qwen_dynamic_tools", "Qwen 動態工具包", (True, False)),
+        ("qwen_mcp_enabled", "Qwen MCP connectors", (False, True)),
         ("qwen_writable_workers", "Qwen 可寫 worker", (True, False)),
         ("qwen_permission", "Qwen 權限",
          ("workspace-write", "read-only", "full-access")),
@@ -336,6 +341,9 @@ class TuiController:
     )
 
     _VALUE_LABEL = {
+        ("qwen_model_variant", "original"): "原始 BF16（MLX-VLM）",
+        ("qwen_model_variant", "mlx_8bit"): "MLX 8-bit",
+        ("qwen_model_variant", "mlx_6bit"): "MLX 6-bit（建議）",
         ("qwen_tools", True): "啟用（可讀檔改檔跑指令）",
         ("qwen_tools", False): "關閉（純聊天）",
         ("qwen_allow_network", True): "允許（離線保證失效）",
@@ -344,6 +352,8 @@ class TuiController:
         ("qwen_web_access", False): "禁止（預設）",
         ("qwen_dynamic_tools", True): "開（依任務只給必要工具）",
         ("qwen_dynamic_tools", False): "關（每回合給全部允許工具）",
+        ("qwen_mcp_enabled", True): "開（執行設定檔中的本機 server）",
+        ("qwen_mcp_enabled", False): "關（預設）",
         ("qwen_writable_workers", True): "開（乾淨 Git、最多 2 個）",
         ("qwen_writable_workers", False): "關（由 parent 串行）",
         ("qwen_max_iterations", 20): "20 輪（預設）",
@@ -410,6 +420,12 @@ class TuiController:
             shown = self._VALUE_LABEL.get((key, current))
             if shown is None:
                 shown = "（無）" if current in ("", None) else str(current)
+            if key == "qwen_model_variant" and current in ("mlx_8bit", "mlx_6bit"):
+                path_key = ("qwen_mlx_8bit_path" if current == "mlx_8bit"
+                            else "qwen_mlx_6bit_path")
+                path = Path(str(self.project.config.get(path_key) or "")).expanduser()
+                if not path.is_dir():
+                    shown += "（尚未找到模型目錄）"
             items.append({"key": key, "label": label, "value": current,
                           "options": options, "shown": shown})
         return items
@@ -938,10 +954,20 @@ class TuiController:
         鍵用訊息的 ts 組成（見 `tuiview.thinking_key`），所以 /compact、/rewind、
         切換對話讓訊息位移之後也不會對到別段；對不上的舊鍵留著也無害。
         """
-        if key in self.expanded_thinking:
+        if key.startswith("window:"):
+            try:
+                raw_offset, target = key[len("window:"):].split(":", 1)
+                offset = max(0, int(raw_offset))
+            except (TypeError, ValueError):
+                return
+            self.activity_windows[target] = offset
+            self.expanded_thinking.add(target)
+        elif key in self.expanded_thinking:
             self.expanded_thinking.discard(key)
+            self.activity_windows.pop(key, None)
         else:
             self.expanded_thinking.add(key)
+            self.activity_windows[key] = 0
         self._touch()
 
     def toggle_mouse(self) -> None:
@@ -970,12 +996,17 @@ class TuiController:
             f"Web{'允許' if cfg.get('qwen_web_access') else '禁止'}　"
             f"shell 網路{'允許' if cfg.get('qwen_allow_network') else '禁止'}　"
             f"worker{'開' if workers_on else '關'}　"
+            f"MCP{'開' if cfg.get('qwen_mcp_enabled') else '關'}　"
             f"每回合最多 {cfg.get('qwen_max_iterations', 12)} 輪",
         ]
         for spec in TOOL_SPECS:
             mark = "✓" if spec.name in active else "✗"
             lines.append(f"  {mark} {spec.name:<12}"
                          f"{spec.description.split('。', 1)[0]}。")
+        if cfg.get("qwen_mcp_enabled"):
+            servers = cfg.get("qwen_mcp_servers") or {}
+            count = len(servers) if isinstance(servers, dict) else 0
+            lines.append(f"  MCP：設定 {count} 個 server；工具於每回合受限探索後動態加入")
         lines.append("用 /qperm 切換權限；細節見 ccb tools")
         return lines
 
@@ -983,11 +1014,13 @@ class TuiController:
         from .. import prompts
         from ..launcher import find_claude, find_codex
         cfg = self.project.config
-        stats = compact_mod.context_stats(self.conv)
+        stats = compact_mod.context_stats(self.conv, config=cfg)
         lines = [
             f"專案：{self.project.root}",
             f"對話：{self.conv.title or '（新對話）'}"
-            f"（{stats['messages']} 則、約 {stats['approx_tokens']:,} tokens）",
+            f"（{stats['messages']} 則、"
+            f"{'精確' if stats['token_exact'] else '估算'} "
+            f"{stats['tokens']:,} tokens）",
             f"目前後端：{self.mode_label()}"
             + (f" · {self.model}" if self.model else ""),
             f"取向：{prompts.active_name(self.project) or '（無）'}"
@@ -1003,6 +1036,58 @@ class TuiController:
         pending = public_summary(self.conv.qwen_checkpoint)
         if pending:
             lines.append(pending + "（用 /continue 續跑）")
+        latest = next((message for message in reversed(self.conv.messages)
+                       if message.get("role") == "assistant"), None)
+        if latest is not None:
+            semantic = latest.get("outcome")
+            labels = {
+                "complete": "完成", "partial": "部分完成",
+                "stopped": "已停止", "blocked": "受阻",
+                "failed": "失敗", "running": "執行中",
+            }
+            if semantic in labels:
+                evidence = latest.get("evidence") or []
+                verified = sum(1 for item in evidence
+                               if isinstance(item, dict) and item.get("verified"))
+                lines.append(
+                    f"上一回合語意狀態：{labels[semantic]}"
+                    f"（驗證證據 {verified}/{len(evidence)}；"
+                    f"待處理 {len(latest.get('pending_work') or [])}）")
+                if latest.get("trace_id") or latest.get("turn_id"):
+                    lines.append(
+                        "  trace=" + str(latest.get("trace_id") or "-")
+                        + " turn=" + str(latest.get("turn_id") or "-"))
+                if latest.get("durable_progress"):
+                    lines.append("  已落盤進度：")
+                    lines.extend(
+                        "    " + row for row in
+                        str(latest["durable_progress"]).splitlines()[:10])
+                for item in (latest.get("pending_work") or [])[:10]:
+                    lines.append(f"  待處理：{item}")
+            elif latest.get("backend") == "qwen":
+                lines.append("上一則 Qwen 記錄為舊格式：沒有語意 outcome/trace，"
+                             "不能當作已驗證完成。")
+        if self.busy and self.live_agent_status:
+            active = self.live_agent_status
+            counters = active.get("counters") \
+                if isinstance(active.get("counters"), dict) else {}
+            evidence = active.get("evidence") \
+                if isinstance(active.get("evidence"), dict) else {}
+            pending_state = active.get("pending") \
+                if isinstance(active.get("pending"), dict) else {}
+            lines += [
+                "目前 Qwen journal 投影："
+                f"phase={active.get('phase', '?')} "
+                f"outcome={active.get('outcome', 'running')}",
+                f"  rounds={counters.get('model_rounds', 0)} "
+                f"tools={counters.get('tool_calls', 0)} "
+                f"verified={evidence.get('verified', 0)} "
+                f"pending_calls={len(pending_state.get('calls') or [])} "
+                f"pending_workers={len(pending_state.get('workers') or [])}",
+                f"  subgoal={active.get('current_subgoal') or '（尚未產生）'}",
+            ]
+            for item in (active.get("queued_followups") or [])[:10]:
+                lines.append(f"  排隊追問：{item}")
         return lines
 
     def run_sync(self) -> None:
@@ -1023,42 +1108,25 @@ class TuiController:
             self.notify(f"寫入失敗：{exc}")
 
     def export_markdown(self, target: str = "") -> str | None:
-        """把目前對話寫成 Markdown。回傳實際路徑。"""
-        conv = self.conv
-        lines = [f"# {conv.title or '（新對話）'}", "",
-                 f"對話 id：`{conv.id}`　匯出於 "
-                 f"{time.strftime('%Y-%m-%d %H:%M', time.localtime())}", ""]
-        for msg in conv.messages:
-            text = (msg.get("text") or "").rstrip()
-            if msg["role"] == "user":
-                lines += ["## 你", "", text, ""]
-            elif msg["role"] == "summary":
-                lines += [f"## ✻ 先前 {msg.get('covers', '?')} 則對話的摘要",
-                          "", text, ""]
-            else:
-                who = self._backend_label(msg.get("backend", ""))
-                model = f" · {msg['model']}" if msg.get("model") else ""
-                lines += [f"## {who}{model}", ""]
-                for act in (msg.get("activities") or []):
-                    lines.append(f"> ⚙ {act}")
-                if msg.get("activities"):
-                    lines.append("")
-                lines += [text, ""]
-                for img in (msg.get("images") or []):
-                    lines += [f"![{img}]({img})", ""]
+        """依明確隱私模式原子匯出；舊的 `/export [path]` 仍可用。"""
+        from .export import export_conversation, parse_request
         try:
-            if target:
-                path = Path(target).expanduser()
-                if path.is_dir():
-                    path = path / f"{conv.id}.md"
-            else:
-                directory = self.chat_dir / "export"
-                directory.mkdir(parents=True, exist_ok=True)
-                path = directory / f"{conv.id}.md"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("\n".join(lines), encoding="utf-8")
-            return str(path)
-        except OSError as exc:
+            request = parse_request(
+                target,
+                default_mode=str(self.project.config.get(
+                    "qwen_export_default_mode") or "concise"))
+            exported = export_conversation(
+                self.conv,
+                trace_root=self.project.shared_dir / "chat" / "traces",
+                default_dir=self.chat_dir / "export",
+                request=request)
+            if exported.mode == "full-local":
+                self.notify("⚠ full-local 匯出可能含私人路徑、prompt、"
+                            "工具輸出與本機 raw blobs；請勿上傳或分享。")
+            for warning in exported.warnings:
+                self.notify("⚠ " + warning)
+            return str(exported.path)
+        except (OSError, ValueError) as exc:
             self.notify(f"匯出失敗：{exc}")
             return None
 
@@ -1305,6 +1373,9 @@ class TuiController:
         finally:
             self.pending_user = None
             self.busy = False
+            # assistant_done normally clears this projection.  An exception can
+            # bypass that event, so never let a previous turn masquerade as live.
+            self.live_agent_status = {}
             self._touch()
 
     def _accumulate_usage(self, result) -> None:
@@ -1313,8 +1384,10 @@ class TuiController:
         self.session["input"] += u.get("input", 0)
         self.session["output"] += u.get("output", 0)
         self.session["cost"] += u.get("cost", 0.0)
-        if u.get("input"):
-            self.session["last_input"] = u["input"]   # 約略等於目前 context 大小
+        if u.get("last_input") or u.get("input"):
+            # Qwen agent turns can make many model requests. The aggregate is
+            # useful for cost, while the final request is the meaningful context.
+            self.session["last_input"] = u.get("last_input") or u["input"]
         rl = (result or {}).get("rate_limit")
         if rl:
             self.rate_limit = rl
@@ -1336,6 +1409,7 @@ class TuiController:
                             "parts": [], "route": note}
         elif etype == "assistant_start":
             self.pending_user = None
+            self.live_agent_status = {}
             self._set_live_status(f"{self._backend_label(ev['backend'])} 回覆中…")
             if self.pending is None:
                 self.pending = {"backend": ev["backend"], "model": ev.get("model", ""),
@@ -1356,6 +1430,19 @@ class TuiController:
             self._set_live_status(str(ev["payload"]))
         elif etype == "status":
             self._set_live_status(str(ev.get("payload") or "處理中…"))
+        elif etype == "agent_status":
+            payload = ev.get("payload")
+            if isinstance(payload, dict):
+                self.live_agent_status = dict(payload)
+                phase = str(payload.get("phase") or "running")
+                counters = payload.get("counters") \
+                    if isinstance(payload.get("counters"), dict) else {}
+                pending = payload.get("pending") \
+                    if isinstance(payload.get("pending"), dict) else {}
+                self._set_live_status(
+                    f"{phase}：模型 {counters.get('model_rounds', 0)} 輪、"
+                    f"工具 {counters.get('tool_calls', 0)} 次、"
+                    f"待結算 {len(pending.get('calls') or [])} 項")
         elif etype == "image":
             if self.pending:
                 self.pending["images"].append(ev["payload"])
@@ -1370,6 +1457,7 @@ class TuiController:
             # conv 內已有這則 assistant 訊息（engine 於 done 前寫入），清掉串流緩衝
             self._promote_thinking_keys()
             self.pending = None
+            self.live_agent_status = {}
             self.status = "" if ev.get("ok") else f"⚠ {ev.get('error') or '失敗'}"
         self._touch()
 
@@ -1560,8 +1648,13 @@ class TuiController:
             "qwen_permission": self.qwen_permission,
             "expand_thinking": self.expand_thinking,
             "expanded_thinking": set(self.expanded_thinking),
+            "activity_windows": dict(self.activity_windows),
+            "live_agent_status": dict(self.live_agent_status),
             "asking": self.pending_question is not None,
-            "context": compact_mod.auto_compact_state(self.project, self.conv),
+            # Repaint/typing must never wait for a first tokenizer load.  The
+            # background warm-up replaces the labelled estimate on a later frame.
+            "context": compact_mod.auto_compact_state(
+                self.project, self.conv, blocking=False),
             "mouse": self.mouse_enabled,
         }
 
@@ -1574,11 +1667,17 @@ class TuiController:
         moved = {k for k in self.expanded_thinking if k.startswith("p#")}
         if not moved or not self.conv.messages:
             self.expanded_thinking -= moved
+            for key in moved:
+                self.activity_windows.pop(key, None)
             return
         ts = self.conv.messages[-1].get("ts")
         self.expanded_thinking -= moved
         if isinstance(ts, (int, float)):
-            self.expanded_thinking |= {f"{ts:.6f}#{k[2:]}" for k in moved}
+            promoted = {k: f"{ts:.6f}#{k[2:]}" for k in moved}
+            self.expanded_thinking |= set(promoted.values())
+            for old, new in promoted.items():
+                if old in self.activity_windows:
+                    self.activity_windows[new] = self.activity_windows.pop(old)
 
     def take_notices(self) -> list[str]:
         """取出並清空一次性提示（檢視層顯示後呼叫）。"""

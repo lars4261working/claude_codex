@@ -21,6 +21,7 @@ import threading
 from pathlib import Path
 
 from ..agent import checkpoint as checkpoint_mod
+from ..agent.trajectory import SafePointQueue
 from ..config import Project
 from .backends import BACKEND_CLASSES
 from .conversation import Conversation
@@ -39,11 +40,13 @@ class TurnControl:
     def __init__(self):
         self.stop_requested = False
         self.active_backend = None
+        self.events = SafePointQueue()
         # 前端提供的「問使用者」入口（R-H25）；None = 這個回合問不了
         self.ask = None
 
     def stop(self) -> None:
         self.stop_requested = True
+        self.events.request_stop("user")
         backend = self.active_backend
         if backend:
             backend.stop()
@@ -303,6 +306,10 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
 
     def on_ev(kind, payload):
         nonlocal preview_store_warned
+        if kind == "agent_status":
+            emit({"type": "agent_status",
+                  "payload": dict(payload) if isinstance(payload, dict) else {}})
+            return
         if kind == "status":
             # 暫態進度只覆寫前端的單行狀態，不加入 parts，也不落盤。
             # 否則 15 秒圖片心跳會變成永久對話、重開後又洗一次畫面。
@@ -368,6 +375,15 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
                 "qwen_worker_stop_join_timeout",
                 "qwen_enable_thinking",
                 "qwen_reasoning_effort", "qwen_show_thinking",
+                # Durable control-plane rollout flags are copied independently;
+                # malformed project values are validated again by the backend.
+                "qwen_trajectory_journal", "qwen_trajectory_enforce",
+                "qwen_trajectory_canary_percent", "qwen_control_plane_rollback",
+                "qwen_status_v2", "qwen_capability_escalation",
+                "qwen_conflict_protection", "qwen_quality_reviewer",
+                "qwen_trace_capture_raw", "qwen_trace_retention_days",
+                "qwen_trace_max_mb", "qwen_trace_inline_chars",
+                "qwen_export_default_mode", "qwen_stream_idle_timeout",
             )
         }
         # 生圖的設定放在專案設定的頂層（不是 qwen_* 底下）——`/image` 指令與
@@ -405,6 +421,10 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
         backend_options["qwen"]["history_has_other_ai"] = qwen_mixed
         backend_options["qwen"]["resume_requested"] = resume_requested
         backend_options["qwen"]["resume_checkpoint"] = resume_checkpoint
+        backend_options["qwen"]["conversation_id"] = cid
+        backend_options["qwen"]["trace_root"] = str(
+            project.shared_dir / "chat" / "traces")
+        backend_options["qwen"]["control_events"] = control.events
 
         def persist_checkpoint(value) -> None:
             conv.set_qwen_checkpoint(value if isinstance(value, dict) else None)
@@ -453,19 +473,28 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
                  f"請直接重送這則訊息（會帶完整交接內容）。")
     elif result["session_id"]:
         conv.set_session_id(backend_name, result["session_id"])
-    # 用真實用量校準字元→token 比例。ccb 載不進 tokenizer，但每次回覆都會
-    # 拿到真實的 prompt_tokens，用它反推比下次繼續猜準得多。
+    # 用真實 usage 校準 tokenizer/helper 不可用時的明示字元估算。
     usage = result.get("usage") or {}
     if usage.get("input") and usage.get("input_chars"):
         from .tokens import DEFAULT_CHARS_PER_TOKEN, calibrate
         conv.ui["chars_per_token"] = calibrate(
             conv.ui.get("chars_per_token", DEFAULT_CHARS_PER_TOKEN),
             usage["input_chars"], usage["input"])
+    if backend_name == "qwen" and usage.get("last_input"):
+        conv.ui["last_qwen_request_tokens"] = int(usage["last_input"])
+        conv.ui["last_qwen_request_scope"] = "observed-server-request"
 
     conv.add_assistant(backend_name, model or None, result["text"],
                        result["ok"], error, result["activities"],
                        images=stored_images, parts=parts,
-                       completion=result.get("completion"))
+                       completion=result.get("completion"),
+                       trace_id=result.get("trace_id"),
+                       turn_id=result.get("turn_id"),
+                       outcome=result.get("outcome"),
+                       evidence=result.get("evidence"),
+                       pending_work=result.get("pending_work"),
+                       durable_progress=result.get("durable_progress") or "",
+                       prompt_reference=result.get("prompt_reference"))
     # 成功、或雖失敗但模型已產出文字（代表它看過上下文）都推進水位線
     # （含自己剛給的回覆），避免下一輪把同段內容重送進同一個 session。
     if not result.get("resume_failed") and (result["ok"] or result["text"]):
@@ -476,5 +505,12 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
     emit({"type": "assistant_done", "backend": backend_name, "model": model,
           "text": result["text"], "ok": result["ok"], "error": error,
           "activities": result["activities"], "images": stored_images,
-          "parts": parts, "completion": result.get("completion") or {}})
+          "parts": parts, "completion": result.get("completion") or {},
+          "trace_id": result.get("trace_id"),
+          "turn_id": result.get("turn_id"),
+          "outcome": result.get("outcome"),
+          "evidence": result.get("evidence") or [],
+          "pending_work": result.get("pending_work") or [],
+          "durable_progress": result.get("durable_progress") or "",
+          "prompt_reference": result.get("prompt_reference") or {}})
     return result

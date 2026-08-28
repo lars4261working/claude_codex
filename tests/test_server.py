@@ -172,6 +172,72 @@ class FrontendRendererTest(unittest.TestCase):
         self.assertIn("https://candidate.example/", output)
 
 
+@unittest.skipUnless(shutil.which("node"), "需要 Node.js 執行 trace renderer 回歸")
+class FrontendTraceWindowTest(unittest.TestCase):
+    """產品 Web renderer 必須在碰 DOM 前先把巨型 payload 切成 window。"""
+
+    @classmethod
+    def setUpClass(cls):
+        html = (Path(server_mod.__file__).parent / "static" / "index.html").read_text(
+            encoding="utf-8")
+        start = html.index("function outcomeHtml(msg)")
+        end = html.index("function imagesHtml(images)", start)
+        cls.source = html[start:end]
+
+    @staticmethod
+    def run_node(source, exercise):
+        prelude = r"""
+function esc(value) {
+  return String(value == null ? "" : value)
+    .replaceAll("&", "&amp;").replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}
+const nodes = new Map();
+const document = { getElementById: id => nodes.get(id) || null };
+"""
+        result = subprocess.run(
+            [shutil.which("node"), "-e", prelude + source + exercise],
+            check=True, capture_output=True, text=True, timeout=5)
+        return json.loads(result.stdout)
+
+    def test_million_character_cjk_payload_is_windowed_and_navigable(self):
+        output = self.run_node(self.source, r"""
+const huge = ("中\u200b").repeat(500000);
+const html = activityHtml(huge);
+const id = [...tracePayloads.keys()][0];
+const body = { textContent: "" }; const position = { textContent: "" };
+nodes.set(id + "-body", body); nodes.set(id + "-position", position);
+tracePage(id, 1);
+process.stdout.write(JSON.stringify({
+  htmlLength: html.length,
+  storedLength: tracePayloads.get(id).text.length,
+  pageLength: body.textContent.length,
+  position: position.textContent,
+}));
+""")
+        self.assertLess(output["htmlLength"], 40000)
+        self.assertEqual(output["storedLength"], 1_000_000)
+        self.assertLessEqual(output["pageLength"], 32768)
+        self.assertTrue(output["position"].startswith("32768–"))
+
+    def test_outcome_badges_and_non_string_legacy_values_are_safe(self):
+        output = self.run_node(self.source, r"""
+const states = ["complete", "partial", "stopped", "blocked", "failed"]
+  .map(outcome => outcomeHtml({backend:"qwen", outcome,
+    evidence:[{verified:true}], pending_work: outcome === "complete" ? [] : ["x"]}));
+process.stdout.write(JSON.stringify({
+  states,
+  legacy: outcomeHtml({backend:"qwen"}),
+  objectActivity: activityHtml({legacy:[1,2]}),
+}));
+""")
+        for label, html in zip(("完成", "部分完成", "已停止", "受阻", "失敗"),
+                               output["states"]):
+            self.assertIn(label, html)
+        self.assertIn("舊記錄／未驗證", output["legacy"])
+        self.assertIn("object Object", output["objectActivity"])
+
+
 @unittest.skipUnless(shutil.which("node"), "需要 Node.js 執行圖片工作前端回歸")
 class FrontendImageJobTest(unittest.TestCase):
     """執行 index.html 的真實 job/shortcut JavaScript，不複製產品邏輯。"""
@@ -420,9 +486,16 @@ async function api(path, body) {{
 (async () => {
   const settings = {
     profiles: [], routes: {}, route_bias: "balanced",
+    qwen_model_variant: "mlx_8bit",
+    qwen_model_variants: {
+      mlx_8bit: { available: true, path: "/models/MLX-8bit" },
+    },
     qwen_writable_workers: true, image_preview_enabled: true,
   };
   renderSettings(settings);
+  const variant = $("setQwenVariant");
+  const variantInitial = variant.value;
+  const variantNote = $("qwenVariantNote").textContent;
   const worker = $("setWorkers");
   const preview = $("setImagePreview");
   const initialOn = worker.value;
@@ -441,9 +514,12 @@ async function api(path, body) {{
   await preview.onchange({ target: preview });
   preview.value = "off";
   await preview.onchange({ target: preview });
+  variant.value = "mlx_6bit";
+  await variant.onchange({ target: variant });
 
   process.stdout.write(JSON.stringify({ initialOn, initialOff,
-                                       previewOn, previewOff, apiCalls }));
+                                       previewOn, previewOff, variantInitial,
+                                       variantNote, apiCalls }));
 })().catch(error => { console.error(error); process.exit(1); });
 """
         output = self.run_node(prelude + self.settings_source + exercise)
@@ -451,11 +527,14 @@ async function api(path, body) {{
         self.assertEqual(output["initialOff"], "off")
         self.assertEqual(output["previewOn"], "on")
         self.assertEqual(output["previewOff"], "off")
+        self.assertEqual(output["variantInitial"], "mlx_8bit")
+        self.assertIn("MLX-8bit", output["variantNote"])
         self.assertEqual(output["apiCalls"], [
             {"path": "/api/settings", "body": {"qwen_writable_workers": True}},
             {"path": "/api/settings", "body": {"qwen_writable_workers": False}},
             {"path": "/api/settings", "body": {"image_preview_enabled": True}},
             {"path": "/api/settings", "body": {"image_preview_enabled": False}},
+            {"path": "/api/settings", "body": {"qwen_model_variant": "mlx_6bit"}},
         ])
 
 
@@ -911,6 +990,8 @@ class SettingsApiTest(unittest.TestCase):
         self.assertFalse(data["qwen_web_access"])
         self.assertIn("qwen_writable_workers", data)
         self.assertTrue(data["qwen_writable_workers"])
+        self.assertEqual(data["qwen_model_variant"], "original")
+        self.assertIn("mlx_8bit", data["qwen_model_variants"])
         self.assertIn("image_preview_enabled", data)
         self.assertFalse(data["image_preview_enabled"])
         names = [p["name"] for p in data["profiles"]]
@@ -922,6 +1003,14 @@ class SettingsApiTest(unittest.TestCase):
         self.assertTrue(res.get("ok"), res)
         self.assertEqual(res["settings"]["route_bias"], "local")
         self.assertEqual(api(self.base, "/api/settings")["route_bias"], "local")
+
+    def test_apply_mlx_variant_persists_and_rejects_gguf_name(self):
+        res = self.post({"qwen_model_variant": "mlx_6bit"})
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(res["settings"]["qwen_model_variant"], "mlx_6bit")
+        self.assertIn("重啟", res["message"])
+        rejected = self.post({"qwen_model_variant": "q6_k_m"})
+        self.assertIn("只能是", rejected.get("error", ""))
 
     def test_controlled_web_toggle_is_independent_from_shell_network(self):
         res = self.post({"qwen_web_access": True})

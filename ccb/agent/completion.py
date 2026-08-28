@@ -80,7 +80,8 @@ class CompletionContract:
 # and test events live in a nested context and must never be copied into the
 # parent journal; collecting a worker bundle is deliberately not a mutation.
 MUTATION_TOOLS = frozenset({
-    "write_file", "edit_file", "apply_patch", "merge_worker_patches",
+    "write_file", "edit_file", "edit_document", "apply_patch",
+    "merge_worker_patches",
 })
 
 

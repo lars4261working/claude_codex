@@ -13,6 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ccb.chat.backends import QwenBackend
+from ccb.agent import mcp as mcp_mod
 
 
 class _FakeQwenHandler(BaseHTTPRequestHandler):
@@ -103,7 +104,8 @@ class QwenBackendTest(unittest.TestCase):
         self.assertEqual(request["model"], "default_model")
         self.assertEqual(request["max_tokens"], 512)
         self.assertFalse(request["chat_template_kwargs"]["enable_thinking"])
-        self.assertEqual(request["messages"][-1]["content"], "測試問題")
+        self.assertTrue(request["messages"][-1]["content"].startswith("測試問題"))
+        self.assertIn("<agent_status", request["messages"][-1]["content"])
 
     def test_unavailable_external_server_is_clean_failure(self):
         # 先關閉假 server，再以 auto_start=False 驗證乾淨失敗、不嘗試啟動模型。
@@ -168,6 +170,83 @@ class QwenBackendTest(unittest.TestCase):
         self.assertTrue(result["ok"], result.get("error"))
         self.assertFalse(_FakeQwenHandler.requests[-1].get("tools"))
         self.assertEqual(result["completion"]["tool_pack"], "chat")
+
+    def test_existing_explicit_directory_overrides_generic_chat_pack(self):
+        with tempfile.TemporaryDirectory(prefix="ccb-explicit-path-") as tmp:
+            target = Path(tmp) / "kernel-tree"
+            target.mkdir()
+            (target / "Makefile").write_text("VERSION = 4\n")
+            result = QwenBackend().run(
+                f"{target} 這是什麼", None, None, tmp,
+                self._options(qwen_dynamic_tools=True), lambda *_: None)
+        self.assertTrue(result["ok"], result.get("error"))
+        names = self._tool_names(_FakeQwenHandler.requests[-1])
+        self.assertTrue({"list_dir", "read_file"} <= names)
+        self.assertEqual(result["completion"]["tool_pack"], "path-read")
+
+    def test_missing_explicit_path_fails_before_model_load(self):
+        before = len(_FakeQwenHandler.requests)
+        with tempfile.TemporaryDirectory(prefix="ccb-missing-path-") as tmp:
+            missing = Path(tmp) / "does-not-exist" / "main.c"
+            result = QwenBackend().run(
+                f"請讀取 {missing}", None, None, tmp,
+                self._options(qwen_dynamic_tools=True), lambda *_: None)
+        self.assertFalse(result["ok"])
+        self.assertIn("not-found", result["error"])
+        self.assertEqual(len(_FakeQwenHandler.requests), before)
+        self.assertEqual(result["completion"]["outcome"], "blocked")
+
+    def test_scope_candidate_is_routed_to_read_pack(self):
+        with tempfile.TemporaryDirectory(prefix="ccb-scope-root-") as root_tmp, \
+                tempfile.TemporaryDirectory(prefix="ccb-scope-extra-") as extra_tmp:
+            target = Path(extra_tmp) / "notes.md"
+            target.write_text("notes")
+            result = QwenBackend().run(
+                f"讀取 {target}", None, None, root_tmp,
+                self._options(qwen_dynamic_tools=True,
+                              qwen_extra_roots=[extra_tmp]), lambda *_: None)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertIn("read_file", self._tool_names(_FakeQwenHandler.requests[-1]))
+        self.assertEqual(result["completion"]["tool_pack"], "path-read")
+
+    def test_namespaced_mcp_tool_is_added_only_when_relevant(self):
+        server = mcp_mod.MCPServerConfig(
+            server_id="demo", command=("/usr/bin/false",), cwd=Path("."),
+            env={}, allowed_tools=frozenset({"echo"}), approval="first-use",
+            timeout=3, result_chars=2000)
+        tool = mcp_mod.MCPTool(
+            server_id="demo", remote_name="echo",
+            exposed_name="mcp__demo__echo",
+            description="Echo text through demo connector",
+            input_schema={"type": "object", "properties": {
+                "text": {"type": "string"}}, "required": ["text"]},
+            model_schema={"type": "object", "properties": {
+                "text": {"type": "string"}}, "required": ["text"],
+                "additionalProperties": False})
+        discovery = mcp_mod.MCPDiscovery(
+            servers={"demo": server}, tools=[tool])
+
+        with mock.patch("ccb.chat.backends.mcp_mod.discover",
+                        return_value=discovery):
+            result = QwenBackend().run(
+                "Please use the demo echo connector", None, None, ".",
+                self._options(qwen_dynamic_tools=True,
+                              qwen_mcp_enabled=True,
+                              qwen_mcp_servers={}), lambda *_: None)
+        self.assertTrue(result["ok"], result.get("error"))
+        names = self._tool_names(_FakeQwenHandler.requests[-1])
+        self.assertEqual(names, {"mcp__demo__echo"})
+        self.assertEqual(result["completion"]["tool_pack"], "chat+mcp")
+
+        with mock.patch("ccb.chat.backends.mcp_mod.discover",
+                        return_value=discovery):
+            result = QwenBackend().run(
+                "Hello, how are you?", None, None, ".",
+                self._options(qwen_dynamic_tools=True,
+                              qwen_mcp_enabled=True,
+                              qwen_mcp_servers={}), lambda *_: None)
+        self.assertTrue(result["ok"], result.get("error"))
+        self.assertFalse(_FakeQwenHandler.requests[-1].get("tools"))
 
     def test_explicit_allowlist_bypasses_dynamic_selection(self):
         result = QwenBackend().run(

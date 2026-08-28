@@ -101,17 +101,26 @@ def _cmd_recap(ctl, arg):
 
 
 def _cmd_context(ctl, arg):
-    stats = compact_mod.context_stats(ctl.conv)
+    stats = compact_mod.context_stats(ctl.conv, config=ctl.project.config)
     limit = int(ctl.project.config.get("qwen_history_chars", 240000))
     pct = int(stats["chars"] * 100 / limit) if limit else 0
-    ctl.notify_many([
+    lines = [
         f"目前對話：{stats['messages']} 則訊息、{stats['chars']:,} 字元"
-        f"（約 {stats['approx_tokens']:,} tokens）",
+        f"（{'精確' if stats['token_exact'] else '估算'} "
+        f"{stats['tokens']:,} tokens；範圍：已存對話＋角色模板）",
         f"  使用者 {stats['user_chars']:,} ‧ AI 回覆 {stats['assistant_chars']:,}"
         + (f" ‧ 摘要 {stats['summary_chars']:,}" if stats["summary_chars"] else ""),
         f"本機 Qwen 每回合重帶上限 {limit:,} 字元，目前用了 {pct}%",
+        ("tokenizer：" + stats["token_source"]
+         + (f"；fallback 原因：{stats['token_error']}"
+            if stats["token_error"] else "")),
         "太長時用 /compact 壓縮（會先備份，救得回來）",
-    ])
+    ]
+    observed = (ctl.conv.ui or {}).get("last_qwen_request_tokens")
+    if observed:
+        lines.insert(2, f"上次 Qwen 實際送入：{int(observed):,} tokens"
+                     "（伺服器觀測；可能含工具迴圈內容）")
+    ctl.notify_many(lines)
 
 
 # --------------------------------------------------------------- 輸出
@@ -411,7 +420,9 @@ COMMANDS: tuple[Command, ...] = (
     Command("/context", "上下文", "目前對話佔用多少上下文", _cmd_context),
     # ---- 輸出
     Command("/copy", "輸出", "複製回覆到剪貼簿", _cmd_copy, "[第幾則]"),
-    Command("/export", "輸出", "把對話匯出成 Markdown", _cmd_export, "[路徑]"),
+    Command("/export", "輸出", "匯出 Markdown（精簡／遮罩診斷／本機完整）",
+            _cmd_export,
+            "[concise|diagnostic-redacted|full-local] [路徑]"),
     Command("/search", "輸出", "在這個對話裡搜尋", _cmd_search, "<關鍵字>"),
     Command("/title", "輸出", "重新命名這個對話", _cmd_title, "[新標題]",
             ("/rename",)),

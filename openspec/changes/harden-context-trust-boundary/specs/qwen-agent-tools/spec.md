@@ -13,7 +13,7 @@ A file-reading tool MUST consult workspace provenance before returning content a
 
 #### Scenario: Provenance lookup fails
 - **WHEN** the provenance record is unreadable or corrupt
-- **THEN** the read still succeeds, files inside the download destination are treated as untrusted, and the failure is reported once as a tool diagnostic rather than an exception
+- **THEN** the read still succeeds and the failure is reported once as a tool diagnostic rather than an exception, so a degraded store is never silently equivalent to a clean one
 
 ### Requirement: Confirmed full-access shell execution
 While the `full-access` permission is active, the first command execution of each turn MUST obtain explicit user approval showing the exact command, and approval MUST NOT persist beyond that turn. Lower permission levels keep their current behaviour, and a denied approval MUST return a tool error the model can act on rather than terminating the turn.

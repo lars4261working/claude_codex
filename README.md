@@ -3,8 +3,8 @@
 讓 **Claude Code**、**Codex** 與本機 **Qwen3.8-27B** 在同一個專案裡
 **共享對話上下文**的本機橋接工具。Claude/Codex 沿用 Max Plan
 登入；Qwen 則是一個**有工具的本機代理**——能讀檔、改檔、搜尋、
-執行指令，以 MLX 在 Mac 上預設完全離線推理。只有你明確開啟受控 Web 或
-shell 網路後，搜尋詞／公開網頁或網路指令才會離開這台機器。
+執行指令，以 MLX 在 Mac 上預設完全離線推理。只有你明確開啟受控 Web、
+shell 網路或外部 MCP connector 後，資料或網路請求才可能離開這台機器。
 
 切換工具或模型時，**不需要手動複製貼上任何內容**。提供兩種使用方式：
 
@@ -38,14 +38,20 @@ shell 網路後，搜尋詞／公開網頁或網路指令才會離開這台機�
   （工具層開啟後一回合會呼叫模型多次，這不是整回合輸出上限）。
   **寫最終答案的那幾次呼叫另有預算**（`qwen_final_max_tokens`，預設 8192，
   且一律不思考）；真的還是寫不完會自動接續，不會把半句話丟給你。
-- **Qwen 工具層**：Qwen 不只是本機聊天，而是**有工具的本機代理**——18 個
+- **Qwen 工具層**：Qwen 不只是本機聊天，而是**有工具的本機代理**——20 個
   一般工具加 2 個 feature-gated parent worker 工具，涵蓋檔案、patch、Git、
-  測試、shell、規劃、探索、圖片與 Web；其中
+  測試、shell、規劃、探索、圖片、PDF/Office 與 Web；其中
   3 個受控 Web 工具預設關閉。它依 chat / read / coding / image / web 任務只注入
   必要工具；意圖不明才保守使用目前獲准的完整集合。它能實際
   讀寫專案檔案、套用 patch、解析測試結果及生圖。要看很多檔案才答得出來的問題
   可以派 `explore` 唯讀子代理去查，回到上下文的只有一段筆記，主對話不會被
   檔案原文塞爆。
+- **精確 token 與 connectors**：對話、system/history 和工具 schema 使用設定的
+  Qwen tokenizer/chat template 計數；含圖片時再由 MLX-VLM input-token endpoint
+  計入圖片前處理，失敗才明示估算。`read_document`/`edit_document` 可處理
+  PDF、DOCX、XLSX、PPTX。MCP 本機 stdio connectors 預設關閉，啟用後仍需固定
+  argv、per-server 工具 allowlist 與預設首次確認。完整設定與邊界見
+  [專題手冊](docs/QWEN_TOKENS_DOCUMENTS_MCP.md)。
 - **Qwen 可寫 worker**：乾淨且有有效 `HEAD` 的 Git 專案，可把一或兩項
   **確定互不相依、路徑不重疊**的修改交給隔離 worker。每個 worker 在同一 base
   的 detached 暫存 worktree 內工作，只交回有界文字 patch；主代理檢查 base、
@@ -253,11 +259,16 @@ ccb sync --recent        # 重新匯入最近一個 session
 |---|---|---|
 | `qwen_tools` | `true` | 關閉後退回純聊天模式，Qwen 不會讀檔、改檔、跑指令 |
 | `qwen_dynamic_tools` | `true` | 依 chat / read / coding / image 任務只注入必要工具；意圖不明時使用完整集合 |
+| `qwen_exact_tokens` | `true` | 用設定模型的 tokenizer/chat template 精確計數；失敗時才明示字元估算 |
+| `qwen_tokenizer_timeout` | `5` | tokenizer helper 單次等待秒數 |
 | `qwen_permission` | `"workspace-write"` | 權限等級：`read-only`（只讀）/ `workspace-write`（可在專案內寫檔與執行指令，預設）/ `full-access`（解除路徑邊界與危險指令攔截，等同把 shell 交給模型） |
 | `qwen_extra_roots` | `[]` | 額外的**唯讀**根目錄，允許在專案外讀取（寫入仍只能在專案內）；也可在對話中用 `/scope <目錄>` 臨時加，差別是 `/scope` 只在本次工作階段生效 |
 | `qwen_allow_network` | `false` | 預設離線；開啟後 `curl` / `git clone` / `pip install` 等網路指令才會放行 |
 | `qwen_web_access` | `false` | 獨立開啟受控的公開 HTTPS 搜尋、讀頁與下載；不會放行 shell 網路。搜尋 provider 為 best-effort DuckDuckGo HTML |
-| `qwen_tool_names` | `[]` | 只開放清單內的工具；空清單＝權限與 capability 允許的工具（18 個一般工具；另有 2 個 feature-gated parent worker 工具） |
+| `qwen_tool_names` | `[]` | 只開放清單內的工具；空清單＝權限與 capability 允許的工具（20 個一般工具；另有 2 個 feature-gated parent worker 工具） |
+| `qwen_mcp_enabled` | `false` | 啟用 user-configured 本機 MCP stdio servers；外部行程可能自行連網 |
+| `qwen_mcp_discovery_timeout` | `10` | 每個 MCP initialize/tools-list discovery 的秒數上限 |
+| `qwen_mcp_servers` | `{}` | 固定 argv、cwd/env、原始工具 allowlist、approval、timeout/result cap；格式見專題手冊 |
 | `qwen_bash_denylist` | `[]` | 專案自訂的指令黑名單（正規表示式），疊加在內建規則之上 |
 | `qwen_project_memory` | `true` | 是否把專案根的 `CLAUDE.md` / `AGENTS.md` / `QWEN.md` 載入系統提示詞 |
 | `qwen_max_iterations` | `20` | 一個回合最多幾輪「模型→工具→模型」；最後一輪會關閉工具，逼模型給出最終回答 |
@@ -330,6 +341,8 @@ claude_codex/
 │   │   ├── sandbox.py       #     工作區邊界、權限等級、危險指令攔截
 │   │   ├── limits.py        #     所有輸出上限與截斷（單一定義處）
 │   │   ├── tools.py         #     靜態工具 registry、動態工具包與實作
+│   │   ├── documents.py     #     PDF/Office Open XML 有界讀取與安全另存
+│   │   ├── mcp.py           #     opt-in MCP stdio discovery 與 per-turn runtime
 │   │   ├── web.py           #     受控 HTTPS、SSRF 防護、正文抽取與搜尋 adapter
 │   │   ├── checkpoint.py    #     未完成 Qwen 任務的最小化斷點與恢復
 │   │   ├── prompt.py        #     系統提示詞、專案記憶、代理狀態列
@@ -342,6 +355,8 @@ claude_codex/
 │   ├── chat/                #   統一對話介面（網頁 + 終端共用核心）
 │   │   ├── conversation.py  #     對話狀態、水位線、交接前言、持久化
 │   │   ├── compact.py       #     對話摘要與壓縮（/compact、/recap）
+│   │   ├── tokens.py        #     Qwen tokenizer/chat-template 精確計數與 fallback
+│   │   ├── token_worker.py  #     在 MLX venv 常駐的 tokenizer helper
 │   │   ├── backends.py      #     Claude / Codex CLI 與本機 Qwen MLX adapter
 │   │   ├── router.py        #     自動模式意圖分類（設定驅動：routes/router_backend/route_bias）
 │   │   ├── engine.py        #     回合引擎（chat/tui 共用：路由→交接→串流→生圖）
@@ -376,7 +391,7 @@ claude_codex/
 python3 tests/run_all.py
 ```
 
-目前自動探索共 882 個測試，最新完整回歸 `OK (skipped=4)`。
+目前自動探索共 930 個測試，最新完整回歸 `OK (skipped=4)`。
 自動測試**完全不呼叫真實模型、不碰你的真實資料**：
 後端用假 CLI / 假 MLX SSE server（可模擬慢速串流、大量 stderr、非零退出、
 resume 失敗、暫時性連線錯誤、SIGTERM 忽略等），來源目錄一律指向暫存目錄。
@@ -388,6 +403,8 @@ SIGKILL 升級、自動路由、生圖儲存與服務、路徑穿越防護、終
 ## 文件
 
 - [docs/QWEN38_CCB_FEATURES.md](docs/QWEN38_CCB_FEATURES.md) — Qwen3.8 與 ccb 現況能力、設定、邊界與驗證總覽
+- [docs/QWEN_TOKENS_DOCUMENTS_MCP.md](docs/QWEN_TOKENS_DOCUMENTS_MCP.md) — 精確 token、結構化文件與 MCP 的設定、安全邊界與範例
 - [docs/MASK_EDITOR_AUTO_SEGMENTATION_TODO.md](docs/MASK_EDITOR_AUTO_SEGMENTATION_TODO.md) — TUI／Web 遮罩繪製、自動人物／衣物分割的詳細實作代辦與驗收條件
+- [docs/QWEN_AGENT_PLATFORM_TODO.md](docs/QWEN_AGENT_PLATFORM_TODO.md) — 參考 Claurst／Claw Code 盤點後整理的 Agent 平台分期待辦、依賴、安全邊界與驗收條件
 - [docs/USAGE.md](docs/USAGE.md) — 詳細使用手冊：工作流、情境範例、FAQ、疑難排解
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 架構說明：資料流、檔案格式、設計決策

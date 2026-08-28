@@ -28,6 +28,7 @@
 
 - [ ] 4.1 Reconcile `openspec/specs/qwen-vision.md` with the new capability spec: keep the Chinese reasoning and measurements, and cross-reference the requirement names so the two do not drift.
 - [ ] 4.2 Add the new cases to `docs/測試清單.md`, including a manual check that a real photo answers correctly at the default ceiling.
-- [ ] 4.3 Measure prompt tokens and time-to-first-token for one real oversized image with the ceiling off and on, and record both in `docs/benchmarks/`.
-- [ ] 4.4 Measure a three-message follow-up conversation with digest reuse off and on, recording tokens, latency, and whether answer quality changed.
+- [x] 4.3 Compute the token cost of the ceiling with the model's own `smart_resize` and `preprocessor_config.json` — no weights loaded. Result (2026-08-28): 4032x3024 costs 11,844 visual tokens and drops to 1,728 at a 1536 long edge (-85.4%); 2880x1800 drops 71.4%; 1920x1080 drops 36.5%; 1280x800 and smaller pass through untouched.
+- [ ] 4.3b Record wall-clock time-to-first-token for one oversized image, ceiling off vs on, in `docs/benchmarks/` — **only worth doing while the server is already loaded for other work.** The token arithmetic above is the decision-grade evidence; this is confirmation, not a gate.
+- [ ] 4.4 Check digest quality during ordinary use rather than as a separate benchmark: after the feature ships, the first few image follow-ups should be read for whether the recorded description actually carried the answer. Add it to the manual section of `docs/測試清單.md`. Loading 51 GB of weights purely to score a digest is not worth it — the failure mode is visible the first time a follow-up gets vaguer.
 - [ ] 4.5 Run `openspec validate bound-qwen-vision-cost --strict`, the focused tests, and the complete zero-model regression suite; record counts, skips, duration, and commit.

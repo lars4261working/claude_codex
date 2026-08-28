@@ -33,6 +33,13 @@ DEFAULTS = {
     # 127.0.0.1 的 mlx_lm server；離開 ccb 時自動關閉。路徑可在
     # .ai-shared/config.json 覆寫，預設值對應本機常用的 LLM 目錄。
     "qwen_model_path": str(HOME / "Desktop" / "LLM類" / "LLM" / "Qwen3.8-27B"),
+    # 本機權重版本。三個選項都由 MLX-VLM 載入，保留相同的工具與看圖能力。
+    # MLX 的名稱是 8-bit / 6-bit；K_M 是 GGUF/llama.cpp 的量化命名，不能混用。
+    "qwen_model_variant": "original",  # original / mlx_8bit / mlx_6bit
+    "qwen_mlx_8bit_path": str(
+        HOME / "Desktop" / "LLM類" / "LLM" / "Qwen3.8-27B-MLX-8bit"),
+    "qwen_mlx_6bit_path": str(
+        HOME / "Desktop" / "LLM類" / "LLM" / "Qwen3.8-27B-MLX-6bit"),
     "qwen_python": str(HOME / "Desktop" / "LLM類" / "mlx-lm" / "bin" / "python"),
     # Qwen 的推論後端。權重本身是多模態的（Qwen3_5ForConditionalGeneration，
     # 帶 27 層 vision tower），能不能看圖取決於這裡：
@@ -45,6 +52,10 @@ DEFAULTS = {
     "qwen_vlm_python": str(HOME / "Desktop" / "LLM類" / "mlx-vlm" / "bin" / "python"),
     "qwen_base_url": "http://127.0.0.1:8766",
     "qwen_auto_start": True,
+    # 精確 context 計數不把 transformers 裝進 ccb；改由上面的 MLX venv 啟動
+    # 一個只載 tokenizer 的常駐 helper。失敗時 UI 會明確標成「估算」。
+    "qwen_exact_tokens": True,
+    "qwen_tokenizer_timeout": 5,
     # mlx_vlm 是開機就把權重預載完才開 /health，所以要給它比 mlx_lm 更長的時間
     "qwen_start_timeout": 600,
     # 防止長時間不停生成：預設關閉 thinking。max_tokens 是「單次模型呼叫」
@@ -96,6 +107,36 @@ DEFAULTS = {
     # 依 chat/read/coding/image 任務只注入必要工具；意圖不明或明確 allowlist 時
     # 保留完整集合。關掉可退回舊版「所有允許工具每回合全量注入」。
     "qwen_dynamic_tools": True,
+    # Qwen control plane rollout.  Journal shadowing is safe to enable first;
+    # enforcement/escalation/conflict checks stay independently reversible until
+    # their trajectory-prefix and retention suites have passed on this project.
+    "qwen_trajectory_journal": True,
+    "qwen_trajectory_enforce": False,
+    # When enforcement is enabled, select a deterministic fraction of turns.
+    # 100 preserves the historical meaning of qwen_trajectory_enforce=true;
+    # operators lower this during canary rollout.  The independent rollback bit
+    # disables active controls but deliberately leaves journal sidecars readable.
+    "qwen_trajectory_canary_percent": 100,
+    "qwen_control_plane_rollback": False,
+    "qwen_status_v2": True,
+    "qwen_capability_escalation": False,
+    "qwen_conflict_protection": False,
+    "qwen_quality_reviewer": False,
+    # Raw blobs can contain source, prompts or credentials.  The default trace is
+    # metadata + redacted previews; full-local capture is an explicit opt-in.
+    "qwen_trace_capture_raw": False,
+    "qwen_trace_retention_days": 30,
+    "qwen_trace_max_mb": 256,
+    "qwen_trace_inline_chars": 2000,
+    "qwen_export_default_mode": "concise",
+    "qwen_stream_idle_timeout": 120,
+    # Local MCP stdio connectors.  Disabled by default because enabling a server
+    # executes the user-configured command and that process may access external
+    # services independently of qwen_allow_network.  Each server must also carry
+    # an explicit per-server tool allowlist; see docs/QWEN38_CCB_FEATURES.md.
+    "qwen_mcp_enabled": False,
+    "qwen_mcp_discovery_timeout": 10,
+    "qwen_mcp_servers": {},
     # 專案自訂的指令黑名單（正規表示式，會疊在內建規則之上）
     "qwen_bash_denylist": [],
     # 額外的**唯讀**根目錄。要問「另一個資料夾裡那份文件在說什麼」時很需要，
@@ -125,6 +166,9 @@ DEFAULTS = {
     # 上下文超標要清掉較早的工具結果時，先叫模型把它們濃縮成一段筆記再清。
     # 關掉就退回「直接清掉」——比較快，但回合尾巴很可能手上已經沒有材料了。
     "qwen_compact_notes": True,
+    # full-access 每個回合的第一次 run_bash 要問過使用者。關掉等於回到
+    # 「切下去就整段對話敞開」，只在你完全信任這個專案時才關。
+    "qwen_full_access_confirm": True,
     # 一個回合最多幾輪「模型→工具→模型」；最後一輪會關掉工具逼出最終答案。
     # 兩份參考實作的**主迴圈都不設上限**（claw-code 是 usize::MAX，claurst 的
     # maxTurns 只用在子代理），輪數上限是 ccb 自己加的保險。但 12 太緊——
@@ -291,6 +335,101 @@ DEFAULTS = {
         "fast": {"claude": "haiku", "codex": "gpt-5"},
     },
 }
+
+
+_CONTROL_PLANE_BOOL_KEYS = (
+    "qwen_trajectory_journal",
+    "qwen_trajectory_enforce",
+    "qwen_control_plane_rollback",
+    "qwen_status_v2",
+    "qwen_capability_escalation",
+    "qwen_conflict_protection",
+    "qwen_quality_reviewer",
+    "qwen_trace_capture_raw",
+)
+
+
+def control_plane_config(raw: dict | None = None) -> dict:
+    """Return the validated control-plane slice of a project configuration.
+
+    Project config is deliberately tolerant of unknown/malformed user JSON.  The
+    control plane is a trust boundary, so it must not rely on Python truthiness
+    (for example ``"false"`` becoming true) or accept unbounded retention values.
+    Invalid values fall back to the documented defaults instead of raising.
+    """
+
+    source = dict(DEFAULTS)
+    if isinstance(raw, dict):
+        source.update(raw)
+    out: dict = {}
+    for key in _CONTROL_PLANE_BOOL_KEYS:
+        value = source.get(key)
+        out[key] = value if isinstance(value, bool) else DEFAULTS[key]
+
+    def bounded_int(key: str, low: int, high: int) -> int:
+        value = source.get(key)
+        # bool is an int subclass but is never a meaningful numeric setting.
+        if isinstance(value, bool):
+            return int(DEFAULTS[key])
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return int(DEFAULTS[key])
+        return max(low, min(high, parsed))
+
+    out["qwen_trace_retention_days"] = bounded_int(
+        "qwen_trace_retention_days", 0, 3650)
+    out["qwen_trace_max_mb"] = bounded_int("qwen_trace_max_mb", 1, 10240)
+    out["qwen_trace_inline_chars"] = bounded_int(
+        "qwen_trace_inline_chars", 256, 20000)
+    out["qwen_stream_idle_timeout"] = bounded_int(
+        "qwen_stream_idle_timeout", 10, 3600)
+    out["qwen_trajectory_canary_percent"] = bounded_int(
+        "qwen_trajectory_canary_percent", 0, 100)
+
+    mode = source.get("qwen_export_default_mode")
+    out["qwen_export_default_mode"] = (
+        mode if mode in {"concise", "diagnostic-redacted", "full-local"}
+        else DEFAULTS["qwen_export_default_mode"]
+    )
+    return out
+
+
+def control_plane_runtime_config(raw: dict | None = None, *,
+                                 cohort_key: str = "") -> dict:
+    """Resolve shadow/canary/rollback policy for one deterministic turn.
+
+    ``qwen_trajectory_journal`` is never changed here: rollback must preserve
+    sidecars for local audit.  Active status/escalation/conflict/reviewer controls
+    are disabled together only by the explicit emergency rollback switch.
+    """
+
+    import hashlib
+
+    out = control_plane_config(raw)
+    key = str(cohort_key or "default-control-plane-cohort")
+    bucket = int.from_bytes(
+        hashlib.sha256(key.encode("utf-8")).digest()[:8], "big") % 100
+    requested = bool(out["qwen_trajectory_enforce"])
+    percent = int(out["qwen_trajectory_canary_percent"])
+    selected = bool(requested and bucket < percent)
+    rollback = bool(out["qwen_control_plane_rollback"])
+    out["qwen_trajectory_enforce"] = bool(selected and not rollback)
+    if rollback:
+        for name in (
+                "qwen_status_v2", "qwen_capability_escalation",
+                "qwen_conflict_protection", "qwen_quality_reviewer"):
+            out[name] = False
+    out["rollout"] = {
+        "enforcement_requested": requested,
+        "canary_percent": percent,
+        "cohort_bucket": bucket,
+        "canary_selected": selected,
+        "rollback": rollback,
+        "effective_enforcement": out["qwen_trajectory_enforce"],
+        "journal_shadowing": bool(out["qwen_trajectory_journal"]),
+    }
+    return out
 
 
 # ---------------------------------------------------------------- 專案定位

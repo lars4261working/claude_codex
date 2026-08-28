@@ -11,7 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import ccb.claude_source as claude_source
 import ccb.codex_source as codex_source
 from ccb.chat.conversation import Conversation
-from ccb.config import Project
+from ccb.config import (DEFAULTS, Project, control_plane_config,
+                        control_plane_runtime_config)
 from ccb.context import Handoff
 from ccb.sync import run_sync
 
@@ -113,6 +114,77 @@ class RotationTest(unittest.TestCase):
         self.assertTrue(archives)
         self.assertIn("第 29 批", h.read())
         self.assertTrue(any("第 0 批" in a.read_text() for a in archives))
+
+
+class ControlPlaneConfigTest(unittest.TestCase):
+    def test_defaults_are_conservative_and_independently_reversible(self):
+        cfg = control_plane_config()
+        self.assertTrue(cfg["qwen_trajectory_journal"])
+        self.assertTrue(cfg["qwen_status_v2"])
+        self.assertFalse(cfg["qwen_trajectory_enforce"])
+        self.assertEqual(cfg["qwen_trajectory_canary_percent"], 100)
+        self.assertFalse(cfg["qwen_control_plane_rollback"])
+        self.assertFalse(cfg["qwen_capability_escalation"])
+        self.assertFalse(cfg["qwen_conflict_protection"])
+        self.assertFalse(cfg["qwen_quality_reviewer"])
+        self.assertFalse(cfg["qwen_trace_capture_raw"])
+        self.assertEqual(cfg["qwen_export_default_mode"], "concise")
+
+    def test_invalid_values_fall_back_or_are_bounded(self):
+        cfg = control_plane_config({
+            "qwen_trajectory_journal": "false",
+            "qwen_trace_retention_days": -50,
+            "qwen_trace_max_mb": 999999,
+            "qwen_trace_inline_chars": True,
+            "qwen_stream_idle_timeout": "nan",
+            "qwen_trajectory_canary_percent": 999,
+            "qwen_export_default_mode": "upload-everything",
+        })
+        self.assertEqual(cfg["qwen_trajectory_journal"],
+                         DEFAULTS["qwen_trajectory_journal"])
+        self.assertEqual(cfg["qwen_trace_retention_days"], 0)
+        self.assertEqual(cfg["qwen_trace_max_mb"], 10240)
+        self.assertEqual(cfg["qwen_trace_inline_chars"],
+                         DEFAULTS["qwen_trace_inline_chars"])
+        self.assertEqual(cfg["qwen_stream_idle_timeout"],
+                         DEFAULTS["qwen_stream_idle_timeout"])
+        self.assertEqual(cfg["qwen_trajectory_canary_percent"], 100)
+        self.assertEqual(cfg["qwen_export_default_mode"], "concise")
+
+    def test_valid_overrides_survive_normalization(self):
+        cfg = control_plane_config({
+            "qwen_trajectory_enforce": True,
+            "qwen_capability_escalation": True,
+            "qwen_trace_retention_days": "90",
+            "qwen_trace_inline_chars": 4096,
+            "qwen_export_default_mode": "diagnostic-redacted",
+        })
+        self.assertTrue(cfg["qwen_trajectory_enforce"])
+        self.assertTrue(cfg["qwen_capability_escalation"])
+        self.assertEqual(cfg["qwen_trace_retention_days"], 90)
+        self.assertEqual(cfg["qwen_trace_inline_chars"], 4096)
+        self.assertEqual(cfg["qwen_export_default_mode"],
+                         "diagnostic-redacted")
+
+    def test_canary_is_deterministic_and_rollback_preserves_shadow_journal(self):
+        raw = {"qwen_trajectory_enforce": True,
+               "qwen_trajectory_canary_percent": 37}
+        first = control_plane_runtime_config(raw, cohort_key="turn-A")
+        second = control_plane_runtime_config(raw, cohort_key="turn-A")
+        self.assertEqual(first["rollout"], second["rollout"])
+        self.assertEqual(first["qwen_trajectory_enforce"],
+                         first["rollout"]["canary_selected"])
+
+        rolled_back = control_plane_runtime_config({
+            **raw, "qwen_control_plane_rollback": True,
+            "qwen_status_v2": True,
+            "qwen_conflict_protection": True,
+        }, cohort_key="turn-A")
+        self.assertTrue(rolled_back["qwen_trajectory_journal"])
+        self.assertFalse(rolled_back["qwen_trajectory_enforce"])
+        self.assertFalse(rolled_back["qwen_status_v2"])
+        self.assertFalse(rolled_back["qwen_conflict_protection"])
+        self.assertTrue(rolled_back["rollout"]["rollback"])
 
 
 if __name__ == "__main__":

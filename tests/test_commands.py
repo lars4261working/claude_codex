@@ -144,7 +144,7 @@ class ContinueTaskCommandTest(unittest.TestCase):
         self.assertEqual(ctl.mode, "qwen")
         cfg = qwen.last_call["options"]["qwen"]
         self.assertTrue(cfg["resume_requested"])
-        self.assertEqual(cfg["resume_checkpoint"]["version"], 1)
+        self.assertEqual(cfg["resume_checkpoint"]["version"], 2)
 
     def test_status_shows_missing_effects_but_not_raw_paths(self):
         ctl = make_controller()

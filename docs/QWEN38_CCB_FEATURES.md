@@ -1,6 +1,6 @@
 # Qwen3.8 與 ccb 功能總覽
 
-> 現況日期：2026-08-25
+> 現況日期：2026-08-27
 > 範圍：`main` 分支上已實作、已測試的功能。這份是現況清單，不是 roadmap。
 
 ccb 是一個在同一專案中連接 Claude Code、Codex 與本機
@@ -14,9 +14,12 @@ Git、測試、shell、Web、圖片、任務續跑與受控 worker 能力。
 | 第一次安裝並看到可用結果 | [README 快速開始](../README.md#快速開始) |
 | 查目前已經會什麼、邊界在哪裡 | 本文件 |
 | 追蹤遮罩繪製與自動分割的下一階段 | [詳細實作代辦](MASK_EDITOR_AUTO_SEGMENTATION_TODO.md) |
+| 追蹤 Skills、ToolSearch、LSP、多 agent、hooks、進階 MCP 等下一階段 | [Agent 平台擴充待辦](QWEN_AGENT_PLATFORM_TODO.md) |
+| 使用精確 token、Office 文件與 MCP connectors | [專題手冊](QWEN_TOKENS_DOCUMENTS_MCP.md) |
 | 照步驟使用指令、設定與排錯 | [使用手冊](USAGE.md) |
 | 理解資料流、安全邊界與設計取捨 | [架構說明](ARCHITECTURE.md) |
 | 查自動化與真權重驗證證據 | [測試清單](測試清單.md) |
+| 查 trajectory、outcome、稽核匯出、評估與 rollout | [Qwen Agent 控制面](QWEN_CONTROL_PLANE.md) |
 
 ## 一頁總覽
 
@@ -34,7 +37,10 @@ Git、測試、shell、Web、圖片、任務續跑與受控 worker 能力。
    Claude   Codex   Qwen3.8-27B
    CLI      CLI      MLX server
                      │
-                     ├─ Agent harness + 18 個一般工具
+                     ├─ Agent harness + 20 個一般工具
+                     ├─ 精確 tokenizer / chat-template context 計數
+                     ├─ PDF / DOCX / XLSX / PPTX 結構化工具
+                     ├─ opt-in MCP stdio 動態 connectors
                      ├─ 視覺理解（mlx_vlm）
                      ├─ Qwen-Image 生圖／改圖／遮罩改圖
                      ├─ 斷點續跑、完成契約、驗證器
@@ -57,6 +63,10 @@ Git、測試、shell、Web、圖片、任務續跑與受控 worker 能力。
 | 生圖／改圖逐步預覽 | 已實作，預設關閉 | `image_preview_enabled` |
 | 未完成動作續跑 | 已實作，每對話一份最小化 checkpoint | `/continue` |
 | 可寫 worker | 已實作，最多 2 個、乾淨 Git 才能用 | Qwen parent tools |
+| Agent 控制面 | 已實作；journal shadow 預設開、enforcement 預設關 | `/status`、`/export`、`/continue` |
+| 精確 token 計數 | 已實作；失敗才明示估算 | `/context`、`/status`、請求預檢 |
+| 結構化文件 | PDF 讀取；DOCX/XLSX/PPTX 讀取與另存修改 | `read_document`、`edit_document` |
+| MCP connectors | 本機 stdio、預設關閉、allowlist＋首次確認 | `qwen_mcp_enabled` |
 
 ## 本專案目前的有效設定
 
@@ -72,6 +82,7 @@ Git、測試、shell、Web、圖片、任務續跑與受控 worker 能力。
 其他關鍵有效值：`qwen_server=mlx_vlm`、
 `qwen_permission=workspace-write`、`qwen_web_access=false`、
 `qwen_dynamic_tools=true`、`qwen_writable_workers=true`、
+`qwen_exact_tokens=true`、`qwen_mcp_enabled=false`、
 `qwen_max_iterations=20`、`qwen_turn_timeout=900`、
 `image_preview_enabled=false`、`route_bias=balanced`。
 
@@ -115,11 +126,17 @@ Git、測試、shell、Web、圖片、任務續跑與受控 worker 能力。
 | `qwen_final_max_tokens` | `8192` | 最終回答、熔斷與續寫呼叫；強制關閉 thinking |
 | `qwen_history_chars` | `240000` | 每回合重帶的近期對話上限 |
 | `qwen_context_chars` | `80000` | Agent 輪內訊息上限；超過後濃縮或清除較早工具結果 |
-| `context_window_tokens` | `120000` | UI 水位參考值，不是 tokenizer 回報的精確上限 |
+| `qwen_exact_tokens` | `true` | 使用相同 Qwen tokenizer 與 chat template 計數；不可用時明示估算 |
+| `qwen_tokenizer_timeout` | `5` | 常駐 tokenizer helper 單次等待秒數 |
+| `context_window_tokens` | `120000` | UI 百分比的保守參考視窗；分子可精確計數，但這個值不是模型硬上限 |
 
 有修檔、測試、下載或圖片輸出要求的回合是「動作任務」。
 即使專案開啟 thinking，這類回合也會關閉 thinking，避免長推導擠壓工具與最終答案預算。
 規劃、說明與審查任務才沿用開關。
+
+純文字、system/history 與工具 schema 會套用模型自己的 chat template 精確計數；
+含圖請求再由 MLX-VLM 的 input-token endpoint 計入圖片前處理。服務完成後的 usage
+仍是最終觀測值。完整 scope 與 fallback 說明見[專題手冊](QWEN_TOKENS_DOCUMENTS_MCP.md#精確-token-計數)。
 
 ## Qwen Agent harness
 
@@ -154,7 +171,8 @@ harness 會給有界的回修機會；仍沒完成時會回報缺少效果，而
 
 ### 工具目錄
 
-一般 registry 有 18 個工具；另有 2 個只對 parent 開放的 worker 工具。
+一般 registry 有 20 個工具；另有 2 個只對 parent 開放的 worker 工具；MCP 工具
+不進全域 registry，只存在於探索成功的當回合。
 
 | 類型 | 工具 | 邊界 |
 |---|---|---|
@@ -164,7 +182,9 @@ harness 會給有界的回修機會；仍沒完成時會回報缺少效果，而
 | Git | `git_status`、`git_diff` | 只讀、不經一般 shell |
 | 測試與指令 | `run_tests`、`run_bash` | 測試會返回 runner、退出碼、耗時與 pass/fail 數；shell 受 denylist 與網路開關限制 |
 | 圖片 | `generate_image` | 需要寫入權限與完整圖片環境 |
+| 結構化文件 | `read_document`、`edit_document` | PDF/DOCX/XLSX/PPTX 有界解析；Office 只另存新檔，PDF 不修改 |
 | 受控 Web | `web_search`、`read_webpage`、`download_file` | 需 `qwen_web_access=true`；下載另需寫入權限 |
+| MCP connectors | `mcp__<server>__<tool>` | opt-in 本機 stdio、固定 argv、per-server allowlist、預設首次確認 |
 | Parent worker | `run_writable_workers`、`merge_worker_patches` | 功能開啟、backend 生命週期完整、乾淨 Git 才提供 |
 
 `qwen_dynamic_tools=true` 時不會每輪都塞入全部 schema：
@@ -174,6 +194,9 @@ harness 會給有界的回修機會；仍沒完成時會回報缺少效果，而
 - `coding`：`read` 加寫入、patch、測試、shell 與可用的 parent worker。
 - `image`：`generate_image` 與 `todo`；訊息沒有附圖時可另給 `read_file`。
 - `web`：研究只給 search/read；只有明確下載意圖才加 `download_file`。
+- `document-read` / `document-write`：只加入結構化文件、協調與必要寫入工具。
+- MCP：只有 server/tool 名稱或描述和本回合有詞彙命中才附加；手動 allowlist 或
+  `full` pack 才保留所有已授權的動態工具。
 - 實作或網路意圖交疊時組合必要工具；無法可靠分類時保留目前權限允許的完整集合。
 
 ### 權限與安全邊界
@@ -373,27 +396,42 @@ swap 都會影響耗時，不是 SLA。
 `download_file` 只在 workspace 原子建立新檔，不覆寫、解壓、開啟或執行，
 並可選擇驗證 SHA-256。
 
+## 結構化文件與 MCP
+
+PDF、DOCX、XLSX、PPTX 的格式矩陣、操作 JSON、archive limits，以及 MCP server
+設定、protocol lifecycle、approval 與 non-goals，集中在
+[精確 token、結構化文件與 MCP](QWEN_TOKENS_DOCUMENTS_MCP.md)。
+
 ## 目前還沒有的能力
 
 以下是產品邊界，不是介面被藏起來：
 
 - 沒有 JavaScript browser、網頁點擊、登入、cookie、表單、上傳或 Cloudflare 繞過。
 - 沒有 macOS GUI / Computer Use。
-- 沒有 MCP、應用程式 connector 或動態工具發現；Qwen 工具來自靜態 registry。
-- 沒有 PDF、Word、Excel、PowerPoint 的結構化解析或編輯工具。
+- MCP 目前只有 user-configured 本機 stdio；沒有遠端 Streamable HTTP/SSE、OAuth、
+  resources/prompts、server sampling/elicitation 或 connector marketplace。
+- 文件工具不支援舊版 `.doc/.xls/.ppt`、OCR、PDF 修改、macro、comments、追蹤修訂、
+  圖表語意編輯或 pixel-perfect Office rendering。
 - 沒有音訊與影片生成；Qwen3.8 視覺入口目前只接圖片。
 - 沒有內建 Web canvas 遮罩繪製器；`/inpaint` 目前仍要提供已準備好的同尺寸黑白 mask。
 - 沒有人物／衣物自動分割或自動產生初始 mask；這兩項的實作邊界、工作分解與驗收條件見[詳細代辦](MASK_EDITOR_AUTO_SEGMENTATION_TODO.md)。
 - 圖片 job 與 writable worker bundle 不能跨 ccb 重啟續跑。Qwen 一般動作 checkpoint 可續跑，但不重播舊 shell 或 worker bundle。
 - 可寫 worker 不是通用多 agent 平台；只有最多 2 個明確、獨立、不重疊的程式修改。
+- 沒有 Qwen-native Skills／ToolSearch、workspace LSP、agent lifecycle hooks、session branching、
+  rich diff／plan approval、NotebookEdit、本機 plugin runtime 或 reviewed durable memory。
+  這些能力的依賴、分期與驗收條件見 [Agent 平台擴充待辦](QWEN_AGENT_PLATFORM_TODO.md)。
 - 本機 27B 在高歧義、大範圍重構或需要大量工具選擇時，仍不等同於雲端前沿模型。完成契約與動態工具包能降低失敗，不能消除模型能力差異。
-- TUI 的 context 百分比來自保守參考視窗與字元估算，不是 Qwen tokenizer 的精確 token 計數。
+- TUI 的 token 分子已用 Qwen tokenizer 精確計數；`context_window_tokens` 仍是可調的
+  保守參考視窗，不宣稱等於模型硬上限。helper 不可用時畫面會明確標示估算。
 
 ## 驗證狀態
 
 ### 自動化測試
 
-- 2026-08-25 最新完整回歸：`882 tests`，`OK (skipped=4)`，133.171 秒。
+- 2026-08-27 最新完整回歸：`1030 tests`，`OK (skipped=4)`，140.787 秒。
+- 控制平面另通過 4/4 個觀察對話前綴 replay、16 個評估框架測試，以及 digest 為
+  `91c4da79489c79da3091744f49b9128dce0ef3f1a74ba847fe80b12853ccfeb5`
+  的 prompt/tool-schema snapshot 比對；真實 Qwen／強模型交叉矩陣尚未執行。
 - 自動測試使用 fake Claude/Codex CLI、fake MLX SSE server 與暫存目錄，不載入真權重、不碰使用者資料。
 - 圖片環境另直接跑 4 個 Pillow/MLX mask 測試，包括 `(1, 6, 64)` Qwen packed-mask layout。
 
@@ -404,6 +442,9 @@ swap 都會影響耗時，不是 SLA。
 | Qwen 檔案工具 | `read_file` 問答與離線 shell 拒絕案例均通過 |
 | Qwen vision | 純文字、thinking、tool call、tool result 回填、本機路徑圖片、data URI 共 7 類入口驗過 |
 | Qwen writable workers | 自啟 MLX cap=2 時實測 peak HTTP streams=2；兩份 patch 原子合併、parent test 通過、replay 拒絕 |
+| Qwen token helper | 本機設定的 Qwen tokenizer parity smoke 通過；工具 schema 與 fallback/cache 有自動測試 |
+| 結構化文件 | synthetic PDF/DOCX/XLSX/PPTX 的讀取、修改、preservation 與 hostile package 測試通過 |
+| MCP | fake stdio server 的 negotiation、pagination、allowlist、approval、call、timeout、result cap、cleanup 測試通過 |
 | Qwen 生圖 | 768×768 快取熱身後 36 秒，內容與 prompt 一致 |
 | Qwen 整圖改圖 | 1328×1328 的 8-step Lightning 改手勢成功，未指定元素目視保留 |
 | Qwen 遮罩改圖 | 裙子改寬褲成功，黑區像素差異為 0，preview 1–8 順序發布 |
@@ -415,6 +456,7 @@ python3 -m unittest discover -s tests
 PYTHONDONTWRITEBYTECODE=1 \
   ~/Desktop/qwen_2512/.venv/bin/python -m unittest tests.test_image_mask -v
 openspec validate add-image-masking-and-previews --strict
+openspec validate add-exact-tokens-office-mcp --strict
 ```
 
 真模型耗時、輸出路徑與每次當場更正的原因見 [測試清單](測試清單.md)。
@@ -432,11 +474,18 @@ openspec validate add-image-masking-and-previews --strict
 | 自動路由 | `ccb/chat/router.py` |
 | 對話與水位線 | `ccb/chat/conversation.py` |
 | Qwen 服務生命週期 | `ccb/chat/backends.py` |
+| 精確 token 與 image-aware 預檢 | `ccb/chat/tokens.py`、`ccb/chat/token_worker.py`、`ccb/agent/client.py` |
 | Agent 主迴圈 | `ccb/agent/loop.py` |
 | 完成契約 | `ccb/agent/completion.py` |
 | 工具與動態工具包 | `ccb/agent/tools.py` |
+| PDF／Office 結構化讀寫 | `ccb/agent/documents.py` |
+| MCP stdio discovery/runtime | `ccb/agent/mcp.py` |
 | 路徑、權限與 shell 邊界 | `ccb/agent/sandbox.py` |
 | 任務 checkpoint | `ccb/agent/checkpoint.py` |
+| trajectory/status/outcome/evidence | `ccb/agent/trajectory.py`、`status.py`、`outcome.py`、`evidence.py`、`verifier.py` |
+| path ownership/read version | `ccb/agent/ownership.py`、`ccb/agent/read_versions.py` |
+| 控制面評估與 snapshot | `ccb/agent/evaluation.py`、`scripts/evaluate_qwen_control_plane.py` |
+| Markdown 稽核匯出 | `ccb/chat/export.py` |
 | 可寫 worker | `ccb/agent/workers.py`、`ccb/agent/worker_runtime.py` |
 | 受控 Web | `ccb/agent/web.py` |
 | 圖片 runner | `ccb/imagegen.py`、`ccb/qwen_masked_edit_runner.py` |

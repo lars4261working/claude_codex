@@ -70,6 +70,15 @@
   .msg .errline { color: var(--err); font-size: 13px; margin-top: 6px; }
   .activity { font-size: 12px; color: var(--dim); margin: 2px 0 2px 4px; }
   .activity.think { font-style: italic; opacity: .78; }
+  .outcome { font-size: 11px; border: 1px solid var(--border); border-radius: 10px;
+             padding: 1px 7px; color: var(--dim); }
+  .outcome.complete { color: #45b97c; }
+  .outcome.partial, .outcome.stopped { color: #d4a72c; }
+  .outcome.blocked, .outcome.failed { color: #e06c75; }
+  .outcome.legacy { opacity: .75; }
+  .trace-window { margin: 3px 0; color: var(--dim); font-size: 12px; }
+  .trace-window pre { max-height: 18rem; overflow: auto; white-space: pre-wrap; }
+  .trace-window button { margin: 3px 5px 0 0; }
   details.think {
     margin: 4px 0 4px 4px; font-size: 12px; color: var(--dim);
     border-left: 2px solid var(--border); padding-left: 8px;
@@ -284,6 +293,15 @@
     <fieldset>
       <legend>本機 Qwen 的工具層</legend>
       <div class="row">
+        <label for="setQwenVariant">模型權重</label>
+        <select id="setQwenVariant">
+          <option value="original">原始 BF16（MLX-VLM）</option>
+          <option value="mlx_8bit">MLX 8-bit</option>
+          <option value="mlx_6bit">MLX 6-bit（建議）</option>
+        </select>
+      </div>
+      <div class="row"><div class="note" id="qwenVariantNote"></div></div>
+      <div class="row">
         <label for="setTools">工具</label>
         <select id="setTools">
           <option value="on">啟用（可讀檔、改檔、跑指令）</option>
@@ -312,6 +330,14 @@
           <option value="on">允許（公開 HTTPS 搜尋／讀頁／下載）</option>
         </select>
       </div>
+      <div class="row">
+        <label for="setMcp">MCP connectors</label>
+        <select id="setMcp">
+          <option value="off">關閉（預設）</option>
+          <option value="on">啟用設定檔中的本機 stdio servers</option>
+        </select>
+      </div>
+      <div class="row"><div class="note">Server 指令、環境變數與工具 allowlist 只從 <code>.ai-shared/config.json</code> 讀取，不接受模型臨時建立。</div></div>
       <div class="row">
         <label for="setNet">shell 網路</label>
         <select id="setNet">
@@ -439,7 +465,9 @@ const $ = id => document.getElementById(id);
 
 // ---------------- 安全渲染（先跳脫再輕量 markdown）----------------
 function esc(s) {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  s = String(s == null ? "" : s);
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 function safeSourceLinks(s) {
   // 只把完整的 HTTPS Markdown link 變成 anchor。URL 的引號、括號與空白
@@ -487,6 +515,58 @@ function backendLabel(b) {
   return ({ claude: "Claude", codex: "Codex", qwen: "Qwen" })[b] || b;
 }
 
+function outcomeHtml(msg) {
+  const labels = { complete: "完成", partial: "部分完成", stopped: "已停止",
+                   blocked: "受阻", failed: "失敗", running: "執行中" };
+  const state = labels[msg.outcome];
+  if (!state) return msg.backend === "qwen"
+    ? `<span class="outcome legacy">舊記錄／未驗證</span>` : "";
+  const evidence = Array.isArray(msg.evidence) ? msg.evidence : [];
+  const verified = evidence.filter(e => e && e.verified).length;
+  const pending = Array.isArray(msg.pending_work) ? msg.pending_work.length : 0;
+  const trace = msg.turn_id || msg.trace_id || "";
+  const title = trace ? ` title="${esc(trace)}"` : "";
+  return `<span class="outcome ${esc(msg.outcome)}"${title}>${state} · ` +
+         `證據 ${verified}/${evidence.length} · 待處理 ${pending}</span>`;
+}
+
+const tracePayloads = new Map();
+let tracePayloadSeq = 0;
+const TRACE_PAGE_CHARS = 32768;
+
+function traceWindowHtml(text, label) {
+  text = String(text == null ? "" : text);
+  if (text.length <= 2000)
+    return `<div class="activity">${esc(label)} ${esc(text)}</div>`;
+  const id = `trace-${++tracePayloadSeq}`;
+  tracePayloads.set(id, { text, offset: 0 });
+  const preview = text.slice(0, 300).replace(/\s+/g, " ");
+  const first = text.slice(0, TRACE_PAGE_CHARS);
+  return `<details class="trace-window"><summary>${esc(label)} ${esc(preview)}…` +
+         `（點擊展開分頁）</summary><pre id="${id}-body">${esc(first)}</pre>` +
+         `<button onclick="event.stopPropagation();tracePage('${id}',-1)">上一頁</button>` +
+         `<button onclick="event.stopPropagation();tracePage('${id}',1)">下一頁</button>` +
+         `<span id="${id}-position">0–${first.length} / ${text.length}</span></details>`;
+}
+
+function tracePage(id, direction) {
+  const state = tracePayloads.get(id);
+  if (!state) return;
+  const max = Math.max(0, state.text.length - TRACE_PAGE_CHARS);
+  state.offset = Math.max(0, Math.min(max,
+    state.offset + Number(direction || 0) * TRACE_PAGE_CHARS));
+  const page = state.text.slice(state.offset, state.offset + TRACE_PAGE_CHARS);
+  const body = document.getElementById(id + "-body");
+  const position = document.getElementById(id + "-position");
+  if (body) body.textContent = page;
+  if (position) position.textContent = `${state.offset}–${state.offset + page.length} / ${state.text.length}`;
+}
+
+function activityHtml(value) {
+  const text = String(value == null ? "" : value);
+  return traceWindowHtml(text, text.startsWith("💭") ? "" : "⚙");
+}
+
 function imagesHtml(images) {
   if (!images || !images.length) return "";
   return `<div class="imgs">` + images.map(rel =>
@@ -511,7 +591,8 @@ function addMessage(msg) {
   if (msg.role === "assistant") {
     const b = msg.backend || "claude";
     whoHtml = `<div class="who"><span class="chip ${b}">${backendLabel(b)}</span>` +
-              (msg.model ? `<span>${esc(msg.model)}</span>` : "") + `</div>`;
+              (msg.model ? `<span>${esc(msg.model)}</span>` : "") +
+              outcomeHtml(msg) + `</div>`;
   }
   let bodyHtml;
   if (msg.parts && msg.parts.length) {
@@ -520,24 +601,32 @@ function addMessage(msg) {
     let think = [];
     const flushThink = () => {
       if (!think.length) return;
-      chunks.push(`<details class="think"><summary>💭 思考 ${think.length} 段（點擊展開）` +
-                  `</summary><div class="lines">` +
-                  think.map(t => `<div class="line">${esc(t)}</div>`).join("") +
-                  `</div></details>`);
+      const joined = think.join("\n");
+      if (joined.length > 2000) {
+        chunks.push(traceWindowHtml(joined, `💭 思考 ${think.length} 段`));
+      } else {
+        chunks.push(`<details class="think"><summary>💭 思考 ${think.length} 段（點擊展開）` +
+                    `</summary><div class="lines">` +
+                    think.map(t => `<div class="line">${esc(t)}</div>`).join("") +
+                    `</div></details>`);
+      }
       think = [];
     };
-    msg.parts.forEach(part => {
-      if (part.t === "act" && (part.v || "").startsWith("💭")) { think.push(part.v); return; }
+    msg.parts.forEach(rawPart => {
+      const part = rawPart && typeof rawPart === "object"
+        ? rawPart : { t: "act", v: rawPart };
+      const value = String(part.v == null ? "" : part.v);
+      if (part.t === "act" && value.startsWith("💭")) { think.push(value); return; }
       flushThink();
-      if (part.t === "act") chunks.push(`<div class="activity">⚙ ${esc(part.v)}</div>`);
-      else if (part.t === "img") chunks.push(imagesHtml([part.v]));
-      else if ((part.v || "").trim()) chunks.push(`<div class="body">${renderMarkdown(part.v)}</div>`);
+      if (part.t === "act") chunks.push(activityHtml(value));
+      else if (part.t === "img") chunks.push(imagesHtml([value]));
+      else if (value.trim()) chunks.push(`<div class="body">${renderMarkdown(value)}</div>`);
     });
     flushThink();
     bodyHtml = `<div class="stream">` + chunks.join("") + `</div>`;
   } else {
     bodyHtml = (msg.activities || [])
-      .map(a => activityNode(a).outerHTML).join("") +
+      .map(a => activityHtml(a)).join("") +
       `<div class="body">${renderMarkdown(msg.text || "")}</div>` +
       imagesHtml(msg.images);
   }
@@ -616,6 +705,12 @@ function appendThought(block, text) {
   block.querySelector("summary").textContent = `💭 思考 ${n} 段（點擊展開）`;
 }
 function activityNode(text) {
+  text = String(text == null ? "" : text);
+  if (text.length > 2000) {
+    const template = document.createElement("template");
+    template.innerHTML = activityHtml(text);
+    return template.content.firstElementChild;
+  }
   const div = document.createElement("div");
   const think = text.startsWith("💭");
   div.className = think ? "activity think" : "activity";
@@ -663,7 +758,10 @@ function finishPending(ev) {
   addMessage({ role: "assistant", backend: ev.backend, model: ev.model,
                text: ev.text, ok: ev.ok, error: ev.error,
                activities: ev.activities || [], images: ev.images || [],
-               parts: ev.parts || [] });
+               parts: ev.parts || [], outcome: ev.outcome,
+               trace_id: ev.trace_id, turn_id: ev.turn_id,
+               evidence: ev.evidence || [], pending_work: ev.pending_work || [],
+               durable_progress: ev.durable_progress || "" });
 }
 
 // ---------------- 後端 / 模型控制 ----------------
@@ -791,6 +889,7 @@ function renderSidebar(st) {
 
 let appliedDefaults = false;
 function renderState(st) {
+  tracePayloads.clear();
   if (st.error) { alert(st.error); return; }
   $("projectName").textContent = st.project;
   defaultModels = st.default_models || defaultModels;
@@ -913,6 +1012,18 @@ function connectSSE() {
     } else if (ev.type === "status") {
       // 圖片步數／心跳只覆寫單一狀態，不在對話泡泡每 15 秒新增一行。
       setBusy(true, ev.payload || "處理中…");
+    } else if (ev.type === "agent_status") {
+      // 由 append-only journal 投影，而非猜測活動文字。它是暫態狀態，
+      // 不寫進對話泡泡，避免重連或長任務製造大量重複訊息。
+      const p = ev.payload && typeof ev.payload === "object" ? ev.payload : {};
+      const c = p.counters && typeof p.counters === "object" ? p.counters : {};
+      const x = p.pending && typeof p.pending === "object" ? p.pending : {};
+      const evi = p.evidence && typeof p.evidence === "object" ? p.evidence : {};
+      const waiting = (Array.isArray(x.calls) ? x.calls.length : 0)
+                    + (Array.isArray(x.workers) ? x.workers.length : 0);
+      setBusy(true, `${p.phase || "running"}：模型 ${Number(c.model_rounds || 0)} 輪、` +
+                    `工具 ${Number(c.tool_calls || 0)} 次、驗證 ${Number(evi.verified || 0)}、` +
+                    `待處理 ${waiting}`);
     } else if (ev.type === "image") {
       pendingImage(ev.payload);
     } else if (ev.type === "image_preview") {
@@ -990,10 +1101,17 @@ function renderSettings(s) {
   warn.textContent = "⚠ 沒有任何類別會路由到 Qwen——「自動」模式下永遠不會用到本機模型。";
 
   // Qwen 工具層
+  const variant = s.qwen_model_variant || "original";
+  $("setQwenVariant").value = variant;
+  const variantInfo = (s.qwen_model_variants || {})[variant] || {};
+  $("qwenVariantNote").textContent = variantInfo.available
+    ? `已找到：${variantInfo.path || "模型權重"}`
+    : `尚未找到：${variantInfo.path || "請先在 config.json 設定模型路徑"}`;
   $("setTools").value = s.qwen_tools ? "on" : "off";
   $("setWorkers").value = s.qwen_writable_workers ? "on" : "off";
   $("setQperm").value = s.qwen_permission || "workspace-write";
   $("setWeb").value = s.qwen_web_access ? "on" : "off";
+  $("setMcp").value = s.qwen_mcp_enabled ? "on" : "off";
   $("setNet").value = s.qwen_allow_network ? "on" : "off";
   $("setMemory").value = s.qwen_project_memory ? "on" : "off";
   $("setThink").value = s.qwen_enable_thinking ? "on" : "off";
@@ -1007,14 +1125,18 @@ function renderSettings(s) {
   $("setWindow").value = s.context_window_tokens || 120000;
   $("setWindow").disabled = !s.auto_compact;
   $("ctxNote").textContent =
-    "字元→token 的比例會用每次回覆回報的真實用量自動校準，不必自己算。";
+    "純文字與工具 schema 使用 Qwen tokenizer/chat template 精確計數；圖片請求由 MLX input-token 端點計數。不可用時會明確標成估算。";
   const qwarn = [];
+  if (variantInfo.available === false)
+    qwarn.push("⚠ 選定的 Qwen MLX 模型目錄尚不存在；第一次使用時會拒絕啟動並顯示缺少的路徑。");
   if (s.qwen_permission === "full-access")
     qwarn.push("⚠ full-access：路徑邊界與危險指令攔截全部解除，等同把 shell 交給模型。");
   if (s.qwen_allow_network)
     qwarn.push("⚠ 已允許 shell 網路：curl、remote Git 與安裝指令可以連線。");
   if (s.qwen_web_access)
     qwarn.push("⚠ 已允許受控 Web：搜尋詞與讀取的公開網頁會離開本機。");
+  if (s.qwen_mcp_enabled)
+    qwarn.push("⚠ 已啟用 MCP：設定的 server 是外部行程，可能自行讀寫或連網，不受 shell 網路開關約束。");
   $("qwenWarn").style.display = qwarn.length ? "block" : "none";
   $("qwenWarn").innerHTML = qwarn.map(esc).join("<br>");
 
@@ -1051,10 +1173,12 @@ document.addEventListener("keydown", (e) => {
 $("setProfile").onchange = (e) => applySetting({ prompt_profile: e.target.value });
 $("setBias").onchange = (e) => applySetting({ route_bias: e.target.value });
 $("setRouter").onchange = (e) => applySetting({ router_backend: e.target.value });
+$("setQwenVariant").onchange = (e) => applySetting({ qwen_model_variant: e.target.value });
 $("setTools").onchange = (e) => applySetting({ qwen_tools: e.target.value === "on" });
 $("setWorkers").onchange = (e) => applySetting({ qwen_writable_workers: e.target.value === "on" });
 $("setQperm").onchange = (e) => applySetting({ qwen_permission: e.target.value });
 $("setWeb").onchange = (e) => applySetting({ qwen_web_access: e.target.value === "on" });
+$("setMcp").onchange = (e) => applySetting({ qwen_mcp_enabled: e.target.value === "on" });
 $("setNet").onchange = (e) => applySetting({ qwen_allow_network: e.target.value === "on" });
 $("setMemory").onchange = (e) => applySetting({ qwen_project_memory: e.target.value === "on" });
 $("setThink").onchange = (e) => applySetting({ qwen_enable_thinking: e.target.value === "on" });

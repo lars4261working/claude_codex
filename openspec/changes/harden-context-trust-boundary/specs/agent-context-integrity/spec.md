@@ -23,8 +23,8 @@ A message carrying the agent status MUST hold at most one status block after any
 - **THEN** the message contains exactly one status block and its length does not grow with the number of rounds
 
 #### Scenario: Message already carries a stranded fragment
-- **WHEN** the target message contains an unmatched or duplicated status fragment persisted before this change
-- **THEN** the next injection removes the fragment and leaves exactly one well-formed block
+- **WHEN** the target message contains unmatched or duplicated status delimiters persisted before this change
+- **THEN** the next injection removes those orphaned delimiters and leaves exactly one well-formed block, without deleting text the user wrote
 
 #### Scenario: Target message carries image parts
 - **WHEN** the target message content is a parts list that includes images
@@ -41,9 +41,9 @@ Content that entered the workspace from the network MUST retain its untrusted pr
 - **WHEN** a file that the user or repository created is read
 - **THEN** the result is returned as today, without an untrusted boundary, so the marker keeps its meaning
 
-#### Scenario: Provenance record is missing
-- **WHEN** a file inside the download destination has no provenance entry
-- **THEN** it is treated as unknown rather than trusted, and the boundary is applied
+#### Scenario: Provenance record cannot be read
+- **WHEN** the provenance record is unreadable, oversized, or corrupt
+- **THEN** reads still succeed, the turn states once that origin cannot be determined, and no absent record is presented as evidence that a file is trustworthy
 
 ### Requirement: Delegated notes inherit their worst source
 A subagent note returned to a parent Harness MUST carry the untrusted boundary when that subagent consumed any network source, and MUST name those sources.

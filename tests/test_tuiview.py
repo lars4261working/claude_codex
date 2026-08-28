@@ -3,12 +3,15 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from ccb.chat import tuiview as tuiview_mod
 from ccb.chat.tuiview import (IMAGE_HIT_PREFIX, activity_key, build_lines,
                              build_lines_with_hits, char_width, col_slice,
-                             display_width, thinking_key, wrap_text)
+                             display_width, thinking_key, wrap_text,
+                             WINDOW_HIT_PREFIX)
 
 
 class WidthTest(unittest.TestCase):
@@ -159,7 +162,8 @@ class InterleavedRenderTest(unittest.TestCase):
         texts = [t for t, _ in self._lines(self.MSG)]
         self.assertEqual(
             texts,
-            ["Qwen·Q：", "💭 先列目錄", "先看結構。", "⚙ list_dir .",
+            ["Qwen·Q：", "◇ 舊記錄／未驗證 outcome",
+             "💭 先列目錄", "先看結構。", "⚙ list_dir .",
              "💭 該讀 bin/ccb", "⚙ read_file bin/ccb", "找到了。"])
 
     def test_thinking_has_its_own_style_and_no_gear(self):
@@ -379,6 +383,16 @@ class LongActivityTest(unittest.TestCase):
         self.assertIn("點一下展開", rows[0][0])
         self.assertEqual(rows[0][1], activity_key(msg, 0))
 
+    def test_collapsing_only_scans_the_visible_prefix(self):
+        """百萬字工具輸出不能讓每次重繪都重新走訪百萬個字元。"""
+        msg = self._msg("run_bash " + "x" * 1_000_000)
+        original = tuiview_mod.char_width
+        with mock.patch.object(tuiview_mod, "char_width", wraps=original) as measured:
+            lines, hits = self._lines(msg)
+        rows = [(t, h) for (t, _), h in zip(lines, hits) if "run_bash" in t]
+        self.assertEqual(len(rows), 1)
+        self.assertLess(measured.call_count, 1_000)
+
     def test_short_activity_is_not_clickable(self):
         """沒有東西可展開就不該看起來可點。"""
         lines, hits = self._lines(self._msg("list_dir ."))
@@ -412,6 +426,60 @@ class LongActivityTest(unittest.TestCase):
 
     def test_live_message_gets_a_placeholder_key(self):
         self.assertEqual(activity_key({"backend": "qwen"}, 2), "p#a2")
+
+    def test_million_character_expansion_is_windowed_and_navigable(self):
+        msg = self._msg("run_bash " + "中​" * 500_000)
+        key = activity_key(msg, 0)
+        original = tuiview_mod.char_width
+        with mock.patch.object(tuiview_mod, "char_width", wraps=original) as measured:
+            lines, hits = self._lines(msg, expanded={key})
+        activity_rows = [text for (text, _), hit in zip(lines, hits)
+                         if hit == key]
+        next_hits = [hit for hit in hits
+                     if isinstance(hit, str) and hit.startswith(WINDOW_HIT_PREFIX)]
+        self.assertLessEqual(len(activity_rows), 200)
+        self.assertTrue(next_hits)
+        self.assertLess(measured.call_count, 100_000,
+                        "expanded rendering must not scan the million-char tail")
+
+        offset = int(next_hits[0].split(":", 2)[1])
+        snap = {"messages": [msg], "expand_thinking": False, "mouse": True,
+                "expanded_thinking": {key}, "activity_windows": {key: offset}}
+        page_lines, page_hits = build_lines_with_hits(snap, 60)
+        self.assertTrue(any("上一頁" in text for text, _ in page_lines))
+        self.assertTrue(any(isinstance(hit, str)
+                            and hit.startswith(WINDOW_HIT_PREFIX)
+                            for hit in page_hits))
+
+    def test_non_string_legacy_activity_and_zero_width_content_do_not_crash(self):
+        msg = {"role": "assistant", "backend": "qwen", "ts": 7.0,
+               "text": 123,
+               "parts": [{"t": "act", "v": {"legacy": [1, 2]}},
+                         {"t": "text", "v": "中​‍文"}, 42]}
+        lines, hits = self._lines(msg)
+        rendered = "\n".join(text for text, _ in lines)
+        self.assertIn("legacy", rendered)
+        self.assertIn("中​‍文", rendered)
+        self.assertEqual(len(lines), len(hits))
+
+
+class OutcomeRenderTest(unittest.TestCase):
+    def test_all_semantic_outcomes_are_visibly_distinct(self):
+        messages = []
+        for index, outcome in enumerate(
+                ("complete", "partial", "stopped", "blocked", "failed")):
+            messages.append({
+                "role": "assistant", "backend": "qwen", "ts": index + 1.0,
+                "text": outcome, "outcome": outcome,
+                "trace_id": f"trace-{index}", "turn_id": f"turn-{index}",
+                "evidence": [{"verified": True}],
+                "pending_work": [] if outcome == "complete" else ["next"],
+            })
+        rendered = "\n".join(
+            text for text, _ in build_lines(
+                {"messages": messages, "expand_thinking": False}, 100))
+        for label in ("完成", "部分完成", "已停止", "受阻", "失敗"):
+            self.assertIn(f"◇ {label} ·", rendered)
 
 
 if __name__ == "__main__":

@@ -53,6 +53,28 @@ class TerminalCompatibilityTest(unittest.TestCase):
                 _set_cursor_visible()
 
 
+class InterruptHandlingTest(unittest.TestCase):
+    def test_ctrl_c_during_draw_uses_the_normal_exit_path(self):
+        """Ctrl+C 落在重繪階段也不該把 KeyboardInterrupt traceback 洩出去。"""
+        view = _View.__new__(_View)
+        view.stdscr = mock.Mock()
+        view.ctl = mock.Mock()
+        view.ctl.should_quit = False
+        view.ctl.busy = False
+        view.ctl.take_view_requests.return_value = []
+        view.dirty = threading.Event()
+        view.dirty.set()
+        view.draw = mock.Mock(side_effect=KeyboardInterrupt)
+
+        def quit_normally():
+            view.ctl.should_quit = True
+
+        view._on_ctrl_c = mock.Mock(side_effect=quit_normally)
+        view.loop()
+
+        view._on_ctrl_c.assert_called_once_with()
+
+
 class StatsLineTest(unittest.TestCase):
     def test_estimate_session_and_last_turn_have_distinct_labels(self):
         snap = {
@@ -86,6 +108,20 @@ class StatsLineTest(unittest.TestCase):
         })
         self.assertNotIn("\n", line)
         self.assertIn("run_bash 第一行 第二行", line)
+
+    def test_live_journal_projection_adds_bounded_semantic_counters(self):
+        line = build_turn_line({
+            "busy": True, "status": "research：模型 2 輪、工具 3 次",
+            "turn_elapsed": 8, "progress_age": 0,
+            "live_agent_status": {
+                "counters": {"model_rounds": 2, "tool_calls": 3},
+                "evidence": {"verified": 1},
+                "pending": {"calls": ["a"], "workers": ["b", "c"]},
+            },
+        })
+        self.assertIn("journal M2/T3", line)
+        self.assertIn("驗證1", line)
+        self.assertIn("待處理3", line)
 
 
 class CompletionTest(unittest.TestCase):

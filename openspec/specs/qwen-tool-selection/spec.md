@@ -4,7 +4,7 @@
 TBD - created by archiving change add-qwen-coding-tool-packs. Update Purpose after archive.
 ## Requirements
 ### Requirement: Deterministic task-aware tool packs
-The system SHALL select a minimal static tool subset for confidently identified ordinary chat, read-only project inspection, coding, and image turns without an additional model call.
+The system SHALL select a minimal authorized tool subset for confidently identified ordinary chat, read-only project inspection, coding, document, image, Web, and MCP-connector turns without an additional model call. Static tools SHALL remain permission-filtered, and discovered MCP tools SHALL be included only when validated, configured, and deterministically relevant or explicitly requested.
 
 #### Scenario: Coding request
 - **WHEN** the user clearly asks to modify or test code
@@ -14,9 +14,17 @@ The system SHALL select a minimal static tool subset for confidently identified 
 - **WHEN** the user clearly requests image generation/editing or supplies an image with an edit instruction
 - **THEN** the model receives image and minimal coordination tools but not coding mutation or shell tools
 
+#### Scenario: Document request
+- **WHEN** the user clearly asks to inspect or edit a PDF, DOCX, XLSX, or PPTX file
+- **THEN** the model receives the permission-appropriate document tools without unrelated image or shell tools
+
+#### Scenario: Relevant MCP connector request
+- **WHEN** the request names or lexically matches a configured server or authorized discovered tool
+- **THEN** the model receives only the matching namespaced MCP tools in addition to the minimal static pack
+
 #### Scenario: Ordinary chat
-- **WHEN** the request has no project, execution, or image intent
-- **THEN** the model receives no unnecessary workspace tools
+- **WHEN** the request has no project, execution, document, image, Web, or connector intent
+- **THEN** the model receives no unnecessary static or discovered tools
 
 ### Requirement: Conservative ambiguity and explicit override
 The system MUST use the full permitted tool set when intent is ambiguous and MUST preserve a non-empty `qwen_tool_names` allowlist exactly, subject only to permission and runtime availability.

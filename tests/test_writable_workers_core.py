@@ -63,10 +63,12 @@ class _RepoTest(unittest.TestCase):
         return path
 
     def coordinator(self, *, limits: WorkerLimits | None = None,
-                    registry: BundleRegistry | None = None) -> WorkerCoordinator:
+                    registry: BundleRegistry | None = None,
+                    post_publish_validator=None) -> WorkerCoordinator:
         return WorkerCoordinator(
             self.root, limits=limits, registry=registry,
             temp_parent=self.temp_parent,
+            post_publish_validator=post_publish_validator,
         )
 
     def worktree_count(self) -> int:
@@ -536,6 +538,34 @@ class WorkerIsolationTest(_RepoTest):
 
 
 class MergeRevalidationTest(_RepoTest):
+    def test_cross_file_semantic_veto_rolls_back_publication(self):
+        calls = []
+
+        def invariant(root, changed_paths):
+            calls.append(changed_paths)
+            if (root / "a.txt").read_text(encoding="utf-8") != \
+                    (root / "b.txt").read_text(encoding="utf-8"):
+                return False, "a.txt and b.txt must remain equal"
+            return True, ""
+
+        coordinator = self.coordinator(post_publish_validator=invariant)
+
+        def runner(_assignment, checkout, _base):
+            (checkout / "a.txt").write_text("worker\n", encoding="utf-8")
+            return WorkerRunOutcome()
+
+        bundle = coordinator.launch(
+            task_1="change a", scope_1="a.txt", independent=True,
+            runner=runner)
+        merged = coordinator.merge(bundle.bundle_id)
+        self.assertFalse(merged.ok)
+        self.assertIn("semantic validation veto", merged.error)
+        self.assertIn("must remain equal", merged.error)
+        self.assertEqual(calls, [("a.txt",)])
+        self.assertEqual((self.root / "a.txt").read_text(), "alpha\n")
+        self.assertEqual((self.root / "b.txt").read_text(), "beta\n")
+        self.assertEqual(_git(self.root, "status", "--porcelain").stdout, "")
+
     def test_duplicate_result_assignment_cannot_replace_missing_worker(self):
         registry = BundleRegistry("duplicate-result-turn")
         coordinator = self.coordinator(registry=registry)

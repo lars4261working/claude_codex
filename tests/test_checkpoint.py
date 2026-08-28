@@ -7,6 +7,9 @@ import unittest
 from ccb.agent.checkpoint import (build_checkpoint, is_resume_request,
                                   public_summary, restore_checkpoint, summary)
 from ccb.agent.completion import CompletionContract, ToolEvent, missing_effects
+from ccb.agent.trajectory import (
+    EventKind, EventSource, EventState, EvidenceRecord, TrajectoryEvent,
+)
 
 
 class ResumeIntentTest(unittest.TestCase):
@@ -103,6 +106,73 @@ class CheckpointDataTest(unittest.TestCase):
         restored = restore_checkpoint(raw)
         self.assertEqual(missing_effects(restored.contract, restored.events),
                          ("web_source", "download"))
+
+    def test_version_two_preserves_projection_not_raw_payload(self):
+        model = TrajectoryEvent(
+            1, 1.0, "trace-1", "turn-1", "model-1",
+            EventKind.MODEL_MESSAGE, EventSource.MODEL,
+            EventState.SUCCEEDED, "turn-1",
+            payload={"tool_calls": [{"call_id": "call-1",
+                                      "tool": "read_file",
+                                      "arguments": {"secret": "do-not-save"}}]})
+        start = TrajectoryEvent(
+            2, 2.0, "trace-1", "turn-1", "tool-1",
+            EventKind.TOOL_STARTED, EventSource.HARNESS,
+            EventState.STARTED, "turn-1", parent_span_id="model-1",
+            payload={"call_id": "call-1", "tool": "read_file"})
+        evidence = EvidenceRecord(
+            "evidence-1", 2, "file_observation", True, "read_file",
+            path="src/a.c", sha256="a" * 64)
+        raw = build_checkpoint(
+            "audit source", CompletionContract(), [], [],
+            trajectory_events=[model, start], evidence_records=[evidence],
+            audit={"target_id": "tree-1", "target_kind": "source-tree",
+                   "declared_scope": ["src"], "exclusions": ["generated"],
+                   "budgets": {"max_files": 10, "max_seconds": 30,
+                               "max_findings": 5}},
+            coverage=[], outcome="partial", terminal_cause="stopped",
+            missing_work=["inspect src"], capability_denials=[{
+                "reason": "Web disabled", "denied": ["web_search"]}])
+        self.assertEqual(raw["version"], 2)
+        self.assertNotIn("do-not-save", repr(raw))
+        restored = restore_checkpoint(raw)
+        self.assertIsNotNone(restored)
+        self.assertEqual(restored.outcome, "partial")
+        self.assertEqual(restored.evidence_ids, ("evidence-1",))
+        self.assertEqual(restored.pending_calls[0]["state"],
+                         "unknown-after-restart")
+        self.assertEqual(restored.audit["target_id"], "tree-1")
+        self.assertIn("unknown_calls=1", public_summary(raw))
+
+    def test_version_one_restore_remains_tolerant(self):
+        legacy = {
+            "version": 1,
+            "question": "修程式",
+            "contract": {"require_mutation": True, "require_tests": False,
+                         "require_image": False, "require_web_source": False,
+                         "require_download": False, "tests_opted_out": False},
+            "events": [], "todos": [], "repair_attempts": 0,
+            "created_at": 1.0,
+        }
+        restored = restore_checkpoint(legacy)
+        self.assertIsNotNone(restored)
+        self.assertEqual(restored.restored_from_version, 1)
+        self.assertEqual(restored.pending_calls, ())
+
+    def test_repeated_restore_reconciliation_is_idempotent(self):
+        raw = build_checkpoint(
+            "修程式", self.contract, [], [],
+            trajectory_events=[TrajectoryEvent(
+                1, 1.0, "trace-1", "turn-1", "model-1",
+                EventKind.MODEL_MESSAGE, EventSource.MODEL,
+                EventState.SUCCEEDED, "turn-1",
+                payload={"tool_calls": [
+                    {"call_id": "call-1", "tool": "edit_file"}]})])
+        first = restore_checkpoint(raw)
+        second = restore_checkpoint(raw)
+        self.assertEqual(first.pending_calls, second.pending_calls)
+        self.assertEqual(first.pending_calls[0]["state"],
+                         "unknown-after-restart")
 
 
 if __name__ == "__main__":

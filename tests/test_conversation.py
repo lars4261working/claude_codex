@@ -94,6 +94,26 @@ class ConversationTest(unittest.TestCase):
         self.assertEqual(loaded.messages[-1]["completion"], metrics)
         self.assertNotIn("task_completed", loaded.build_prompt("claude", "繼續"))
 
+    def test_semantic_turn_metadata_survives_restart_outside_prompt(self):
+        self.conv.add_assistant(
+            "qwen", "Qwen3.8-27B", "部分完成", True,
+            trace_id="trace-one", turn_id="turn-one", outcome="partial",
+            evidence=[{"evidence_id": "e-1", "verified": True}],
+            pending_work=["尚需跑測試"],
+            durable_progress="- read_file 完成",
+            prompt_reference={"system_sha256": "a" * 64})
+        self.conv.save()
+        loaded = Conversation.load(self.dir, self.conv.id)
+        message = loaded.messages[-1]
+        self.assertEqual(message["outcome"], "partial")
+        self.assertEqual(message["trace_id"], "trace-one")
+        self.assertEqual(message["turn_id"], "turn-one")
+        self.assertEqual(message["pending_work"], ["尚需跑測試"])
+        self.assertEqual(message["evidence"][0]["evidence_id"], "e-1")
+        prompt = loaded.build_prompt("claude", "繼續")
+        self.assertNotIn("trace-one", prompt)
+        self.assertNotIn("system_sha256", prompt)
+
     def test_qwen_checkpoint_roundtrip_is_outside_prompt_text(self):
         checkpoint = {"version": 1, "question": "private task",
                       "contract": {"require_mutation": True}, "events": []}
@@ -122,6 +142,28 @@ class ConversationTest(unittest.TestCase):
             c = Conversation.new(self.dir)
             c.add_user(text)   # 不可 IndexError
             self.assertEqual(c.title, "（空白對話）")
+
+    def test_activity_only_interrupted_turn_is_visible_to_next_qwen_turn(self):
+        """舊版中止回合 text="" 時，不能再整輪從 history 消失。"""
+        c = self.conv
+        c.add_user("分析程式碼")
+        c.add_assistant(
+            "qwen", "Qwen3.8-27B", "", False, "已由使用者停止",
+            activities=["read_file src/main.c", "run_bash echo PRIVATE",
+                        "本回合共呼叫工具 11 次、模型 7 輪"],
+            parts=[{"t": "act", "v": "探索結果：目前確認邊界檢查不完整"}],
+            completion={"task_completed": False, "tool_calls": 11,
+                        "model_rounds": 7})
+
+        messages = c.build_messages("qwen")
+        assistant = next(m["content"] for m in messages
+                         if m["role"] == "assistant")
+        self.assertIn("被中止", assistant)
+        self.assertIn("工具 11 次", assistant)
+        self.assertIn("read_file src/main.c", assistant)
+        self.assertIn("邊界檢查不完整", assistant)
+        self.assertNotIn("PRIVATE", assistant,
+                         "shell 指令不可作為 activity-only 歷史重播")
 
     def test_title_strips_markdown(self):
         self.conv.add_user("# 標題 **粗體**\n內文")

@@ -69,3 +69,35 @@
 
 `QwenBackend.run()` 永遠回 `session_id: None`。它是 stateless HTTP，每回合重帶歷史。
 `conversation` 的水位線機制對 qwen 沒有意義（`engine` 對 qwen 一律取完整歷史）。
+
+## R-C8 · Harness 自己的容器，邊界要由 Harness 獨佔
+
+`<agent_status>` 與 `<task_handoff>` / `<handoff_section>` 都是「模型被要求直接相信」的容器。
+問題是它們裝的東西有一部分是模型自己寫的：`current_subgoal` 來自 `loop.py` 的 activities，
+`explore(task=…)` 的 task 是模型打的字，reviewer 的 proposed-report 也是。
+
+**實測（2026-08-27）**：`current_subgoal` 放 `</agent_status>` 之後，`render()` 用
+`json.dumps()` 序列化而 JSON 不跳脫 `<` 與 `/`，狀態列就在假位置關掉了；`_replace_status`
+又是非貪婪比對，清不掉舊區塊，於是**每輪疊一份**——三輪之後同一則訊息裡有三份偽造的
+「系統規則」和四個結束標記。handoff 那邊更直接：模型在 task 裡寫
+`</handoff_section>` 再開一段 `source="harness"`，就能發給自己一張授權書（實測成功）。
+
+做法分兩層：
+
+1. **中和**。狀態列在序列化之後把 `<` 換成 `<`（JSON 結構本身不含 `<`，
+   所以是全域替換也安全，解析回來完全等價）。交接檔只中和四個容器字面，
+   因為 section 裡常常是程式碼與工具輸出，整段跳脫 `<` 會變得沒法讀。
+2. **不變式**。`render()` 最後數一次：狀態列必須恰好一組標記，交接檔的段落數
+   必須等於真的放進去的段數。對不上就 `TrajectoryError`——寧可不送，也不送一個
+   邊界不明的容器。`loop.call_model` 已經備好兩條路（enforce 就停回合，否則記一筆）。
+
+另外兩件事：
+
+- **殘骸要自癒**。`_strip_status()` 除了移除完整區塊，還會剝掉沒有配對的標記，
+  但**只剝標記、不刪內容**——留下的字就只是普通文字，也不會誤刪使用者自己寫的東西。
+- **被中和過要看得見**。交接檔的段落若原本帶著容器字面，會標上
+  `forged_delimiters="true"`，並由 Harness 自己追加一段 `delimiter-warning`。
+  只把攻擊消音，等於讓下一個人以為從來沒發生過。
+
+教材 ch2 說「模型幾乎無條件地相信狀態欄」，這一條就是那句話的另一半：
+**正因為它無條件相信，這個容器才不能讓任何內容關掉它。**

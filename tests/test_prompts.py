@@ -413,7 +413,9 @@ class SettingsOverlayTest(unittest.TestCase):
     def test_items_cover_every_adjustable_setting(self):
         keys = [i["key"] for i in self.ctl.settings_items()]
         for expected in ("prompt_profile", "route_bias", "router_backend",
+                         "qwen_model_variant",
                          "qwen_tools", "qwen_writable_workers",
+                         "qwen_mcp_enabled",
                          "qwen_permission", "qwen_web_access",
                          "qwen_allow_network",
                          "claude_permission", "codex_sandbox", "tui_mouse"):
@@ -423,7 +425,9 @@ class SettingsOverlayTest(unittest.TestCase):
         shown = {i["key"]: i["shown"] for i in self.ctl.settings_items()}
         self.assertEqual(shown["prompt_profile"], "（無）")
         self.assertIn("照路由表", shown["route_bias"])
+        self.assertIn("原始 BF16", shown["qwen_model_variant"])
         self.assertIn("最多 2 個", shown["qwen_writable_workers"])
+        self.assertIn("預設", shown["qwen_mcp_enabled"])
         self.assertIn("點開思考", shown["tui_mouse"])
 
     def test_cycle_advances_and_persists(self):
@@ -441,6 +445,15 @@ class SettingsOverlayTest(unittest.TestCase):
         self.assertTrue(self.ctl.project.config["qwen_writable_workers"])
         self.ctl.cycle_setting("qwen_writable_workers")
         self.assertFalse(self.ctl.project.config["qwen_writable_workers"])
+
+    def test_cycle_model_variant_uses_mlx_bit_names(self):
+        self.assertEqual(self.ctl.project.config["qwen_model_variant"], "original")
+        self.ctl.cycle_setting("qwen_model_variant")
+        self.assertEqual(self.ctl.project.config["qwen_model_variant"], "mlx_8bit")
+        shown = {item["key"]: item["shown"] for item in self.ctl.settings_items()}
+        self.assertIn("尚未找到模型目錄", shown["qwen_model_variant"])
+        self.ctl.cycle_setting("qwen_model_variant")
+        self.assertEqual(self.ctl.project.config["qwen_model_variant"], "mlx_6bit")
 
     def test_cycle_updates_live_controller_state_too(self):
         """權限/沙箱/滑鼠是 controller 的即時狀態，不能只寫設定檔。"""

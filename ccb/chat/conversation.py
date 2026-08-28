@@ -27,6 +27,18 @@ _HANDOFF_TOTAL_CHARS = 60000
 
 _ROLE_LABEL = {"claude": "Claude", "codex": "Codex", "qwen": "Qwen"}
 
+# 空白的中止回合只能帶回唯讀活動與階段結果；shell／寫檔指令不進歷史，避免把
+# 模型控制的參數重新當成提示詞。這是給舊對話的保底，新回合會直接保存中止摘要。
+_SAFE_INTERRUPTED_ACTIVITY_PREFIXES = (
+    "list_dir ", "read_file ", "glob_files ", "search_text ",
+    "探索：list_dir ", "探索：read_file ", "探索：glob_files ",
+    "探索：search_text ", "探索取得：", "探索更新：", "探索結果：",
+    "探索中止前已知：", "探索受阻：", "已達第 ", "已達時間上限",
+    "上下文超過 ", "本回合共呼叫工具 ",
+)
+_INTERRUPTED_ACTIVITY_MAX_ITEMS = 10
+_INTERRUPTED_ACTIVITY_MAX_CHARS = 320
+
 
 class Conversation:
     """一場統一對話。所有變更後呼叫 save() 持久化。"""
@@ -144,7 +156,14 @@ class Conversation:
                       activities: list[str] | None = None,
                       images: list[str] | None = None,
                       parts: list[dict] | None = None,
-                      completion: dict | None = None) -> dict:
+                      completion: dict | None = None,
+                      trace_id: str | None = None,
+                      turn_id: str | None = None,
+                      outcome: str | None = None,
+                      evidence: list[dict] | None = None,
+                      pending_work: list[str] | None = None,
+                      durable_progress: str = "",
+                      prompt_reference: dict | None = None) -> dict:
         msg = {
             "role": "assistant", "backend": backend, "model": model,
             "text": text, "ts": time.time(), "ok": ok,
@@ -165,6 +184,29 @@ class Conversation:
             # Qwen harness 的機器可讀完成證據；不混進文字或 activities，後續
             # benchmark 可直接彙整，不必解析人類介面。
             msg["completion"] = dict(completion)
+        if trace_id:
+            msg["trace_id"] = str(trace_id)[:256]
+        if turn_id:
+            msg["turn_id"] = str(turn_id)[:256]
+        if outcome in {"running", "complete", "partial", "stopped",
+                       "blocked", "failed"}:
+            msg["outcome"] = outcome
+        if evidence:
+            msg["evidence"] = [dict(item) for item in evidence[:200]
+                               if isinstance(item, dict)]
+        if pending_work:
+            msg["pending_work"] = [str(item)[:500]
+                                   for item in pending_work[:40]
+                                   if str(item).strip()]
+        if durable_progress:
+            msg["durable_progress"] = str(durable_progress)[:4000]
+        if prompt_reference:
+            msg["prompt_reference"] = {
+                str(key)[:100]: (str(value)[:500]
+                                 if not isinstance(value, (int, float, bool))
+                                 else value)
+                for key, value in list(prompt_reference.items())[:20]
+            }
         self.messages.append(msg)
         return msg
 
@@ -263,7 +305,9 @@ class Conversation:
         """單則訊息轉成內容字串；空訊息回空字串代表略過。"""
         text = (msg.get("text") or "").strip()
         if not text:
-            return ""
+            text = _interrupted_turn_summary(msg)
+            if not text:
+                return ""
         if len(text) > _HANDOFF_MSG_CHARS:
             text = text[:_HANDOFF_MSG_CHARS] + "…（截斷）"
         if msg["role"] == "user":
@@ -347,6 +391,57 @@ def _make_title(text: str) -> str:
         if line:
             return line[:40]
     return "（空白對話）"
+
+
+def _interrupted_turn_summary(msg: dict) -> str:
+    """讓舊的 activity-only 中止回合能被下一輪看見，但不重播原始工具輸出。"""
+    if msg.get("role") != "assistant":
+        return ""
+    completion = msg.get("completion")
+    completion = completion if isinstance(completion, dict) else {}
+    incomplete = (msg.get("ok") is False
+                  or completion.get("task_completed") is False)
+    if not incomplete:
+        return ""
+    raw_activities = msg.get("activities")
+    activities = list(raw_activities) if isinstance(raw_activities, list) else []
+    activities.extend(
+        part.get("v")
+        for part in (msg.get("parts") or [])
+        if isinstance(part, dict) and part.get("t") == "act"
+    )
+    safe: list[str] = []
+    seen: set[str] = set()
+    for raw in activities:
+        value = " ".join(str(raw or "").split())
+        if (not value or value in seen
+                or not value.startswith(_SAFE_INTERRUPTED_ACTIVITY_PREFIXES)):
+            continue
+        seen.add(value)
+        safe.append(value[:_INTERRUPTED_ACTIVITY_MAX_CHARS])
+    def count(name: str) -> int:
+        try:
+            return max(0, int(completion.get(name) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    tool_calls = count("tool_calls")
+    rounds = count("model_rounds")
+    if not safe and not tool_calls and not rounds:
+        return ""
+    metrics = []
+    if tool_calls:
+        metrics.append(f"工具 {tool_calls} 次")
+    if rounds:
+        metrics.append(f"模型 {rounds} 輪")
+    header = "（上一個 Qwen 回合被中止，沒有產生最終回答"
+    if metrics:
+        header += "；已執行" + "、".join(metrics)
+    header += "。以下是保存下來的階段記錄，不代表分析已完成。）"
+    if not safe:
+        return header
+    body = "\n".join(f"- {value}" for value in safe[-_INTERRUPTED_ACTIVITY_MAX_ITEMS:])
+    return header + "\n" + body
 
 
 def _neutralise_unbacked_claim(msg: dict, content: str) -> str:
