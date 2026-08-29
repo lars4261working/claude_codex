@@ -292,10 +292,12 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(choices[0]["mode"], "auto")
         self.assertTrue(any("Claude · opus" == l for l in labels))
         self.assertTrue(any("Codex · 預設" == l for l in labels))
+        # Qwen 那幾項列的是權重版本；被標 ● 的那一項要跟實際會載入的一致
         from ccb.chat.backends import variant_model_name
         expected = variant_model_name(ctl.project.config)
-        self.assertTrue(any(l.startswith(f"Qwen · {expected}") for l in labels),
-                        labels)
+        current = [l for l in labels if l.startswith("●")]
+        self.assertEqual(len(current), 1, labels)
+        self.assertIn(expected, current[0])
         ctl.apply_choice("codex", "gpt-5")
         self.assertEqual((ctl.mode, ctl.model), ("codex", "gpt-5"))
 

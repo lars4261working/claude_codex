@@ -53,6 +53,27 @@ MUST NOT 依模型名稱或路徑判斷。判斷不出來時 MUST 沿用上游�
 - **WHEN** CLI 狀態輸出報告本機後端是否可用
 - **THEN** 它檢查的是目前版本的權重路徑與對應的執行環境，而不是固定檢查原檔那一份
 
+### Requirement: The model menu can switch weight variants
+本機後端在模型選單裡列出的項目 MUST 是可選用的權重版本本身，而不是單一唯讀的現況
+顯示。選單 MUST 標示目前選用的是哪一個，也 MUST 標示哪些版本的權重尚未就緒。從選單
+選取一個版本 MUST 與設定面板走同一條寫入路徑，包含該版本的上下文上限與告知。
+
+#### Scenario: Every variant is reachable from the menu
+- **WHEN** 使用者打開模型選單
+- **THEN** 每一個權重版本都在列表上、目前選用的那個有標示，權重不存在的也標示出來
+
+#### Scenario: Switching from the menu
+- **WHEN** 使用者從選單選了另一個權重版本
+- **THEN** 設定被寫入、該版本的上下文上限一併套用並告知，效果與從設定面板切換相同
+
+#### Scenario: A variant is not a model name
+- **WHEN** 使用者從選單選了一個權重版本
+- **THEN** 版本識別字不會被當成模型名稱記進 UI 狀態，狀態列顯示的仍是該版本的名稱
+
+#### Scenario: Cloud backends are unaffected
+- **WHEN** 使用者從選單選了雲端後端的某個模型
+- **THEN** 該模型名稱照舊記錄成目前模型，本機後端的特例不影響它
+
 ### Requirement: Oversized variants carry their own context budget
 選用一個「沿用現有上下文預算就會耗盡裝置記憶體」的權重版本時，ccb MUST 在切換的同時
 套用該版本的預算上限，並 MUST 告知使用者哪些設定被改了。沒有宣告上限的版本 MUST NOT

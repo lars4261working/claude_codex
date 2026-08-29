@@ -479,24 +479,44 @@ class SettingsOverlayTest(unittest.TestCase):
         self.assertTrue(any("收緊上下文" in n for n in self.ctl.notices),
                         f"沒有告知使用者預算被改了：{self.ctl.notices}")
 
-    def test_model_menu_shows_the_variant_actually_loaded(self):
-        """Ctrl+P 以前寫死 Qwen3.8-27B，切到別的版本看起來像沒切成功。"""
-        weights = Path(self.ctl.project.root) / "flash-weights"
-        weights.mkdir()
-        self.ctl.project.update_config({"qwen_model_variant": "flash_next",
-                                        "qwen_flash_next_path": str(weights)})
-        labels = [c["label"] for c in self.ctl.model_choices()
-                  if c["mode"] == "qwen"]
-        self.assertTrue(labels, "模型選單裡沒有 Qwen")
-        self.assertTrue(any("Flash-Next" in l for l in labels), labels)
-        self.assertFalse(any("Qwen3.8-27B" in l for l in labels), labels)
+    def test_model_menu_lists_every_variant(self):
+        """Ctrl+P 要能選到每一個權重版本——只顯示目前這個等於把選單變成唯讀。"""
+        from ccb.chat.backends import MODEL_VARIANTS
+        picks = [c["model"] for c in self.ctl.model_choices()
+                 if c["mode"] == "qwen"]
+        self.assertEqual(set(picks), set(MODEL_VARIANTS), picks)
 
-    def test_model_menu_tracks_a_switch_back(self):
+    def test_model_menu_marks_exactly_the_current_variant(self):
         self.ctl.project.update_config({"qwen_model_variant": "mlx_6bit"})
-        labels = [c["label"] for c in self.ctl.model_choices()
-                  if c["mode"] == "qwen"]
-        self.assertTrue(any("6-bit" in l for l in labels), labels)
-        self.assertFalse(any("Flash-Next" in l for l in labels), labels)
+        marked = [c["label"] for c in self.ctl.model_choices()
+                  if c["mode"] == "qwen" and c["label"].startswith("●")]
+        self.assertEqual(len(marked), 1, marked)
+        self.assertIn("6-bit", marked[0])
+
+    def test_menu_flags_a_variant_whose_weights_are_missing(self):
+        """選了才發現起不來很難查，清單上就要標。"""
+        missing = Path(self.ctl.project.root) / "not-downloaded"
+        self.ctl.project.update_config({"qwen_flash_next_path": str(missing)})
+        label = next(c["label"] for c in self.ctl.model_choices()
+                     if c["model"] == "flash_next")
+        self.assertIn("尚未下載", label)
+
+    def test_choosing_a_variant_from_the_menu_switches_weights(self):
+        """從 Ctrl+P 選版本要跟設定浮層走同一條路，含上下文上限。"""
+        self.ctl.project.update_config({"context_window_tokens": 120000})
+        self.ctl.apply_choice("qwen", "flash_next")
+        cfg = self.ctl.project.config
+        self.assertEqual(cfg["qwen_model_variant"], "flash_next")
+        self.assertEqual(cfg["context_window_tokens"], 6000)
+        self.assertEqual(cfg["qwen_final_max_tokens"], 2048)
+        self.assertEqual(self.ctl.mode, "qwen")
+        self.assertEqual(self.ctl.model, "",
+                         "權重版本不該被當成模型名稱塞進 self.model")
+
+    def test_choosing_a_cloud_model_still_sets_model_name(self):
+        """qwen 的特例不能影響 Claude／Codex 原本的行為。"""
+        self.ctl.apply_choice("codex", "gpt-5")
+        self.assertEqual((self.ctl.mode, self.ctl.model), ("codex", "gpt-5"))
 
     def test_cycling_back_to_27b_leaves_budget_alone(self):
         """只有會撞牆的版本才動預算；切回 27B 不能偷偷改使用者的設定。"""

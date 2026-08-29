@@ -459,22 +459,29 @@ class TuiController:
         elif key == "tui_mouse":
             self.mouse_enabled = nxt
             self.request_view("mouse", nxt)
-        # 有些權重版本大到沿用現有的上下文預算就一定會 Metal OOM，切過去時
-        # 一併把預算收緊（見 config.VARIANT_LIMITS），並明講改了什麼。
-        limits = variant_limits(nxt) if key == "qwen_model_variant" else {}
+        self._write_setting(key, nxt)
+
+    def _write_setting(self, key: str, value) -> bool:
+        """寫入一個設定並通知使用者。設定浮層與 Ctrl+P 選單共用這條路。
+
+        有些權重版本大到沿用現有的上下文預算就一定會 Metal OOM，切過去時要
+        一併把預算收緊（見 config.VARIANT_LIMITS），並明講改了什麼。
+        """
+        limits = variant_limits(value) if key == "qwen_model_variant" else {}
         try:
-            self.project.update_config({key: nxt, **limits})
+            self.project.update_config({key: value, **limits})
         except OSError as exc:
             self.notify(f"寫入設定失敗：{exc}")
-            return
-        label = self._VALUE_LABEL.get((key, nxt), str(nxt))
-        name = next(s[1] for s in self._SETTINGS if s[0] == key)
+            return False
+        label = self._VALUE_LABEL.get((key, value), str(value))
+        name = next((s[1] for s in self._SETTINGS if s[0] == key), key)
         self.notify(f"{name}：{label}")
         if limits:
             self.notify(
                 f"已一併收緊上下文：視窗 {limits['context_window_tokens']} tokens、"
                 f"末輪生成上限 {limits['qwen_final_max_tokens']}"
                 "（這顆載入就佔 96 GiB，16K context 實測會 Metal OOM）")
+        return True
 
     def prompt_lines(self) -> list[str]:
         """/prompt 不帶參數時的清單。"""
@@ -1518,12 +1525,19 @@ class TuiController:
         for backend in BACKENDS:
             label_b = self._backend_label(backend)
             if backend == "qwen":
-                # Qwen 沒有「多個模型」可挑——載入哪顆完全由權重版本決定，
-                # 所以這裡顯示目前實際會載入的那顆，並指路到設定去換。
-                name, size = backends.variant_display(self.project.config)
-                out.append({"mode": backend, "model": "",
-                            "label": f"{label_b} · {name}（{size}"
-                                     "，換版本請到 /settings）"})
+                # Qwen 的「模型」就是權重版本——在這裡選就等於切版本，不必再
+                # 跑一趟設定浮層。目前選用的標 ●，還沒下載的標出來免得選了才
+                # 發現起不來。
+                cfg = self.project.config
+                current = backends._model_variant(cfg)
+                for variant, path_key in backends.MODEL_VARIANTS.items():
+                    name, size = backends.VARIANT_DISPLAY[variant]
+                    path = Path(str(cfg.get(path_key) or "")).expanduser()
+                    mark = "● " if variant == current else "  "
+                    missing = "" if path.is_dir() else "，尚未下載"
+                    out.append({"mode": backend, "model": variant,
+                                "label": f"{mark}{label_b} · {name}"
+                                         f"（{size}{missing}）"})
                 continue
             out.append({"mode": backend, "model": "",
                         "label": f"{label_b} · 預設"})
@@ -1533,13 +1547,21 @@ class TuiController:
         return out
 
     def apply_choice(self, mode: str, model: str) -> None:
-        if mode in _MODES:
-            self.mode = mode
-            self.model = model
-            self._remember_ui()
-            self.notices.append(f"已切換：{self._mode_label()}"
-                                + (f" · {model}" if model else ""))
-            self._touch()
+        if mode not in _MODES:
+            return
+        # Qwen 那幾項的 model 欄位是權重版本，不是模型名稱：選了就直接寫設定
+        # （連帶套用該版本的上下文上限），而不是把版本名塞進 self.model。
+        if mode == "qwen" and model in backends.MODEL_VARIANTS:
+            if not self._write_setting("qwen_model_variant", model):
+                return
+            self.notices.append("下次跟 Qwen 說話時會用新的權重重啟本機模型服務")
+            model = ""
+        self.mode = mode
+        self.model = model
+        self._remember_ui()
+        self.notices.append(f"已切換：{self._mode_label()}"
+                            + (f" · {model}" if model else ""))
+        self._touch()
 
     def _remember_ui(self) -> None:
         """把目前的後端／模型寫進對話檔，重開 ccb 才不會悄悄退回 auto。"""
