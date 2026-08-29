@@ -33,13 +33,19 @@ DEFAULTS = {
     # 127.0.0.1 的 mlx_lm server；離開 ccb 時自動關閉。路徑可在
     # .ai-shared/config.json 覆寫，預設值對應本機常用的 LLM 目錄。
     "qwen_model_path": str(HOME / "Desktop" / "LLM類" / "LLM" / "Qwen3.8-27B"),
-    # 本機權重版本。三個選項都由 MLX-VLM 載入，保留相同的工具與看圖能力。
+    # 本機權重版本。全部由 MLX-VLM 載入，保留相同的工具與看圖能力。
     # MLX 的名稱是 8-bit / 6-bit；K_M 是 GGUF/llama.cpp 的量化命名，不能混用。
-    "qwen_model_variant": "original",  # original / mlx_8bit / mlx_6bit
+    # 前三個是 Qwen3.8-27B 的不同量化；flash_next 是另一顆模型（見下方路徑），
+    # 它的上下文預算必須另外收緊，理由見 VARIANT_LIMITS。
+    "qwen_model_variant": "original",  # original / mlx_8bit / mlx_6bit / flash_next
     "qwen_mlx_8bit_path": str(
         HOME / "Desktop" / "LLM類" / "LLM" / "Qwen3.8-27B-MLX-8bit"),
     "qwen_mlx_6bit_path": str(
         HOME / "Desktop" / "LLM類" / "LLM" / "Qwen3.8-27B-MLX-6bit"),
+    # Qwen3.8-Flash-Next（MoE，512 experts／每 token 啟用 10 個）的 MLX 4-bit
+    # 轉換版。載入就吃 96.2 GiB，跟 27B 完全不是同一個量級。
+    "qwen_flash_next_path": str(
+        HOME / "Desktop" / "LLM類" / "LLM" / "Qwen3.8-Flash-Next-MLX-4bit"),
     "qwen_python": str(HOME / "Desktop" / "LLM類" / "mlx-lm" / "bin" / "python"),
     # Qwen 的推論後端。權重本身是多模態的（Qwen3_5ForConditionalGeneration，
     # 帶 27 層 vision tower），能不能看圖取決於這裡：
@@ -335,6 +341,29 @@ DEFAULTS = {
         "fast": {"claude": "haiku", "codex": "gpt-5"},
     },
 }
+
+
+# 切到某個權重版本時必須一併收緊的上下文預算。只列真的會撞牆的版本；
+# 沒列到的版本沿用使用者自己的設定，不去動它。
+#
+# flash_next 的數字是 2026-08-29 在 M5 Max／128 GB 上實測出來的，不是估算：
+# 權重載入後就佔 96.2 GiB，而 Metal 建議上限是 107.5 GiB。context 4,011 tokens
+# 時峰值 102.46 GiB、8,010 tokens 時 106.14 GiB（只剩 1.4 GiB），16,000 tokens
+# 直接 Metal OOM（kIOGPUCommandBufferCallbackErrorOutOfMemory）。OOM 會讓整個
+# server 掛掉而不只是這一回合失敗，所以這裡取「實測過可行的最壞情況」：
+# 6,000 的視窗（0.75 觸發壓縮＝4,500）加上最後回合 2,048 的生成上限，最壞
+# 約 8,048 tokens，正好落在實測可行的那一點上。
+VARIANT_LIMITS = {
+    "flash_next": {
+        "context_window_tokens": 6000,
+        "qwen_final_max_tokens": 2048,
+    },
+}
+
+
+def variant_limits(variant: str | None) -> dict:
+    """回傳某個權重版本必須套用的上下文上限；沒有限制就回空 dict。"""
+    return dict(VARIANT_LIMITS.get(str(variant or "").strip().lower(), {}))
 
 
 _CONTROL_PLANE_BOOL_KEYS = (

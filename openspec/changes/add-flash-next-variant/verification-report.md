@@ -1,0 +1,75 @@
+# 驗證報告
+
+環境：M5 Max／128 GiB／macOS 25.4，MLX 0.32.1，mlx-vlm 0.6.17（本次從 0.6.15 升上去）。
+模型：`Sawfwair/Qwen3.8-Flash-Next-MLX-4bit`，131 個分片、97.55 GiB payload。
+
+## 自動測試
+
+`python3 tests/run_all.py`：**1076 項全綠**（`OK (skipped=1)`，143.148 秒）。
+本次新增 15 項，變更前基線為 1061 項。
+
+## 根因是怎麼定位的
+
+按這個順序排除，每一步都留了證據，因為前三項全部指向錯誤方向：
+
+1. **不是下載損毀。**抽驗 4 個分片（含最大與最末）的 sha256 與 byte_count，全部相符。
+2. **不是記憶體不足。**載入只花 15.4 秒、active 96.2 GiB，失敗發生在 0 秒內、記憶體
+   完全沒動。
+3. **不是 chat template。**改用會套 template 的 CLI 路徑重跑，輸出一字不差地同樣是亂碼。
+4. **不是權重沒載到。**攔截 `load_weights` 比對 key 集合：`strict=True`、3743 個
+   key 一一對應、0 missing／0 unused。
+5. **不是 n-gram hash seed。**`TextConfig.seed` 預設 1234 而 checkpoint 沒有 `seed`
+   欄位，看起來很可疑，但把它改成 0 之後輸出**完全相同**——因為
+   `layer_multipliers` 是從 checkpoint 載入的參數，seed 只是重算時的預設值。
+6. **是 RMSNorm 慣例。**實測 checkpoint 的語言層 norm weight：
+   `layers.0.linear_attn.norm.weight` mean=+0.9668、`layers.1` mean=+1.0031、
+   `attn_hyper_connection.hc_norm` mean=+0.9364——全部接近 1，未 zero-center。
+   而上游算的是 `y * (1 + w)`，等於每層放大約 1.97 倍。把該行改成 `y * w` 之後，
+   同一份權重立刻回到正常輸出。
+
+## 修復前後
+
+同一個 prompt（`用一句話說明什麼是混合專家模型(MoE)。`）：
+
+- 修復前：`|aWhat a，Markdown使用ROT与|用户文章`
+- 修復後：`混合專家模型（MoE）是一種將大型神經網絡拆分為多個專門化的「專家」子網絡，
+  並透過路由機制動態選擇少數幾個專家來處理每個輸入，從而以較低的計算成本實現更大
+  模型容量與效率的架構。`
+
+另外兩題也確認正常：費氏數列題回出結構化 Markdown 與正確的迭代實作，
+「台灣的首都」回「台北」。
+
+## 記憶體曲線
+
+| context | 峰值 | 結果 |
+|---|---:|---|
+| 4,011 tokens | 102.46 GiB | 可行 |
+| 8,010 tokens | 106.14 GiB | 可行，距 Metal 上限僅 1.4 GiB |
+| 16,000 tokens | — | Metal OOM（`kIOGPUCommandBufferCallbackErrorOutOfMemory`） |
+| 32,000 tokens | — | Metal OOM |
+
+`VARIANT_LIMITS` 因此取 6,000／2,048：最壞約 8,048 tokens，落在實測可行的那一點。
+
+## 端到端
+
+用 `backends.py` 真正組出來的那條指令啟動：
+
+- launcher 輸出 `[ccb] 這份 checkpoint 的 norm weight 未 zero-center，已改用 y*w`
+- server 15.0 秒就緒，`/v1/chat/completions` 回出正確中文，SIGTERM 關閉乾淨
+- decode 約 31 tok/s（比 27B MLX 6-bit 的 23.7 快，因為每 token 只啟用 512 experts 中的 10 個）
+
+## 回歸
+
+- 同一支 launcher 跑 Qwen3.8-27B MLX 6-bit：6.0 秒就緒、輸出正常，且 launcher
+  **完全沒有輸出任何 patch 訊息**，確認 `qwen3_5` 架構不受影響。
+- 升級 mlx-vlm 前先在隔離 venv 用 0.6.17 跑過 27B MLX 6-bit，確認無回歸才升級 ccb 的
+  venv；mlx 維持 0.32.1 未動。
+
+## 已知限制
+
+- 6,000 tokens 的視窗扣掉工具 schema 之後，agent 用途基本上不實用。這是模型尺寸的
+  結果，不是這次要解的問題。
+- `qwen4_exp` 至今沒有進入任何 mlx-lm 發行版，`qwen_server` 設成 `mlx_lm` 時這個版本
+  仍然起不來。
+- 只驗過 `Sawfwair` 這一份轉換版。慣例偵測是照權重判斷的，理論上通吃 `Vontra`／
+  `pipenetwork` 等版本，但沒有下載實測過，不宣稱支援。

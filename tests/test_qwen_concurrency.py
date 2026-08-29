@@ -512,7 +512,11 @@ class QwenServerConcurrencyTest(unittest.TestCase):
 
         self.assertTrue(started)
         self.assertEqual(command[command.index("--model") + 1], str(model))
-        self.assertIn("mlx_vlm.server", command)
+        # mlx_vlm 不再直接啟動：中間隔一層 launcher 判斷 checkpoint 的 RMSNorm
+        # 慣例（見 ccb/chat/vlm_launcher.py），其餘參數必須原樣轉發。
+        self.assertTrue(command[1].endswith("vlm_launcher.py"), command)
+        self.assertTrue(Path(command[1]).is_file(), f"launcher 不存在：{command[1]}")
+        self.assertNotIn("-m", command)
         self.assertEqual(command[command.index("--max-num-seqs") + 1], "2")
         self.assertEqual(status["server_flavor"], "mlx_vlm")
         self.assertTrue(status["native_concurrency_verified"])

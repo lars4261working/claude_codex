@@ -1,0 +1,54 @@
+## ADDED Requirements
+
+### Requirement: Single source of truth for weight variants
+每個本機權重版本 MUST 只在一處宣告它對應的路徑設定 key，設定面板、路徑解析與可用性
+標註 MUST 全部從該處讀取。新增一個版本 MUST NOT 需要在多個清單之間手動同步。
+
+#### Scenario: A variant is added
+- **WHEN** 在權重版本表新增一個版本與它的路徑 key
+- **THEN** TUI 設定浮層、網頁設定面板與路徑解析同時認得它，不需要再改其他清單
+
+#### Scenario: Two variants would share a path key
+- **WHEN** 兩個版本被設成同一個路徑設定 key
+- **THEN** 測試失敗，因為那會讓其中一個版本靜默指到別人的權重目錄
+
+#### Scenario: Unknown variant in a saved config
+- **WHEN** 設定檔裡的版本名稱不在表內（舊設定或拼錯）
+- **THEN** 解析退回原檔版本，而不是讓本機模型服務起不來
+
+### Requirement: Runtime convention is detected from the checkpoint
+啟動本機模型服務時，ccb MUST 依 checkpoint 自身的權重判斷該用哪一種 RMSNorm 慣例，
+MUST NOT 依模型名稱或路徑判斷。判斷不出來時 MUST 沿用上游行為而不是猜。
+
+#### Scenario: Checkpoint stores un-centered norm weights
+- **WHEN** checkpoint 的 RMSNorm weight 平均值接近 1（未 zero-center）
+- **THEN** 啟動器改用不加 1 的算式，並在啟動輸出說明它做了什麼
+
+#### Scenario: Checkpoint stores zero-centered norm weights
+- **WHEN** checkpoint 的 RMSNorm weight 平均值接近 0
+- **THEN** 沿用上游的 `(1 + w)` 算式，不做任何 patch
+
+#### Scenario: Another architecture is being launched
+- **WHEN** 啟動的是 `qwen3_5` 等其他架構
+- **THEN** 偵測直接略過，該架構的行為完全不受影響
+
+#### Scenario: Detection cannot be completed
+- **WHEN** 讀不到 config、讀不到權重索引，或執行環境沒有 mlx
+- **THEN** 啟動照常進行且不套用任何 patch，失敗原因寫到啟動輸出
+
+### Requirement: Oversized variants carry their own context budget
+選用一個「沿用現有上下文預算就會耗盡裝置記憶體」的權重版本時，ccb MUST 在切換的同時
+套用該版本的預算上限，並 MUST 告知使用者哪些設定被改了。沒有宣告上限的版本 MUST NOT
+被動到任何上下文設定。
+
+#### Scenario: Switching to a variant with declared limits
+- **WHEN** 使用者在 TUI 或網頁把權重版本切到有宣告上限的版本
+- **THEN** 上下文視窗與末輪生成上限一併寫入設定，且介面明確說明改了什麼與原因
+
+#### Scenario: Switching back to a variant without limits
+- **WHEN** 使用者切回沒有宣告上限的版本
+- **THEN** 使用者自己的上下文設定保持不變，不會被還原或覆蓋
+
+#### Scenario: Web request supplies a conflicting context window
+- **WHEN** 同一次網頁設定請求同時送出有上限的版本與一個更大的上下文視窗
+- **THEN** 該版本的上限勝出，因為超出裝置記憶體會讓整個模型服務中止，而不只是這次請求失敗

@@ -37,11 +37,37 @@ class ServerFlavorTest(unittest.TestCase):
         self.assertEqual(_server_flavor({"qwen_server": "vllm"}), "mlx_lm")
 
     def test_mlx_variants_keep_the_configured_mlx_runtime(self):
-        for variant in ("mlx_8bit", "mlx_6bit"):
+        for variant in ("mlx_8bit", "mlx_6bit", "flash_next"):
             with self.subTest(variant=variant):
                 cfg = {"qwen_model_variant": variant, "qwen_server": "mlx_vlm"}
                 self.assertEqual(_model_variant(cfg), variant)
                 self.assertEqual(_server_flavor(cfg), "mlx_vlm")
+
+    def test_every_variant_resolves_to_its_own_path_key(self):
+        """漏掉路徑對應會讓某個版本靜默指到別人的權重目錄。"""
+        from ccb.chat.backends import MODEL_VARIANTS, _qwen_model_path
+        from ccb.config import DEFAULTS
+        seen = set()
+        for variant, key in MODEL_VARIANTS.items():
+            with self.subTest(variant=variant):
+                self.assertIn(key, DEFAULTS, f"{key} 沒有預設值")
+                self.assertNotIn(key, seen, f"{key} 被兩個版本共用")
+                seen.add(key)
+                cfg = {"qwen_model_variant": variant, key: "/tmp/w-" + variant}
+                self.assertEqual(str(_qwen_model_path(cfg)), "/tmp/w-" + variant)
+
+    def test_flash_next_carries_a_context_limit(self):
+        """Flash-Next 載入就佔 96.2 GiB，沒有上限就會 Metal OOM（2026-08-29 實測）。"""
+        from ccb.config import variant_limits
+        limits = variant_limits("flash_next")
+        self.assertEqual(limits["context_window_tokens"], 6000)
+        self.assertEqual(limits["qwen_final_max_tokens"], 2048)
+
+    def test_27b_variants_carry_no_limit(self):
+        for variant in ("original", "mlx_8bit", "mlx_6bit", "", None):
+            from ccb.config import variant_limits
+            with self.subTest(variant=variant):
+                self.assertEqual(variant_limits(variant), {})
 
     def test_invalid_variant_safely_uses_original_runtime(self):
         cfg = {"qwen_model_variant": "Q6_K_M", "qwen_server": "mlx_vlm"}

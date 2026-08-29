@@ -447,6 +447,10 @@ class SettingsOverlayTest(unittest.TestCase):
         self.assertFalse(self.ctl.project.config["qwen_writable_workers"])
 
     def test_cycle_model_variant_uses_mlx_bit_names(self):
+        # 路徑一律指向暫存目錄：這個測項驗證的是「找不到就標註」的邏輯，
+        # 不該因為這台機器剛好轉出了某個權重就時綠時紅。
+        missing = Path(self.ctl.project.root) / "no-such-weights"
+        self.ctl.project.update_config({"qwen_mlx_8bit_path": str(missing)})
         self.assertEqual(self.ctl.project.config["qwen_model_variant"], "original")
         self.ctl.cycle_setting("qwen_model_variant")
         self.assertEqual(self.ctl.project.config["qwen_model_variant"], "mlx_8bit")
@@ -454,6 +458,32 @@ class SettingsOverlayTest(unittest.TestCase):
         self.assertIn("尚未找到模型目錄", shown["qwen_model_variant"])
         self.ctl.cycle_setting("qwen_model_variant")
         self.assertEqual(self.ctl.project.config["qwen_model_variant"], "mlx_6bit")
+
+    def test_present_weight_directory_is_not_flagged_as_missing(self):
+        """目錄真的在的時候不能還標「尚未找到」——這是使用者最容易誤判的一格。"""
+        present = Path(self.ctl.project.root) / "weights-here"
+        present.mkdir()
+        self.ctl.project.update_config({"qwen_model_variant": "mlx_6bit",
+                                        "qwen_mlx_6bit_path": str(present)})
+        shown = {item["key"]: item["shown"] for item in self.ctl.settings_items()}
+        self.assertNotIn("尚未找到模型目錄", shown["qwen_model_variant"])
+
+    def test_cycle_to_flash_next_tightens_context_budget(self):
+        """切到 Flash-Next 一定要一併收緊預算，否則 16K context 會 Metal OOM。"""
+        for _ in range(3):
+            self.ctl.cycle_setting("qwen_model_variant")
+        cfg = self.ctl.project.config
+        self.assertEqual(cfg["qwen_model_variant"], "flash_next")
+        self.assertEqual(cfg["context_window_tokens"], 6000)
+        self.assertEqual(cfg["qwen_final_max_tokens"], 2048)
+        self.assertTrue(any("收緊上下文" in n for n in self.ctl.notices),
+                        f"沒有告知使用者預算被改了：{self.ctl.notices}")
+
+    def test_cycling_back_to_27b_leaves_budget_alone(self):
+        """只有會撞牆的版本才動預算；切回 27B 不能偷偷改使用者的設定。"""
+        self.ctl.project.update_config({"context_window_tokens": 120000})
+        self.ctl.cycle_setting("qwen_model_variant")       # → mlx_8bit
+        self.assertEqual(self.ctl.project.config["context_window_tokens"], 120000)
 
     def test_cycle_updates_live_controller_state_too(self):
         """權限/沙箱/滑鼠是 controller 的即時狀態，不能只寫設定檔。"""

@@ -15,7 +15,8 @@ import time
 from pathlib import Path
 
 from .. import imagegen, imagejobs
-from ..config import Project
+from ..config import Project, variant_limits
+from . import backends
 from . import commands as commands_mod
 from . import compact as compact_mod
 from . import skills as skills_mod
@@ -316,7 +317,7 @@ class TuiController:
         ("route_bias", "自動路由取向", ("balanced", "local", "quality", "fast")),
         ("router_backend", "意圖分類器", ("claude", "qwen", "keyword")),
         ("qwen_model_variant", "Qwen 權重版本",
-         ("original", "mlx_8bit", "mlx_6bit")),
+         ("original", "mlx_8bit", "mlx_6bit", "flash_next")),
         ("qwen_tools", "Qwen 工具", (True, False)),
         ("qwen_dynamic_tools", "Qwen 動態工具包", (True, False)),
         ("qwen_mcp_enabled", "Qwen MCP connectors", (False, True)),
@@ -344,6 +345,7 @@ class TuiController:
         ("qwen_model_variant", "original"): "原始 BF16（MLX-VLM）",
         ("qwen_model_variant", "mlx_8bit"): "MLX 8-bit",
         ("qwen_model_variant", "mlx_6bit"): "MLX 6-bit（建議）",
+        ("qwen_model_variant", "flash_next"): "Flash-Next MoE 4-bit（96 GiB）",
         ("qwen_tools", True): "啟用（可讀檔改檔跑指令）",
         ("qwen_tools", False): "關閉（純聊天）",
         ("qwen_allow_network", True): "允許（離線保證失效）",
@@ -420,9 +422,8 @@ class TuiController:
             shown = self._VALUE_LABEL.get((key, current))
             if shown is None:
                 shown = "（無）" if current in ("", None) else str(current)
-            if key == "qwen_model_variant" and current in ("mlx_8bit", "mlx_6bit"):
-                path_key = ("qwen_mlx_8bit_path" if current == "mlx_8bit"
-                            else "qwen_mlx_6bit_path")
+            if key == "qwen_model_variant" and current != "original":
+                path_key = backends.MODEL_VARIANTS.get(str(current), "")
                 path = Path(str(self.project.config.get(path_key) or "")).expanduser()
                 if not path.is_dir():
                     shown += "（尚未找到模型目錄）"
@@ -456,14 +457,22 @@ class TuiController:
         elif key == "tui_mouse":
             self.mouse_enabled = nxt
             self.request_view("mouse", nxt)
+        # 有些權重版本大到沿用現有的上下文預算就一定會 Metal OOM，切過去時
+        # 一併把預算收緊（見 config.VARIANT_LIMITS），並明講改了什麼。
+        limits = variant_limits(nxt) if key == "qwen_model_variant" else {}
         try:
-            self.project.update_config({key: nxt})
+            self.project.update_config({key: nxt, **limits})
         except OSError as exc:
             self.notify(f"寫入設定失敗：{exc}")
             return
         label = self._VALUE_LABEL.get((key, nxt), str(nxt))
         name = next(s[1] for s in self._SETTINGS if s[0] == key)
         self.notify(f"{name}：{label}")
+        if limits:
+            self.notify(
+                f"已一併收緊上下文：視窗 {limits['context_window_tokens']} tokens、"
+                f"末輪生成上限 {limits['qwen_final_max_tokens']}"
+                "（這顆載入就佔 96 GiB，16K context 實測會 Metal OOM）")
 
     def prompt_lines(self) -> list[str]:
         """/prompt 不帶參數時的清單。"""

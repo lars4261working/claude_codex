@@ -471,19 +471,27 @@ def release_qwen_weights(cfg: dict) -> bool:
         return False
 
 
+# 由 qwen_vlm_python（mlx-vlm 的 venv）執行的 server 啟動器，見 vlm_launcher.py。
+_VLM_LAUNCHER = Path(__file__).with_name("vlm_launcher.py")
+
+# 權重版本 → 存放路徑的設定 key。前三個是 Qwen3.8-27B 的量化，flash_next 是
+# 另一顆模型（Qwen3.8-Flash-Next MoE）；順序就是設定面板的顯示順序。
+MODEL_VARIANTS = {
+    "original": "qwen_model_path",
+    "mlx_8bit": "qwen_mlx_8bit_path",
+    "mlx_6bit": "qwen_mlx_6bit_path",
+    "flash_next": "qwen_flash_next_path",
+}
+
+
 def _model_variant(cfg: dict) -> str:
     """正規化設定面板的權重選項；舊設定與拼錯都安全退回原檔。"""
     value = str(cfg.get("qwen_model_variant") or "original").strip().lower()
-    return value if value in ("original", "mlx_8bit", "mlx_6bit") else "original"
+    return value if value in MODEL_VARIANTS else "original"
 
 
 def _qwen_model_path(cfg: dict) -> Path:
-    variant = _model_variant(cfg)
-    key = {
-        "original": "qwen_model_path",
-        "mlx_8bit": "qwen_mlx_8bit_path",
-        "mlx_6bit": "qwen_mlx_6bit_path",
-    }[variant]
+    key = MODEL_VARIANTS[_model_variant(cfg)]
     return Path(str(cfg.get(key) or "")).expanduser()
 
 
@@ -723,8 +731,12 @@ class _QwenServerManager:
                 # mlx_vlm 載完整權重（含視覺塔），所以看得了圖。它沒有
                 # --temp/--top-p/--top-k/--chat-template-args——取樣一律逐次請求帶，
                 # 思考開關也是頂層欄位（見 client.to_vlm_sampling）。
+                #
+                # 不直接跑 `-m mlx_vlm.server`，而是經過 vlm_launcher：有些
+                # checkpoint 的 RMSNorm weight 未 zero-center，直接用上游實作會
+                # 靜默輸出亂碼。launcher 讀 checkpoint 自己判斷，其餘參數原樣轉發。
                 cmd = [
-                    str(runtime_path), "-m", "mlx_vlm.server",
+                    str(runtime_path), str(_VLM_LAUNCHER),
                     "--model", str(model_path),
                     "--host", bind,
                     "--port", str(port),

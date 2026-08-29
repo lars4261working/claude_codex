@@ -32,8 +32,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .. import imagegen, imagejobs
-from ..config import Project
+from ..config import Project, variant_limits
 from ..util import info, ok
+from . import backends
 from .conversation import BACKENDS, Conversation
 from .engine import TurnControl, resolve_image, run_turn, store_image
 
@@ -100,7 +101,7 @@ class ChatServer:
     _ENUMS = {
         "route_bias": ("balanced", "local", "quality", "fast"),
         "router_backend": ("claude", "qwen", "keyword"),
-        "qwen_model_variant": ("original", "mlx_8bit", "mlx_6bit"),
+        "qwen_model_variant": ("original", "mlx_8bit", "mlx_6bit", "flash_next"),
         "qwen_permission": ("read-only", "workspace-write", "full-access"),
         "claude_permission": ("default", "acceptEdits", "bypassPermissions"),
         "codex_sandbox": ("read-only", "workspace-write", "danger-full-access"),
@@ -136,16 +137,11 @@ class ChatServer:
                 "context_window_tokens": cfg.get("context_window_tokens", 120000)}
         for key in list(self._ENUMS) + list(self._BOOLS):
             data[key] = cfg.get(key)
-        variant_paths = {
-            "original": ("qwen_model_path", True),
-            "mlx_8bit": ("qwen_mlx_8bit_path", True),
-            "mlx_6bit": ("qwen_mlx_6bit_path", True),
-        }
         data["qwen_model_variants"] = {}
-        for variant, (key, wants_dir) in variant_paths.items():
+        for variant, key in backends.MODEL_VARIANTS.items():
             path = Path(str(cfg.get(key) or "")).expanduser()
             data["qwen_model_variants"][variant] = {
-                "available": path.is_dir() if wants_dir else path.is_file(),
+                "available": path.is_dir(),
                 "path": str(path),
             }
         return data
@@ -193,6 +189,12 @@ class ChatServer:
         if not clean:
             return False, "沒有可套用的設定"
 
+        # 大到會 Metal OOM 的權重版本，切過去時一併收緊上下文預算。這裡刻意
+        # 覆蓋使用者同一次送來的 context_window_tokens——切到那顆模型而不收緊，
+        # 結果是 server 直接掛掉，不是這一回合失敗而已。
+        limits = variant_limits(clean.get("qwen_model_variant"))
+        clean.update(limits)
+
         try:
             self.project.update_config(clean)
         except OSError as exc:
@@ -207,6 +209,11 @@ class ChatServer:
                     "Claude／Codex 要等它們開新 session 才讀得到")
         elif "qwen_model_variant" in clean:
             note = "已切換 Qwen 權重；下次使用 Qwen 時會重啟本機模型服務"
+            if limits:
+                note += (
+                    f"。已一併把上下文視窗收到 {limits['context_window_tokens']} "
+                    f"tokens、末輪生成上限 {limits['qwen_final_max_tokens']}"
+                    "——這顆載入就佔 96 GiB，16K context 實測會 Metal OOM")
         return True, note
 
     def broadcast(self, event: dict) -> None:
