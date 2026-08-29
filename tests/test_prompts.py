@@ -469,15 +469,19 @@ class SettingsOverlayTest(unittest.TestCase):
         self.assertNotIn("尚未找到模型目錄", shown["qwen_model_variant"])
 
     def test_cycle_to_flash_next_tightens_context_budget(self):
-        """切到 Flash-Next 一定要一併收緊預算，否則 16K context 會 Metal OOM。"""
+        """切到 Flash-Next 一定要一併收緊每一項預算，否則會 Metal OOM 到重開機。"""
+        from ccb.config import variant_limits
         for _ in range(3):
             self.ctl.cycle_setting("qwen_model_variant")
         cfg = self.ctl.project.config
         self.assertEqual(cfg["qwen_model_variant"], "flash_next")
-        self.assertEqual(cfg["context_window_tokens"], 6000)
-        self.assertEqual(cfg["qwen_final_max_tokens"], 2048)
-        self.assertTrue(any("收緊上下文" in n for n in self.ctl.notices),
-                        f"沒有告知使用者預算被改了：{self.ctl.notices}")
+        for key, expected in variant_limits("flash_next").items():
+            with self.subTest(key=key):
+                self.assertEqual(cfg[key], expected)
+        notices = "\n".join(self.ctl.notices)
+        self.assertIn("收緊", notices, f"沒告知預算被改：{self.ctl.notices}")
+        self.assertIn("工具", notices, f"沒告知工具被關：{self.ctl.notices}")
+        self.assertIn("OOM", notices, f"沒說明後果：{self.ctl.notices}")
 
     def test_model_menu_lists_every_variant(self):
         """Ctrl+P 要能選到每一個權重版本——只顯示目前這個等於把選單變成唯讀。"""

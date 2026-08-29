@@ -107,3 +107,19 @@ MUST NOT 依模型名稱或路徑判斷。判斷不出來時 MUST 沿用上游�
 #### Scenario: Web request supplies a conflicting context window
 - **WHEN** 同一次網頁設定請求同時送出有上限的版本與一個更大的上下文視窗
 - **THEN** 該版本的上限勝出，因為超出裝置記憶體會讓整個模型服務中止，而不只是這次請求失敗
+
+#### Scenario: Budgets that accumulate into one request
+- **WHEN** 一個版本宣告了上下文上限
+- **THEN** 每一個會累積進單次請求的預算都一起被收緊——對話歷史、單輪上下文、工具結果總量、單次工具輸出、生成長度與輪數上限——而不是只收其中一項
+
+#### Scenario: An unbounded iteration count
+- **WHEN** 使用者原本把輪數設成「不限」
+- **THEN** 切到有上限的版本時輪數被改成有限值，因為不限輪數等於不限累積量
+
+#### Scenario: Tooling does not fit in what is left
+- **WHEN** 一個版本的權重佔用讓剩餘記憶體放不下工具 schema 與其產生的上下文
+- **THEN** 工具與可寫 worker 一併關閉，並明確告知使用者關了什麼、以及放寬的後果
+
+#### Scenario: Limits reach configurations saved before this rule
+- **WHEN** 使用者的設定在上限規則變更之前就已經選用了該版本
+- **THEN** 新的上限直接套用到現有設定，不等待使用者下一次切換

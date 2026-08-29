@@ -72,3 +72,18 @@ key 白名單**，`qwen_model_variant` 與三個版本路徑全都不在裡面�
 - [x] 7.4 狀態面板的「Qwen 模型」改顯示版本名稱與該版本的實際路徑。
 - [x] 7.5 切換到 Qwen 時要講出載入的是哪一顆：`/qwen`（`set_mode`）與 Ctrl+P（`apply_choice`）都帶上版本名稱與磁碟量；`/model` 在 Qwen 模式下改為說明「模型由權重版本決定」而不是默默設一個沒有作用的名稱。
 - [x] 7.6 測試：實際送出一回合，斷言後端收到的 options 解析出來的版本與權重路徑就是使用者選的那一個——這是唯一能擋住白名單再漏的測法。
+
+## 8. 只收一個預算不夠——把使用者的機器 OOM 到重開機
+
+修好第 7 節、權重真的載對之後，使用者跟 Qwen 說了一句話，**整台機器失去回應並重開**。
+
+第 3 節只收了 `context_window_tokens`，但那個值只管自動壓縮的觸發點（對話歷史）。
+agent 迴圈另外吃 `qwen_context_chars`（預設 80,000 字元）、工具結果吃
+`qwen_tool_budget_chars`（預設 400,000 字元），而使用者的 `qwen_max_iterations` 是
+0——那是「不限輪數」。三者疊起來，單次請求塞進模型的量遠超那個 6,000 的視窗。
+
+- [x] 8.1 `VARIANT_LIMITS` 補上 `qwen_context_chars`、`qwen_tool_budget_chars`、`qwen_tool_output_chars`、`qwen_max_tokens`、`qwen_max_iterations`（後者不得為 0）。
+- [x] 8.2 一併關閉 `qwen_tools` 與 `qwen_writable_workers`：光是工具 schema 加系統提示就吃掉僅剩的空間，扣掉之後這顆模型在 128 GiB 的機器上沒有可用的對話空間。
+- [x] 8.3 切換通知改成講清楚關了什麼、以及後果是「拖垮整台機器」而不只是這回合失敗。
+- [x] 8.4 立即把使用者現有的設定套上新上限，不等他下次切換——舊設定留在那裡就會再炸一次。
+- [x] 8.5 測試：每一個會累積進單次請求的預算鍵都要在 limits 裡、輪數不得為 0、工具必須關閉、每個收緊值都真的小於預設值（否則等於沒收）。

@@ -211,9 +211,10 @@ class ChatServer:
             note = "已切換 Qwen 權重；下次使用 Qwen 時會重啟本機模型服務"
             if limits:
                 note += (
-                    f"。已一併把上下文視窗收到 {limits['context_window_tokens']} "
-                    f"tokens、末輪生成上限 {limits['qwen_final_max_tokens']}"
-                    "——這顆載入就佔 96 GiB，16K context 實測會 Metal OOM")
+                    f"。已一併收緊：視窗 {limits['context_window_tokens']} tokens、"
+                    f"輪數上限 {limits['qwen_max_iterations']}、工具與可寫 worker "
+                    "關閉。這顆載入就佔 96 GiB，只剩約 11 GiB，開工具或放寬預算"
+                    "都會 Metal OOM 並拖垮整台機器")
         return True, note
 
     def broadcast(self, event: dict) -> None:

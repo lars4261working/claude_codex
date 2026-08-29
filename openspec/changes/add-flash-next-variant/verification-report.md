@@ -5,8 +5,8 @@
 
 ## 自動測試
 
-`python3 tests/run_all.py`：**1085 項全綠**（`OK (skipped=1)`，148.453 秒）。
-本次新增 24 項，變更前基線為 1061 項。
+`python3 tests/run_all.py`：**1087 項全綠**（`OK (skipped=1)`，148.807 秒）。
+本次新增 26 項，變更前基線為 1061 項。
 
 ## 根因是怎麼定位的
 
@@ -118,10 +118,38 @@ tokenizer 權重     : /Users/lars/Desktop/LLM類/LLM/Qwen3.8-27B-MLX-8bit
 擋住再漏的測法只有一種：實際送出一回合，斷言後端收到的 options 解析出來的版本與權重
 路徑就是使用者選的那一個。靜態檢查 key 清單擋不住這類問題。
 
+## 把使用者的機器 OOM 到重開機
+
+權重終於載對之後，使用者跟 Qwen 說了一句話，**整台機器失去回應並重開**。
+
+原因是上限收得不完整。`context_window_tokens` 只管自動壓縮的觸發點（對話歷史），
+但 agent 迴圈另外吃 `qwen_context_chars`（預設 80,000 字元）、工具結果吃
+`qwen_tool_budget_chars`（預設 400,000 字元），而該使用者的 `qwen_max_iterations`
+是 0——「不限輪數」。單次請求實際塞進模型的量遠超那個 6,000 的視窗。
+
+事發後該專案的設定實測值：
+
+```
+qwen_context_chars     = 80000     ← 沒收
+qwen_tool_budget_chars = 400000    ← 沒收
+qwen_tool_output_chars = 20000     ← 沒收
+qwen_max_iterations    = 0         ← 不限輪數
+qwen_tools             = True      ← 工具 schema 本身就吃掉僅剩的空間
+context_window_tokens  = 6000      ← 只有這一個收了
+```
+
+`VARIANT_LIMITS` 現在涵蓋每一個會累積進單次請求的預算，並關閉工具與可寫 worker；
+使用者現有的設定也直接套上新上限，不等他下次切換。
+
+這件事的教訓寫進測試：不只斷言個別數值，而是斷言「每一個會累積進請求的預算鍵都在
+limits 裡」、「輪數不得為 0」、「每個收緊值都真的小於預設值」。單看某一個鍵有沒有被
+收，擋不住這類問題。
+
 ## 已知限制
 
-- 6,000 tokens 的視窗扣掉工具 schema 之後，agent 用途基本上不實用。這是模型尺寸的
-  結果，不是這次要解的問題。
+- **這顆模型在 128 GiB 的機器上只能當短對話模型用，不能開工具。**權重佔 96.2 GiB，
+  剩下約 11 GiB 要同時容納 KV cache 與 activation；工具 schema 加系統提示就吃光了。
+  切到這個版本時工具會被自動關閉，這是唯一安全的預設。
 - `qwen4_exp` 至今沒有進入任何 mlx-lm 發行版，`qwen_server` 設成 `mlx_lm` 時這個版本
   仍然起不來。
 - 只驗過 `Sawfwair` 這一份轉換版。慣例偵測是照權重判斷的，理論上通吃 `Vontra`／

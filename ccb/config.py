@@ -353,10 +353,25 @@ DEFAULTS = {
 # server 掛掉而不只是這一回合失敗，所以這裡取「實測過可行的最壞情況」：
 # 6,000 的視窗（0.75 觸發壓縮＝4,500）加上最後回合 2,048 的生成上限，最壞
 # 約 8,048 tokens，正好落在實測可行的那一點上。
+# **只收 context_window_tokens 是不夠的，第一版就是這樣把使用者的機器弄到重開機。**
+# 那個值只管自動壓縮的觸發點（對話歷史），agent 迴圈另外吃 qwen_context_chars
+# （預設 80,000 字元）、工具結果吃 qwen_tool_budget_chars（預設 400,000 字元），
+# 而 qwen_max_iterations=0 是「不限輪數」——三者疊起來，一回合塞進模型的量遠超
+# 那個 6,000 的視窗，於是 Metal OOM 到整台機器失去回應。
+#
+# 工具也一併關掉：光是工具 schema 加系統提示就要好幾千 token，扣掉之後這顆模型
+# 在 128 GiB 的機器上已經沒有可用的對話空間。要開工具請自己開，並知道會 OOM。
 VARIANT_LIMITS = {
     "flash_next": {
         "context_window_tokens": 6000,
         "qwen_final_max_tokens": 2048,
+        "qwen_max_tokens": 1024,
+        "qwen_context_chars": 8000,        # 下限就是 8,000，再低會被夾回來
+        "qwen_tool_budget_chars": 24000,
+        "qwen_tool_output_chars": 4000,
+        "qwen_max_iterations": 6,          # 0 代表不限輪數，這顆模型不能給
+        "qwen_tools": False,
+        "qwen_writable_workers": False,
     },
 }
 

@@ -89,6 +89,34 @@ class ServerFlavorTest(unittest.TestCase):
         self.assertEqual(limits["context_window_tokens"], 6000)
         self.assertEqual(limits["qwen_final_max_tokens"], 2048)
 
+    def test_flash_next_limits_cover_every_context_budget(self):
+        """第一版只收了 context_window_tokens，agent 迴圈照樣吃 qwen_context_chars
+        的 80,000 字元與不限輪數，結果把使用者的機器 OOM 到重開機。每一個會累積
+        進單次請求的預算都必須一起收。"""
+        from ccb.config import variant_limits
+        limits = variant_limits("flash_next")
+        for key in ("context_window_tokens", "qwen_context_chars",
+                    "qwen_tool_budget_chars", "qwen_tool_output_chars",
+                    "qwen_max_tokens", "qwen_final_max_tokens",
+                    "qwen_max_iterations"):
+            with self.subTest(key=key):
+                self.assertIn(key, limits, f"{key} 沒收緊，會累積進 context")
+        self.assertNotEqual(limits["qwen_max_iterations"], 0,
+                            "0 是「不限輪數」，這顆模型不能給")
+        self.assertIs(limits["qwen_tools"], False,
+                      "光工具 schema 就吃掉僅剩的空間")
+        self.assertIs(limits["qwen_writable_workers"], False)
+
+    def test_flash_next_budgets_are_below_the_27b_defaults(self):
+        """收緊的值必須真的比預設小，否則等於沒收。"""
+        from ccb.config import DEFAULTS, variant_limits
+        limits = variant_limits("flash_next")
+        for key in ("context_window_tokens", "qwen_context_chars",
+                    "qwen_tool_budget_chars", "qwen_tool_output_chars",
+                    "qwen_max_tokens", "qwen_final_max_tokens"):
+            with self.subTest(key=key):
+                self.assertLess(limits[key], DEFAULTS[key], key)
+
     def test_27b_variants_carry_no_limit(self):
         for variant in ("original", "mlx_8bit", "mlx_6bit", "", None):
             from ccb.config import variant_limits

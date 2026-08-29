@@ -488,9 +488,12 @@ class TuiController:
         self.notify(f"{name}：{label}")
         if limits:
             self.notify(
-                f"已一併收緊上下文：視窗 {limits['context_window_tokens']} tokens、"
-                f"末輪生成上限 {limits['qwen_final_max_tokens']}"
-                "（這顆載入就佔 96 GiB，16K context 實測會 Metal OOM）")
+                f"已一併收緊：視窗 {limits['context_window_tokens']} tokens、"
+                f"輪數上限 {limits['qwen_max_iterations']}、"
+                "工具與可寫 worker 關閉")
+            self.notify(
+                "原因：這顆載入就佔 96 GiB，只剩約 11 GiB。開工具或放寬任何一項"
+                "預算都會 Metal OOM——那會拖垮整台機器，不只是這回合失敗")
         return True
 
     def prompt_lines(self) -> list[str]:
