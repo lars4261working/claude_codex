@@ -53,6 +53,23 @@ MUST NOT 依模型名稱或路徑判斷。判斷不出來時 MUST 沿用上游�
 - **WHEN** CLI 狀態輸出報告本機後端是否可用
 - **THEN** 它檢查的是目前版本的權重路徑與對應的執行環境，而不是固定檢查原檔那一份
 
+### Requirement: The selected variant reaches the code that loads it
+本機後端若只收到設定的子集，該子集 MUST 包含權重版本以及每個版本的路徑。任何依設定
+子集決定要載入哪份權重的路徑 MUST 解析出使用者選用的版本，MUST NOT 退回預設版本。
+同一份權重 MUST 同時用於推論與 token 計數。
+
+#### Scenario: Backend receives a filtered config
+- **WHEN** 使用者選了非預設的權重版本並送出一回合
+- **THEN** 後端收到的設定足以解析出該版本與它的權重路徑，載入的就是使用者選的那一份
+
+#### Scenario: Token accounting follows the same weights
+- **WHEN** 計算上下文用量
+- **THEN** 使用的 tokenizer 來自實際會載入的那份權重，而不是固定的預設版本
+
+#### Scenario: A new variant is added later
+- **WHEN** 權重版本表新增一個版本
+- **THEN** 傳給後端的設定自動包含它的路徑，不需要再去同步任何一份清單
+
 ### Requirement: The model menu can switch weight variants
 本機後端在模型選單裡列出的項目 MUST 是可選用的權重版本本身，而不是單一唯讀的現況
 顯示。選單 MUST 標示目前選用的是哪一個，也 MUST 標示哪些版本的權重尚未就緒。從選單

@@ -1490,10 +1490,10 @@ class QwenBackend:
             activity(f"可寫入 worker request concurrency：effective={cap}（{native}）")
         if self._clients.stopped:
             return _fail("已由使用者停止", activities=activities)
-        model_field = (
-            str(Path(str(cfg.get("qwen_model_path") or "")).expanduser())
-            if flavor == "mlx_vlm" else "default_model"
-        )
+        # mlx_vlm 是拿 model 欄位去認模型的，要送**目前版本**的權重路徑；
+        # 送死的 qwen_model_path 等於不管選了什麼都指回原檔。
+        model_field = (str(_qwen_model_path(cfg)) if flavor == "mlx_vlm"
+                       else "default_model")
 
         def make_client() -> MlxClient:
             return MlxClient(

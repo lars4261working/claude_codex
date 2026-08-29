@@ -57,3 +57,18 @@
 - [x] 6.3 把設定寫入與通知抽成 `_write_setting()`，設定浮層（`cycle_setting`）與 Ctrl+P 共用同一條路，上下文上限的套用與告知不會有兩套行為。
 - [x] 6.4 Claude／Codex 的既有行為不受影響：它們的 `model` 欄位仍然是模型名稱。
 - [x] 6.5 測試：選單列出每一個版本、只有一項被標 `●` 且與實際載入的一致、權重缺席時標「尚未下載」、從選單選版本會連帶套用上下文上限且 `self.model` 保持空、選雲端模型仍照舊設定模型名稱。
+
+## 7. 後端其實一直載入原檔（最嚴重的一個）
+
+使用者追問「切到 Qwen 要顯示是哪一個模型」時，狀態面板露出 `Qwen 模型：.../Qwen3.8-27B`
+——版本明明是 `flash_next`。查下去發現**後端拿到的不是完整設定，而是一份明確列舉的
+key 白名單**，`qwen_model_variant` 與三個版本路徑全都不在裡面。於是後端只看得到
+`original`，不管 UI 選了什麼都載入原檔。第 1～6 節做的全部只影響顯示，實際載入的權重
+從頭到尾沒變過。先前的端到端驗證直接呼叫 launcher，剛好繞過了這條路。
+
+- [x] 7.1 `engine.py`、`router.py`、`compact.py` 三處白名單改成展開 `"qwen_model_variant", *MODEL_VARIANTS.values()`，未來新增版本不會再漏。
+- [x] 7.2 `backends.py` 送給 mlx_vlm 的 `model` 欄位改用 `_qwen_model_path(cfg)`；原本寫死 `qwen_model_path`，等於請求裡指回原檔。
+- [x] 7.3 `tokens.py` 的 tokenizer 路徑改用目前版本：不同版本的 chat template 不一定相同，用原檔的 tokenizer 去數別的模型會讓 context 預算失準。
+- [x] 7.4 狀態面板的「Qwen 模型」改顯示版本名稱與該版本的實際路徑。
+- [x] 7.5 切換到 Qwen 時要講出載入的是哪一顆：`/qwen`（`set_mode`）與 Ctrl+P（`apply_choice`）都帶上版本名稱與磁碟量；`/model` 在 Qwen 模式下改為說明「模型由權重版本決定」而不是默默設一個沒有作用的名稱。
+- [x] 7.6 測試：實際送出一回合，斷言後端收到的 options 解析出來的版本與權重路徑就是使用者選的那一個——這是唯一能擋住白名單再漏的測法。

@@ -193,7 +193,11 @@ def _configured_paths(config: dict) -> tuple[Path, Path]:
     # Do not resolve the venv's ``bin/python`` symlink: executing its resolved
     # base-interpreter path loses the virtual environment and ``transformers``.
     python = Path(str(config.get(python_key) or "")).expanduser().absolute()
-    model = Path(str(config.get("qwen_model_path") or "")).expanduser().resolve()
+    # tokenizer 必須來自實際會載入的那份權重：不同版本的 chat template 不一定
+    # 相同，用原檔的 tokenizer 去數別的模型會讓 context 預算失準。
+    # 延遲 import：backends 會 import 這個模組，頂層 import 會循環。
+    from .backends import _qwen_model_path
+    model = _qwen_model_path(config).resolve()
     if not python.is_file():
         raise RuntimeError(f"找不到 tokenizer Python：{python}")
     if not model.is_dir():

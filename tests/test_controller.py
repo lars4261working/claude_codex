@@ -173,6 +173,27 @@ class ControllerTest(unittest.TestCase):
         ctl.handle_input("/auto")
         self.assertEqual(ctl.mode, "auto")
 
+    def test_qwen_options_carry_the_selected_weight_variant(self):
+        """後端拿到的是 cfg 的白名單子集。漏掉權重版本的話 UI 選什麼都沒用——
+        後端只看得到 original，於是不管選了哪一版都載入原檔。"""
+        from ccb.chat.backends import _model_variant, _qwen_model_path
+        qwen = make_fake(reply="本機回覆", session_id=None)
+        ctl = make_controller({"claude": make_fake(), "codex": make_fake(),
+                               "qwen": qwen})
+        weights = Path(ctl.project.root) / "picked-weights"
+        weights.mkdir()
+        ctl.project.update_config({"qwen_model_variant": "mlx_6bit",
+                                   "qwen_mlx_6bit_path": str(weights)})
+        ctl.handle_input("/qwen")
+        ctl.submit("嗨")
+        wait_idle(ctl)
+
+        opts = qwen.last_call["options"]["qwen"]
+        self.assertEqual(_model_variant(opts), "mlx_6bit",
+                         "白名單漏帶 qwen_model_variant")
+        self.assertEqual(_qwen_model_path(opts), weights,
+                         "白名單漏帶該版本的權重路徑")
+
     def test_qwen_command_and_full_history_options(self):
         qwen = make_fake(reply="本機回覆", session_id=None)
         ctl = make_controller({"claude": make_fake(), "codex": make_fake(),

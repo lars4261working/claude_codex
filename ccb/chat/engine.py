@@ -23,7 +23,7 @@ from pathlib import Path
 from ..agent import checkpoint as checkpoint_mod
 from ..agent.trajectory import SafePointQueue
 from ..config import Project
-from .backends import BACKEND_CLASSES, variant_model_name
+from .backends import BACKEND_CLASSES, MODEL_VARIANTS, variant_model_name
 from .conversation import Conversation
 from .router import classify
 
@@ -352,7 +352,11 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
     if backend_name == "qwen":
         backend_options["qwen"] = {
             key: cfg.get(key) for key in (
-                "qwen_model_path", "qwen_python", "qwen_base_url",
+                # 權重版本與它的路徑一定要一起帶：這是一份白名單，漏掉
+                # qwen_model_variant 的話後端只會看到 original，於是不管在
+                # UI 上選了什麼，載入的永遠是原檔。
+                "qwen_model_variant", *MODEL_VARIANTS.values(),
+                "qwen_python", "qwen_base_url",
                 "qwen_server", "qwen_vlm_python",
                 "qwen_auto_start", "qwen_start_timeout",
                 "qwen_enable_thinking", "qwen_max_tokens",

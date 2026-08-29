@@ -251,11 +251,21 @@ class TuiController:
         if quiet:
             return
         note = f"已切換到「{self.mode_label()}」模式"
+        if mode == "qwen":
+            # 本機有四個權重版本，差到 52 GB vs 98 GB，不講是哪一個等於沒講
+            name, size = backends.variant_display(self.project.config)
+            note += f"：{name}（{size}）"
         if mode == "auto" and not self._auto_can_reach_qwen():
             note += "（提醒：目前路由表不會選到 Qwen，用 /route 看）"
         self.notify(note)
 
     def set_model(self, model: str) -> None:
+        if self.mode == "qwen":
+            # Qwen 載入哪顆由權重版本決定，隨便設一個模型名稱只會讓狀態列說謊
+            name, _size = backends.variant_display(self.project.config)
+            self.notify(f"Qwen 的模型由權重版本決定，目前是 {name}；"
+                        "要換請用 Ctrl+P 或 /settings")
+            return
         self.model = model.strip()
         self._remember_ui()
         self.notify(f"模型設為「{self.model or '預設'}」"
@@ -1046,7 +1056,8 @@ class TuiController:
             f"　分類器：{cfg.get('router_backend', 'claude')}",
             f"claude 執行檔：{find_claude() or '（找不到）'}",
             f"codex 執行檔：{find_codex() or '（找不到）'}",
-            f"Qwen 模型：{cfg.get('qwen_model_path')}",
+            f"Qwen 模型：{backends.variant_model_name(cfg)}"
+            f"（{backends._qwen_model_path(cfg)}）",
             self.qwen_memory_line(),
             f"交接檔：{self.project.handoff_file}",
         ]
@@ -1559,8 +1570,12 @@ class TuiController:
         self.mode = mode
         self.model = model
         self._remember_ui()
+        # Qwen 的 self.model 是空的（版本寫在設定裡），但切換訊息還是要講出
+        # 實際會載入哪一顆——四個版本從 21 GB 到 98 GB，差別很大。
+        shown = (backends.variant_model_name(self.project.config)
+                 if mode == "qwen" else model)
         self.notices.append(f"已切換：{self._mode_label()}"
-                            + (f" · {model}" if model else ""))
+                            + (f" · {shown}" if shown else ""))
         self._touch()
 
     def _remember_ui(self) -> None:

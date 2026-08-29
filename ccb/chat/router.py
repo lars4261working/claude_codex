@@ -18,6 +18,7 @@ import re
 import subprocess
 
 from ..config import Project
+from .backends import MODEL_VARIANTS
 from ..launcher import find_claude, find_codex
 
 _VALID_BACKENDS = ("claude", "codex", "qwen")
@@ -124,7 +125,9 @@ def _classify_by_qwen(project: Project, routes: dict, message: str) -> str | Non
         return None
     options = {"qwen": {
         key: cfg.get(key) for key in (
-            "qwen_model_path", "qwen_python", "qwen_vlm_python",
+            # 權重版本與路徑要一起帶，否則分類器會去載原檔而不是選用的版本
+            "qwen_model_variant", *MODEL_VARIANTS.values(),
+            "qwen_python", "qwen_vlm_python",
             "qwen_base_url", "qwen_server", "qwen_worker_request_concurrency",
             "qwen_enable_thinking", "qwen_temperature", "qwen_top_p", "qwen_top_k",
         )

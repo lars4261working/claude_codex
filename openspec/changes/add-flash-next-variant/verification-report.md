@@ -5,8 +5,8 @@
 
 ## 自動測試
 
-`python3 tests/run_all.py`：**1084 項全綠**（`OK (skipped=1)`，145.341 秒）。
-本次新增 23 項，變更前基線為 1061 項。
+`python3 tests/run_all.py`：**1085 項全綠**（`OK (skipped=1)`，148.453 秒）。
+本次新增 24 項，變更前基線為 1061 項。
 
 ## 根因是怎麼定位的
 
@@ -90,6 +90,33 @@ Qwen 本機後端     可用  版本=flash_next
 `ccb status` 的本機後端檢查原本固定看 `qwen_model_path` 與 `qwen_python`，切到
 別的版本之後等於沒檢查；現在看目前版本的路徑，runtime 也跟著 `qwen_server` 走
 （上面的輸出正確指向 mlx-vlm 的 python 而不是 mlx-lm 的）。
+
+## 後端一直載入原檔（追問時才發現）
+
+使用者追問「切到 Qwen 要顯示是哪一個模型」，狀態面板露出 `Qwen 模型：.../Qwen3.8-27B`
+——但設定裡的版本是 `flash_next`。追下去才發現**前面幾輪修的全部只是顯示層**：後端拿到
+的不是完整設定，而是 `engine.py`／`router.py`／`compact.py` 各自明確列舉的 key 白名單，
+而 `qwen_model_variant` 與三個版本路徑都不在裡面。後端於是只看得到 `original`，不管 UI
+選了什麼都載入原檔。
+
+先前那次「端到端」驗證是直接呼叫 launcher 的，剛好繞過 engine 這條路，所以沒抓到。
+
+三處白名單改成展開 `"qwen_model_variant", *MODEL_VARIANTS.values()`，另外兩處同源問題
+一併修掉：送給 mlx_vlm 的 `model` 欄位、以及 `tokens.py` 的 tokenizer 路徑，兩者原本都
+寫死 `qwen_model_path`。tokenizer 那個尤其隱蔽——不同版本的 chat template 不一定相同，
+用原檔的 tokenizer 去數別的模型會讓 context 預算失準，而且不會有任何錯誤。
+
+以使用者的真實設定驗證（當時已切到 `mlx_8bit`）：
+
+```
+後端收到的 variant : mlx_8bit
+後端解析的權重路徑 : /Users/lars/Desktop/LLM類/LLM/Qwen3.8-27B-MLX-8bit（存在）
+tokenizer 權重     : /Users/lars/Desktop/LLM類/LLM/Qwen3.8-27B-MLX-8bit
+兩者一致           : True
+```
+
+擋住再漏的測法只有一種：實際送出一回合，斷言後端收到的 options 解析出來的版本與權重
+路徑就是使用者選的那一個。靜態檢查 key 清單擋不住這類問題。
 
 ## 已知限制
 

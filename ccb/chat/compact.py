@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 
 from ..markers import CCB_INTERNAL_MARKER
+from .backends import MODEL_VARIANTS
 
 # 壓縮時保留最近幾則原文（其餘進摘要）
 KEEP_RECENT_DEFAULT = 6
@@ -136,7 +137,9 @@ def summarize(project, messages: list[dict], *, backend: str, model: str = "",
         cfg = project.config
         options["qwen"] = {
             key: cfg.get(key) for key in (
-                "qwen_model_path", "qwen_python", "qwen_base_url",
+                # 權重版本與路徑要一起帶，否則摘要會去載原檔而不是選用的版本
+                "qwen_model_variant", *MODEL_VARIANTS.values(),
+                "qwen_python", "qwen_base_url",
                 "qwen_server", "qwen_vlm_python",
                 "qwen_auto_start", "qwen_start_timeout", "qwen_enable_thinking",
                 "qwen_temperature", "qwen_top_p", "qwen_top_k",
