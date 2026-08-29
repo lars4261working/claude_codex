@@ -329,7 +329,8 @@ class TuiController:
         ("route_bias", "自動路由取向", ("balanced", "local", "quality", "fast")),
         ("router_backend", "意圖分類器", ("claude", "qwen", "keyword")),
         ("qwen_model_variant", "Qwen 權重版本",
-         ("original", "mlx_8bit", "mlx_6bit", "flash_next")),
+         ("original", "mlx_8bit", "mlx_6bit", "flash_next",
+          "flash_next_reap")),
         ("qwen_tools", "Qwen 工具", (True, False)),
         ("qwen_dynamic_tools", "Qwen 動態工具包", (True, False)),
         ("qwen_mcp_enabled", "Qwen MCP connectors", (False, True)),
@@ -358,6 +359,8 @@ class TuiController:
         ("qwen_model_variant", "mlx_8bit"): "MLX 8-bit",
         ("qwen_model_variant", "mlx_6bit"): "MLX 6-bit（建議）",
         ("qwen_model_variant", "flash_next"): "Flash-Next MoE 4-bit（96 GiB）",
+        ("qwen_model_variant", "flash_next_reap"):
+            "Flash-Next REAP-288（68 GiB）",
         ("qwen_tools", True): "啟用（可讀檔改檔跑指令）",
         ("qwen_tools", False): "關閉（純聊天）",
         ("qwen_allow_network", True): "允許（離線保證失效）",

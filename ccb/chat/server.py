@@ -101,7 +101,8 @@ class ChatServer:
     _ENUMS = {
         "route_bias": ("balanced", "local", "quality", "fast"),
         "router_backend": ("claude", "qwen", "keyword"),
-        "qwen_model_variant": ("original", "mlx_8bit", "mlx_6bit", "flash_next"),
+        "qwen_model_variant": ("original", "mlx_8bit", "mlx_6bit", "flash_next",
+                               "flash_next_reap"),
         "qwen_permission": ("read-only", "workspace-write", "full-access"),
         "claude_permission": ("default", "acceptEdits", "bypassPermissions"),
         "codex_sandbox": ("read-only", "workspace-write", "danger-full-access"),

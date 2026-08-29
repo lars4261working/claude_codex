@@ -46,6 +46,12 @@ DEFAULTS = {
     # 轉換版。載入就吃 96.2 GiB，跟 27B 完全不是同一個量級。
     "qwen_flash_next_path": str(
         HOME / "Desktop" / "LLM類" / "LLM" / "Qwen3.8-Flash-Next-MLX-4bit"),
+    # 同一顆模型經 REAP 剪枝成每層 288 個 expert（routing 寬度不變，仍是 top-10）。
+    # 常駐 68 GiB 而不是 96.2，在 128 GiB 的機器上多出的餘裕足以開工具。
+    # 這份轉換另外修好了原始轉換的兩個缺陷：RMSNorm 已 re-center 成 runtime 期待
+    # 的慣例、n-gram 張量已改名對上模組路徑，所以 stock mlx-vlm 就載得起來。
+    "qwen_flash_next_reap_path": str(
+        HOME / "Desktop" / "LLM類" / "LLM" / "Qwen3.8-Flash-Next-REAP-288-MLX-4bit"),
     "qwen_python": str(HOME / "Desktop" / "LLM類" / "mlx-lm" / "bin" / "python"),
     # Qwen 的推論後端。權重本身是多模態的（Qwen3_5ForConditionalGeneration，
     # 帶 27 層 vision tower），能不能看圖取決於這裡：
@@ -362,6 +368,20 @@ DEFAULTS = {
 # 工具也一併關掉：光是工具 schema 加系統提示就要好幾千 token，扣掉之後這顆模型
 # 在 128 GiB 的機器上已經沒有可用的對話空間。要開工具請自己開，並知道會 OOM。
 VARIANT_LIMITS = {
+    # REAP-288：常駐 68 GiB，比完整版少 28 GiB，餘裕約 39 GiB，所以工具可以開。
+    # **下面這組數字是推算的，還沒在本機實測過**——權重尚未下載完（下載當時對
+    # huggingface 只有 10 KB/s）。推算方式：KV/activation 的成長曲線與完整版相同
+    # （層數與 kv_heads 沒被剪，只有 expert 數變少），完整版實測 8,010 tokens 要
+    # +9.94 GiB，據此 12,000 tokens 約 +14 GiB → 82 GiB，留 25 GiB 餘裕。
+    # 權重到位後要照 flash_next 的做法實測一次曲線，再把這組數字換成實測值。
+    "flash_next_reap": {
+        "context_window_tokens": 12000,
+        "qwen_final_max_tokens": 2048,
+        "qwen_context_chars": 16000,
+        "qwen_tool_budget_chars": 60000,
+        "qwen_tool_output_chars": 8000,
+        "qwen_max_iterations": 12,
+    },
     "flash_next": {
         "context_window_tokens": 6000,
         "qwen_final_max_tokens": 2048,
