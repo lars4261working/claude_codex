@@ -83,7 +83,7 @@ class ChatServer:
             "default_models": {
                 "claude": cfg.get("claude_model") or "",
                 "codex": cfg.get("codex_model") or "",
-                "qwen": cfg.get("qwen_model") or "Qwen3.8-27B",
+                "qwen": backends.variant_model_name(cfg),
             },
             "default_permission": cfg.get("claude_permission", "acceptEdits"),
             "default_sandbox": cfg.get("codex_sandbox", "workspace-write"),

@@ -29,3 +29,19 @@
 - [x] 4.3 端到端跑 ccb 真正會下的那條啟動指令：launcher 正確判定未 zero-center 並套用 patch、server 15 秒就緒、請求回出正確中文、關閉乾淨。
 - [x] 4.4 補上模型目錄 `config.json` 的 128 個 `shards.N` 量化別名（原檔備份為 `config.json.orig`）。
 - [ ] 4.5 未做：`Vontra`／`pipenetwork` 等其他 Flash-Next 轉換版沒有下載實測，不宣稱支援。
+
+## 5. 顯示層跟著權重版本走
+
+使用者回報「設定裡選了 Flash-Next，但畫面到處還是 27B，Ctrl+P 也只有 27B」。查下去
+設定其實寫入成功（`qwen_model_variant=flash_next`、視窗已收到 6000），**是顯示層五個
+地方各自寫死 `Qwen3.8-27B`**。最糟的是載入提示：`flash_next` 會掉進 `bits = "6-bit"`
+的分支，被顯示成「Qwen3.8-27B MLX 6-bit」——那是另一顆模型的名字。
+
+- [x] 5.1 `backends.py` 新增 `VARIANT_DISPLAY`（版本 → 顯示名稱＋磁碟量）與 `variant_display()`／`variant_model_name()`，作為 UI 顯示名稱的唯一來源。
+- [x] 5.2 載入提示改用它，不再依 `variant == "original"` 分兩支寫死字串。
+- [x] 5.3 TUI 狀態列（`controller.py`）改用它，不再讀 `qwen_model`。
+- [x] 5.4 Ctrl+P 模型選單：`_MODELS` 移除寫死的 `"qwen": ["Qwen3.8-27B"]`，改由 `model_choices()` 動態產生一項，標示目前版本與磁碟量並指路到 `/settings`。
+- [x] 5.5 網頁 `default_models.qwen`（`server.py`）與 `ccb status`（`cli.py`）同樣改用它。
+- [x] 5.6 `ccb status` 的本機後端檢查改看目前版本的路徑與對應 runtime，不再永遠檢查 `qwen_model_path` 與 `qwen_python`——切到別的版本後那等於沒檢查。
+- [x] 5.7 `engine.py` 送出的 model 欄位改用它，UI 顯示與實際權重不一致的洞在這裡也補上。
+- [x] 5.8 測試：每個版本都有唯一的顯示名稱、`flash_next` 不含「27B」、未知版本退回 original 的名稱；模型選單反映目前版本且切換後跟著變。既有斷言改成與 `variant_model_name()` 比對，不再寫死字串。

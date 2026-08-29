@@ -571,7 +571,10 @@ class ServerTest(unittest.TestCase):
         })
         st = api(base, "/api/new", {})
         cid = st["current"]["id"]
-        self.assertEqual(st["default_models"]["qwen"], "Qwen3.8-27B")
+        # 測試伺服器跑預設設定，等同 original 的顯示名稱；重點是這個欄位
+        # 來自 backends 的權威表而不是寫死的字串。
+        from ccb.chat.backends import variant_model_name
+        self.assertEqual(st["default_models"]["qwen"], variant_model_name({}))
 
         api(base, "/api/send", {
             "text": "本機測試", "backend": "qwen", "model": "不應生效",
@@ -580,9 +583,10 @@ class ServerTest(unittest.TestCase):
         st = wait_idle(base)
         last = st["current"]["messages"][-1]
         self.assertEqual(last["backend"], "qwen")
-        self.assertEqual(last["model"], "Qwen3.8-27B")
+        # 前端送來的 "不應生效" 必須被忽略，換成目前權重版本的名稱
+        self.assertEqual(last["model"], variant_model_name({}))
         self.assertEqual(last["text"], "Qwen 本機回覆")
-        self.assertEqual(qwen.last_call["model"], "Qwen3.8-27B")
+        self.assertEqual(qwen.last_call["model"], variant_model_name({}))
 
     def test_busy_gates(self):
         base, _ = start_server({

@@ -36,6 +36,23 @@ MUST NOT 依模型名稱或路徑判斷。判斷不出來時 MUST 沿用上游�
 - **WHEN** 讀不到 config、讀不到權重索引，或執行環境沒有 mlx
 - **THEN** 啟動照常進行且不套用任何 patch，失敗原因寫到啟動輸出
 
+### Requirement: Displayed model name follows the selected variant
+每個會向使用者顯示本機模型名稱的位置 MUST 反映目前選用的權重版本，且 MUST 從單一
+權威來源取得該名稱。任何位置 MUST NOT 寫死特定模型名稱。每個版本 MUST 有彼此相異的
+顯示名稱。
+
+#### Scenario: A different variant is selected
+- **WHEN** 使用者切換權重版本後查看狀態列、模型選單、載入提示、網頁面板或 CLI 狀態
+- **THEN** 每一處顯示的都是新選版本的名稱，使用者看得出切換已經生效
+
+#### Scenario: The variant is a different model entirely
+- **WHEN** 選用的版本不是基礎模型的量化，而是另一顆模型
+- **THEN** 顯示名稱不得包含基礎模型的名字，避免被誤讀成基礎模型的某個量化版本
+
+#### Scenario: Diagnostics check the selected variant
+- **WHEN** CLI 狀態輸出報告本機後端是否可用
+- **THEN** 它檢查的是目前版本的權重路徑與對應的執行環境，而不是固定檢查原檔那一份
+
 ### Requirement: Oversized variants carry their own context budget
 選用一個「沿用現有上下文預算就會耗盡裝置記憶體」的權重版本時，ccb MUST 在切換的同時
 套用該版本的預算上限，並 MUST 告知使用者哪些設定被改了。沒有宣告上限的版本 MUST NOT

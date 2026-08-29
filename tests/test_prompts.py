@@ -479,6 +479,25 @@ class SettingsOverlayTest(unittest.TestCase):
         self.assertTrue(any("收緊上下文" in n for n in self.ctl.notices),
                         f"沒有告知使用者預算被改了：{self.ctl.notices}")
 
+    def test_model_menu_shows_the_variant_actually_loaded(self):
+        """Ctrl+P 以前寫死 Qwen3.8-27B，切到別的版本看起來像沒切成功。"""
+        weights = Path(self.ctl.project.root) / "flash-weights"
+        weights.mkdir()
+        self.ctl.project.update_config({"qwen_model_variant": "flash_next",
+                                        "qwen_flash_next_path": str(weights)})
+        labels = [c["label"] for c in self.ctl.model_choices()
+                  if c["mode"] == "qwen"]
+        self.assertTrue(labels, "模型選單裡沒有 Qwen")
+        self.assertTrue(any("Flash-Next" in l for l in labels), labels)
+        self.assertFalse(any("Qwen3.8-27B" in l for l in labels), labels)
+
+    def test_model_menu_tracks_a_switch_back(self):
+        self.ctl.project.update_config({"qwen_model_variant": "mlx_6bit"})
+        labels = [c["label"] for c in self.ctl.model_choices()
+                  if c["mode"] == "qwen"]
+        self.assertTrue(any("6-bit" in l for l in labels), labels)
+        self.assertFalse(any("Flash-Next" in l for l in labels), labels)
+
     def test_cycling_back_to_27b_leaves_budget_alone(self):
         """只有會撞牆的版本才動預算；切回 27B 不能偷偷改使用者的設定。"""
         self.ctl.project.update_config({"context_window_tokens": 120000})

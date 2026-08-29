@@ -56,6 +56,32 @@ class ServerFlavorTest(unittest.TestCase):
                 cfg = {"qwen_model_variant": variant, key: "/tmp/w-" + variant}
                 self.assertEqual(str(_qwen_model_path(cfg)), "/tmp/w-" + variant)
 
+    def test_every_variant_has_its_own_display_name(self):
+        """UI 顯示的名稱必須跟著版本走，否則切了版本畫面沒變＝看起來沒生效。"""
+        from ccb.chat.backends import (MODEL_VARIANTS, VARIANT_DISPLAY,
+                                       variant_model_name)
+        self.assertEqual(set(VARIANT_DISPLAY), set(MODEL_VARIANTS),
+                         "有版本沒有對應的顯示名稱")
+        names = set()
+        for variant in MODEL_VARIANTS:
+            with self.subTest(variant=variant):
+                name = variant_model_name({"qwen_model_variant": variant})
+                self.assertNotIn(name, names, f"{variant} 的顯示名稱與別的版本重複")
+                names.add(name)
+
+    def test_flash_next_is_not_displayed_as_a_27b(self):
+        """它是另一顆模型，被顯示成 27B 的某個量化會讓人完全誤解。"""
+        from ccb.chat.backends import variant_display
+        name, size = variant_display({"qwen_model_variant": "flash_next"})
+        self.assertNotIn("27B", name)
+        self.assertIn("Flash-Next", name)
+        self.assertTrue(size, "沒有標示載入量")
+
+    def test_unknown_variant_display_falls_back_to_original(self):
+        from ccb.chat.backends import variant_model_name
+        self.assertEqual(variant_model_name({"qwen_model_variant": "Q6_K_M"}),
+                         variant_model_name({"qwen_model_variant": "original"}))
+
     def test_flash_next_carries_a_context_limit(self):
         """Flash-Next 載入就佔 96.2 GiB，沒有上限就會 Metal OOM（2026-08-29 實測）。"""
         from ccb.config import variant_limits

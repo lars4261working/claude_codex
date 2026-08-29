@@ -5,8 +5,8 @@
 
 ## 自動測試
 
-`python3 tests/run_all.py`：**1076 項全綠**（`OK (skipped=1)`，143.148 秒）。
-本次新增 15 項，變更前基線為 1061 項。
+`python3 tests/run_all.py`：**1081 項全綠**（`OK (skipped=1)`，144.058 秒）。
+本次新增 20 項，變更前基線為 1061 項。
 
 ## 根因是怎麼定位的
 
@@ -64,6 +64,32 @@
   **完全沒有輸出任何 patch 訊息**，確認 `qwen3_5` 架構不受影響。
 - 升級 mlx-vlm 前先在隔離 venv 用 0.6.17 跑過 27B MLX 6-bit，確認無回歸才升級 ccb 的
   venv；mlx 維持 0.32.1 未動。
+
+## 顯示層（使用者回報後補的一輪）
+
+使用者回報「設定裡選了 Flash-Next，但畫面到處還是 27B，Ctrl+P 也只有 27B」。
+查證後確認**設定其實一直是成功的**——`~/Desktop/ttest/.ai-shared/config.json` 有
+`"qwen_model_variant": "flash_next"`、`"context_window_tokens": 6000`、
+`"qwen_final_max_tokens": 2048`，路徑也解析到真實存在的 Flash-Next 目錄。問題全部
+在顯示層：五個地方各自寫死 `Qwen3.8-27B`。
+
+最嚴重的一處是載入提示：原本的分支是「`original` 就印 27B BF16，否則印
+`Qwen3.8-27B MLX {8-bit or 6-bit}`」，`flash_next` 會掉進 else 並被判成 `6-bit`，
+於是一顆 98 GB 的 MoE 模型被顯示成「Qwen3.8-27B MLX 6-bit」。
+
+修正後以使用者的真實設定驗證：
+
+```
+$ ccb status
+預設模型          claude=CLI 預設  codex=CLI 預設  qwen=Qwen3.8-Flash-Next MLX 4-bit
+Qwen 本機後端     可用  版本=flash_next
+                  model=/Users/lars/Desktop/LLM類/LLM/Qwen3.8-Flash-Next-MLX-4bit
+                  python=/Users/lars/Desktop/LLM類/mlx-vlm/bin/python
+```
+
+`ccb status` 的本機後端檢查原本固定看 `qwen_model_path` 與 `qwen_python`，切到
+別的版本之後等於沒檢查；現在看目前版本的路徑，runtime 也跟著 `qwen_server` 走
+（上面的輸出正確指向 mlx-vlm 的 python 而不是 mlx-lm 的）。
 
 ## 已知限制
 

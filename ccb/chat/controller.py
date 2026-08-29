@@ -26,10 +26,12 @@ from .engine import TurnControl, run_turn, store_image, store_preview_image
 _MODES = ("auto", *BACKENDS)   # auto / claude / codex / qwen
 
 # 各後端的常用模型（給彈出選單；也可在對話中用 /model 打任意名稱）
+# 只有雲端後端在這裡列模型。Qwen 刻意不列：本機載入哪顆完全由
+# qwen_model_variant 決定，寫死一個名字只會讓切了版本的人以為沒生效。
+# 選單那一項改由 backends.variant_display() 動態產生，見 model_choices()。
 _MODELS = {
     "claude": ["opus", "sonnet", "haiku"],
     "codex": ["gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.6-codex", "gpt-5", "gpt-5-codex"],
-    "qwen": ["Qwen3.8-27B"],
 }
 _PERMISSIONS = ["default", "acceptEdits", "bypassPermissions"]   # Claude
 _SANDBOXES = ["read-only", "workspace-write", "danger-full-access"]  # Codex
@@ -1165,7 +1167,8 @@ class TuiController:
             label = self._mode_label()
             model = self.model or (cfg.get(f"{self.mode}_model") or "")
             if self.mode == "qwen":
-                model = model or cfg.get("qwen_model") or "Qwen3.8-27B"
+                # 實際載入哪顆由權重版本決定，不是 qwen_model 那個顯示字串。
+                model = backends.variant_model_name(cfg)
             detail = ""
             if self.mode == "claude":
                 detail = f"（權限 {self.permission}）"
@@ -1514,6 +1517,14 @@ class TuiController:
         out = [{"mode": "auto", "model": "", "label": "自動路由"}]
         for backend in BACKENDS:
             label_b = self._backend_label(backend)
+            if backend == "qwen":
+                # Qwen 沒有「多個模型」可挑——載入哪顆完全由權重版本決定，
+                # 所以這裡顯示目前實際會載入的那顆，並指路到設定去換。
+                name, size = backends.variant_display(self.project.config)
+                out.append({"mode": backend, "model": "",
+                            "label": f"{label_b} · {name}（{size}"
+                                     "，換版本請到 /settings）"})
+                continue
             out.append({"mode": backend, "model": "",
                         "label": f"{label_b} · 預設"})
             for m in _MODELS.get(backend, []):

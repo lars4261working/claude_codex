@@ -164,14 +164,22 @@ def _cmd_status(project: Project) -> None:
     codex_bin = find_codex() or "（找不到，請執行 install.sh）"
     print(f"claude 執行檔     {claude_bin}")
     print(f"codex 執行檔      {codex_bin}")
+    # Qwen 這一格顯示的是實際會載入的權重版本，不是 qwen_model 那個字串。
+    from .chat.backends import variant_model_name
     print(f"預設模型          claude={cfg['claude_model'] or 'CLI 預設'}  "
           f"codex={cfg['codex_model'] or 'CLI 預設'}  "
-          f"qwen={cfg.get('qwen_model') or 'Qwen3.8-27B'}")
-    qwen_model = Path(str(cfg.get("qwen_model_path") or "")).expanduser()
-    qwen_python = Path(str(cfg.get("qwen_python") or "")).expanduser()
+          f"qwen={variant_model_name(cfg)}")
+    # 檢查目前選用的那個版本，不是永遠檢查原檔——切到別的版本之後
+    # 這裡如果還報 27B 的路徑「可用」，就等於沒檢查。
+    from .chat.backends import _model_variant, _qwen_model_path
+    qwen_model = _qwen_model_path(cfg)
+    runtime_key = ("qwen_vlm_python"
+                   if str(cfg.get("qwen_server") or "") == "mlx_vlm"
+                   else "qwen_python")
+    qwen_python = Path(str(cfg.get(runtime_key) or "")).expanduser()
     qwen_ready = qwen_model.is_dir() and qwen_python.is_file()
     print(f"Qwen 本機後端     {'可用' if qwen_ready else '設定不完整'}  "
-          f"model={qwen_model}  python={qwen_python}")
+          f"版本={_model_variant(cfg)}  model={qwen_model}  python={qwen_python}")
 
     if handoff.path.is_file():
         size_kb = handoff.path.stat().st_size / 1024

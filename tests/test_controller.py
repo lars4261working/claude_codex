@@ -187,7 +187,9 @@ class ControllerTest(unittest.TestCase):
         wait_idle(ctl)
 
         call = qwen.last_call
-        self.assertEqual(call["model"], "Qwen3.8-27B")
+        # 名稱跟著權重版本走，不是寫死字串（見 backends.VARIANT_DISPLAY）
+        from ccb.chat.backends import variant_model_name
+        self.assertEqual(call["model"], variant_model_name(ctl.project.config))
         # 新訊息原樣送出；歷史改以 role 訊息放在 options（工具迴圈需要真 role 結構）
         self.assertEqual(call["prompt"], "請繼續")
         history = call["options"]["qwen"]["history"]
@@ -290,7 +292,10 @@ class ControllerTest(unittest.TestCase):
         self.assertEqual(choices[0]["mode"], "auto")
         self.assertTrue(any("Claude · opus" == l for l in labels))
         self.assertTrue(any("Codex · 預設" == l for l in labels))
-        self.assertTrue(any("Qwen · Qwen3.8-27B" == l for l in labels))
+        from ccb.chat.backends import variant_model_name
+        expected = variant_model_name(ctl.project.config)
+        self.assertTrue(any(l.startswith(f"Qwen · {expected}") for l in labels),
+                        labels)
         ctl.apply_choice("codex", "gpt-5")
         self.assertEqual((ctl.mode, ctl.model), ("codex", "gpt-5"))
 

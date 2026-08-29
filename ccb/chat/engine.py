@@ -23,7 +23,7 @@ from pathlib import Path
 from ..agent import checkpoint as checkpoint_mod
 from ..agent.trajectory import SafePointQueue
 from ..config import Project
-from .backends import BACKEND_CLASSES
+from .backends import BACKEND_CLASSES, variant_model_name
 from .conversation import Conversation
 from .router import classify
 
@@ -270,9 +270,9 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
     qwen_history: list[dict] = []
     qwen_mixed = False
     if backend_name == "qwen":
-        # 真正載入的模型由 qwen_model_path 唯一決定；不接受前端
-        # 任意模型名稱，避免 UI 顯示與實際權重不一致。
-        model = str(cfg.get("qwen_model") or "Qwen3.8-27B")
+        # 真正載入的模型由權重版本唯一決定；不接受前端任意模型名稱，
+        # 而且名稱本身也要跟著版本走，否則切了版本畫面還是顯示 27B。
+        model = variant_model_name(cfg)
         # 歷史走 build_messages 而非 build_prompt：本機後端有工具迴圈，
         # 需要真正的 role 結構（工具結果一定要是 role="tool"），
         # 把整段對話壓成一個 user 字串會破壞 Qwen3 的多步推理。

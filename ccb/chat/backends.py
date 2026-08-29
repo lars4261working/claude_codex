@@ -484,10 +484,32 @@ MODEL_VARIANTS = {
 }
 
 
+# 每個權重版本的顯示名稱與磁碟量（實測值）。**UI 要顯示模型名稱時一律從這裡
+# 取**——以前狀態列、Ctrl+P 模型選單與載入提示各自寫死 "Qwen3.8-27B"，切到別的
+# 版本之後畫面完全沒變，看起來像切換沒生效；flash_next 甚至會被顯示成 27B 的
+# 6-bit，但它根本是另一顆模型。
+VARIANT_DISPLAY = {
+    "original": ("Qwen3.8-27B BF16", "約 52 GB"),
+    "mlx_8bit": ("Qwen3.8-27B MLX 8-bit", "約 28 GB"),
+    "mlx_6bit": ("Qwen3.8-27B MLX 6-bit", "約 21 GB"),
+    "flash_next": ("Qwen3.8-Flash-Next MLX 4-bit", "約 98 GB"),
+}
+
+
 def _model_variant(cfg: dict) -> str:
     """正規化設定面板的權重選項；舊設定與拼錯都安全退回原檔。"""
     value = str(cfg.get("qwen_model_variant") or "original").strip().lower()
     return value if value in MODEL_VARIANTS else "original"
+
+
+def variant_display(cfg: dict) -> tuple[str, str]:
+    """目前權重版本的 (顯示名稱, 磁碟量)。"""
+    return VARIANT_DISPLAY[_model_variant(cfg)]
+
+
+def variant_model_name(cfg: dict) -> str:
+    """目前權重版本的顯示名稱，給狀態列與模型選單用。"""
+    return variant_display(cfg)[0]
 
 
 def _qwen_model_path(cfg: dict) -> Path:
@@ -1458,12 +1480,8 @@ class QwenBackend:
                 return _fail("已由使用者停止", activities=activities)
             return _fail(f"Qwen {exc}", activities=activities)
         if started:
-            variant = _model_variant(cfg)
-            if variant == "original":
-                activity("MLX 服務已啟動；首次回覆正在載入 Qwen3.8-27B（約 54 GB）")
-            else:
-                bits = "8-bit" if variant == "mlx_8bit" else "6-bit"
-                activity(f"MLX 服務已啟動；正在載入 Qwen3.8-27B MLX {bits}")
+            name, size = variant_display(cfg)
+            activity(f"MLX 服務已啟動；首次回覆正在載入 {name}（{size}）")
         concurrency = _QWEN_MANAGER.concurrency_status()
         if writable_workers_on:
             cap = concurrency["effective_request_concurrency"]
