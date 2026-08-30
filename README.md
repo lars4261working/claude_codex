@@ -255,15 +255,22 @@ ccb sync --recent        # 重新匯入最近一個 session
 三個後端各自有「想多深」的旋鈕，`ccb tui` 的 `/effort`、設定浮層（`/settings`）
 與網頁設定面板都調得到，改的是同一組設定：
 
-| 設定名 | 預設值 | 說明 |
-|---|---|---|
-| `claude_effort` | `""` | 空＝不帶參數，用 `claude` 自己的預設。可選 `low` / `medium` / `high` / `xhigh` / `max`，會轉成 `claude --effort <值>` |
-| `codex_effort` | `""` | 空＝沿用 `~/.codex/config.toml`。可選 `minimal` / `low` / `medium` / `high` / `xhigh`，會轉成 `-c model_reasoning_effort="<值>"`（模型不支援該檔會回 400） |
-| `qwen_reasoning_effort` | `"low"` | 本機 Qwen，chat template 只認 `low` / `medium` / `xhigh`，而且**只有在 `qwen_enable_thinking` 開啟時才會送** |
+| 後端 | 設定名（預設值） | 可填 | 實際會送出什麼 |
+|---|---|---|---|
+| Claude | `claude_effort`（`""`） | `low` / `medium` / `high` / `xhigh` / `max` | `claude --effort <值>`；留空＝不帶 `--effort`，用 `claude` 自己的預設 |
+| Codex | `codex_effort`（`""`） | `minimal` / `low` / `medium` / `high` / `xhigh` | `-c model_reasoning_effort="<值>"`；留空＝不帶 `-c`，沿用 `~/.codex/config.toml`。模型不支援那一檔會回 400 |
+| Qwen | `qwen_reasoning_effort`（`"low"`） | `low` / `medium` / `xhigh` | chat template 的 `reasoning_effort=<值>`；**只有 `qwen_enable_thinking` 開著才會送**，關著時介面會標「未開思考」 |
 
 `ccb claude` / `ccb codex` 這條原生切換流也讀同一份設定，所以「這個專案要想多深」
-設一次就到處一致。用法：`/effort` 看三個後端目前的值、`/effort high` 改目前這個
-後端、`/effort codex minimal` 指定後端、`/effort default` 改回不指定。
+設一次就到處一致。
+
+**怎麼看目前是多少**：`ccb tui` 底部狀態列的 🧠（auto 模式會一次列出三個後端、
+Qwen 沒開思考模式會標「未開思考」）、啟動畫面的 🤖 AI 那行、`/status`；
+`ccb chat` 則是輸入列的 🧠 下拉。
+
+**怎麼改**：`/effort` 開一頁清單（每個後端寫出目前值、會送出什麼、可填什麼）、
+`/effort high` 改目前這個後端、`/effort codex minimal` 指定後端、
+`/effort default` 回到不指定；也可以在 `/settings` 設定浮層或網頁設定面板調。
 
 ## Qwen 工具層設定
 

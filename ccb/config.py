@@ -426,6 +426,28 @@ EFFORT_SETTINGS = {
     "qwen": ("qwen_reasoning_effort", QWEN_EFFORTS, "low"),
 }
 
+# 「這個值最後會變成什麼」。介面上一律連同這句一起顯示——只寫 high 的話，
+# 使用者無從判斷它是不是真的送出去了，也不知道要去哪裡對照。
+EFFORT_DISPATCH = {
+    "claude": "claude --effort {value}",
+    "codex": '-c model_reasoning_effort="{value}"',
+    # 「只在思考開啟時才送」不寫在這裡：思考關著的時候介面會另外標一個 ⚠，
+    # 開著的時候那句話只是雜訊。
+    "qwen": "chat template reasoning_effort={value}",
+}
+EFFORT_UNSET = {
+    "claude": "不帶 --effort（沿用 claude 自己的預設）",
+    "codex": "不帶 -c（沿用 ~/.codex/config.toml 的值）",
+}
+
+
+def effort_dispatch(cfg: dict | None, backend: str) -> str:
+    """把某個後端目前的強度講成「實際會送出什麼」。"""
+    value = effort_value(cfg, backend)
+    if not value:
+        return EFFORT_UNSET.get(backend, "不指定")
+    return EFFORT_DISPATCH.get(backend, "{value}").format(value=value)
+
 
 def effort_value(cfg: dict | None, backend: str) -> str:
     """某個後端目前的強度；設定檔被手改成白名單以外的值時回退到預設。

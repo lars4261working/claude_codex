@@ -242,6 +242,9 @@
         <option value="workspace-write">可寫入工作區</option>
         <option value="danger-full-access">完全存取（危險）</option>
       </select>
+      <!-- 思考強度沒有「單次覆寫」：改它就是改設定（和 TUI 的 /effort 同一份），
+           放在這裡是為了讓「現在想多深」永遠看得到，不必開設定面板 -->
+      <select id="effortSelect" title="思考強度"></select>
       <div id="status"><span id="statusText"></span><button id="stopBtn">停止</button></div>
     </div>
     <div id="inputRow">
@@ -364,9 +367,9 @@
       <div class="row">
         <label for="setEffort">Qwen 思考強度</label>
         <select id="setEffort">
-          <option value="low">low（簡短，建議本機用這個）</option>
-          <option value="medium">medium</option>
-          <option value="xhigh">xhigh（很慢，本機不建議）</option>
+          <option value="low">low → reasoning_effort=low（簡短，本機建議）</option>
+          <option value="medium">medium → reasoning_effort=medium</option>
+          <option value="xhigh">xhigh → reasoning_effort=xhigh（很慢，本機不建議）</option>
         </select>
       </div>
       <div class="row">
@@ -443,27 +446,28 @@
       <div class="row">
         <label for="setClaudeEffort">Claude</label>
         <select id="setClaudeEffort">
-          <option value="">不指定（用 claude 自己的預設）</option>
-          <option value="low">low（最快、最省額度）</option>
-          <option value="medium">medium</option>
-          <option value="high">high（難題建議）</option>
-          <option value="xhigh">xhigh</option>
-          <option value="max">max（最慢、最耗額度）</option>
+          <option value="">預設 → 不帶 --effort（用 claude 自己的）</option>
+          <option value="low">low → --effort low（最快、最省額度）</option>
+          <option value="medium">medium → --effort medium</option>
+          <option value="high">high → --effort high（難題建議）</option>
+          <option value="xhigh">xhigh → --effort xhigh</option>
+          <option value="max">max → --effort max（最慢、最耗額度）</option>
         </select>
       </div>
       <div class="row">
         <label for="setCodexEffort">Codex</label>
         <select id="setCodexEffort">
-          <option value="">不指定（用 ~/.codex/config.toml 的值）</option>
-          <option value="minimal">minimal（幾乎不思考）</option>
-          <option value="low">low</option>
-          <option value="medium">medium</option>
-          <option value="high">high（難題建議）</option>
-          <option value="xhigh">xhigh（模型不支援時會回 400）</option>
+          <option value="">預設 → 不帶 -c（用 ~/.codex/config.toml）</option>
+          <option value="minimal">minimal → -c model_reasoning_effort=minimal</option>
+          <option value="low">low → -c model_reasoning_effort=low</option>
+          <option value="medium">medium → -c model_reasoning_effort=medium</option>
+          <option value="high">high → -c model_reasoning_effort=high（難題建議）</option>
+          <option value="xhigh">xhigh → -c model_reasoning_effort=xhigh（不支援會 400）</option>
         </select>
       </div>
-      <div class="row"><div class="note">越高越慢也越貴。「不指定」就完全不帶參數，
-        跟你在終端機直接跑 claude / codex 的行為一樣。</div></div>
+      <div class="row"><div class="note">越高越慢也越貴。「預設」就完全不帶參數，
+        跟你在終端機直接跑 claude / codex 的行為一樣。這一組設定和輸入列的
+        🧠 下拉、TUI 的 <code>/effort</code> 是同一份，改哪邊都一樣。</div></div>
     </fieldset>
 
     <div class="modalFoot">
@@ -804,6 +808,7 @@ function setBackend(b) {
   $("permSelect").style.display = b === "claude" ? "" : "none";
   $("sandboxSelect").style.display = b === "codex" ? "" : "none";
   $("modelInput").style.display = isAuto ? "none" : "";
+  renderEffortSelect(b);
   if (isAuto) return;
   const list = $("modelList");
   list.innerHTML = MODELS[b].map(m => `<option value="${m}">`).join("");
@@ -929,6 +934,9 @@ function renderState(st) {
     if (st.default_sandbox) $("sandboxSelect").value = st.default_sandbox;
     appliedDefaults = true;
   }
+  if (st.default_effort) effortNow = st.default_effort;
+  qwenThinking = !!st.qwen_thinking;
+  renderEffortSelect(backend);
   currentId = st.current.id;
   // 恢復這個對話上次用的後端／模型。不做的話每次重開瀏覽器都會退回 auto，
   // 而預設路由表沒有任何類別會選到 Qwen——使用者就會遇到
@@ -1105,6 +1113,35 @@ const BIAS_NOTE = {
   fast: "路由決定的後端不變，只把模型換成最快最省的那個。",
 };
 
+// 思考強度：值 → 顯示文字（含「會送出什麼」，只寫 high 看不出有沒有生效）
+const EFFORTS = {
+  claude: [["", "🧠 預設（不帶 --effort）"], ["low", "🧠 low"],
+           ["medium", "🧠 medium"], ["high", "🧠 high"],
+           ["xhigh", "🧠 xhigh"], ["max", "🧠 max"]],
+  codex: [["", "🧠 預設（不帶 -c）"], ["minimal", "🧠 minimal"],
+          ["low", "🧠 low"], ["medium", "🧠 medium"], ["high", "🧠 high"],
+          ["xhigh", "🧠 xhigh"]],
+  qwen: [["low", "🧠 low"], ["medium", "🧠 medium"], ["xhigh", "🧠 xhigh"]],
+};
+const EFFORT_KEYS = { claude: "claude_effort", codex: "codex_effort",
+                      qwen: "qwen_reasoning_effort" };
+let effortNow = { claude: "", codex: "", qwen: "low" };
+let qwenThinking = false;
+
+function renderEffortSelect(b) {
+  const sel = $("effortSelect");
+  // auto 還不知道會走哪個後端，這個下拉就沒有唯一答案，直接收起來
+  if (!EFFORTS[b]) { sel.style.display = "none"; return; }
+  sel.style.display = "";
+  sel.innerHTML = EFFORTS[b].map(([v, label]) =>
+    `<option value="${v}">${esc(label)}</option>`).join("");
+  sel.value = effortNow[b] || "";
+  // Qwen 關著思考時那個值不會送出去，標出來才不會以為調了有生效
+  const off = b === "qwen" && !qwenThinking;
+  sel.title = off ? "思考強度（Qwen 未開思考模式，不會送出）" : "思考強度";
+  sel.style.opacity = off ? "0.55" : "";
+}
+
 function renderSettings(s) {
   // 取向
   const sel = $("setProfile");
@@ -1175,6 +1212,11 @@ function renderSettings(s) {
   $("setSandbox").value = s.codex_sandbox || "workspace-write";
   $("setClaudeEffort").value = s.claude_effort || "";
   $("setCodexEffort").value = s.codex_effort || "";
+  // 設定面板與輸入列的 🧠 是同一份設定，改完要立刻對上
+  effortNow = { claude: s.claude_effort || "", codex: s.codex_effort || "",
+                qwen: s.qwen_reasoning_effort || "low" };
+  qwenThinking = !!s.qwen_enable_thinking;
+  renderEffortSelect(backend);
   $("permSelect").value = s.claude_permission || "acceptEdits";
   $("sandboxSelect").value = s.codex_sandbox || "workspace-write";
 }
@@ -1225,6 +1267,8 @@ $("setClaudePerm").onchange = (e) => applySetting({ claude_permission: e.target.
 $("setSandbox").onchange = (e) => applySetting({ codex_sandbox: e.target.value });
 $("setClaudeEffort").onchange = (e) => applySetting({ claude_effort: e.target.value });
 $("setCodexEffort").onchange = (e) => applySetting({ codex_effort: e.target.value });
+$("effortSelect").onchange = (e) =>
+  applySetting({ [EFFORT_KEYS[backend]]: e.target.value });
 
 setBackend(backend);          // 實際值由 renderState 依對話記錄恢復
 api("/api/state").then(renderState);

@@ -37,3 +37,13 @@
 - [x] 5.2 `codex exec -c model_reasoning_effort="bogus"` 回 400 並列出支援值，確認
       錯值不會被靜默忽略。
 - [x] 5.3 讀 Qwen3.8-27B 的 `chat_template.jinja`，確認只有 xhigh／medium／low。
+
+## 6. 介面把話講明白（第二批）
+
+- [x] 6.1 每個值的顯示文字改成「值 → 會送出的參數」（TUI 設定浮層與網頁三個下拉）。
+- [x] 6.2 狀態列的 🧠 永遠寫得出來：沒設定寫「預設」、auto 列三個後端、
+      Qwen 沒開思考標「未開思考」。
+- [x] 6.3 `/effort` 改走 info 浮層（新增 `controller.show_info()` 與檢視層的
+      `info` view request），每個後端寫出目前值／送出什麼／可填什麼。
+- [x] 6.4 啟動畫面 Qwen 那段也寫強度；`/status` 那行補上改法提示。
+- [x] 6.5 網頁輸入列新增 🧠 下拉（和設定面板同一份設定，改哪邊都同步）。

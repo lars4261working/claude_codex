@@ -44,3 +44,28 @@ Codex 用 `-c model_reasoning_effort="<level>"`，Qwen 用 chat template 的
 #### Scenario: /effort with an argument
 - **WHEN** 使用者在 claude 模式輸入 `/effort high`
 - **THEN** 只改 Claude 的強度並寫回設定檔；在 auto 模式則要求指定後端
+
+### Requirement: Every surface states the level and what it sends（R-E4）
+顯示強度的地方 MUST 同時寫出**目前是多少**；設定與說明介面 MUST 再寫出**它實際會
+變成什麼參數**。當一個已設定的值不會被送出（Qwen 沒開思考模式）時，介面 MUST 標明
+它不會送出，MUST NOT 只顯示那個值。
+
+#### Scenario: Status bar with nothing configured
+- **WHEN** 目前後端沒有設定強度
+- **THEN** 狀態列仍寫出「預設」，而不是把這個欄位整個藏起來
+
+#### Scenario: Auto mode
+- **WHEN** 目前是自動路由，還不知道會走哪個後端
+- **THEN** 狀態列一次列出三個後端目前的強度，而不是挑一個顯示
+
+#### Scenario: Qwen level that will not be sent
+- **WHEN** `qwen_reasoning_effort` 有值但 `qwen_enable_thinking` 是關的
+- **THEN** 狀態列標「未開思考」、`/effort` 標「這一檔不會送出」
+
+#### Scenario: Choosing a level
+- **WHEN** 使用者在設定浮層或網頁設定面板看某一檔
+- **THEN** 那一列同時寫出值與它會送出的參數（例如 `high → --effort high`）
+
+#### Scenario: /effort listing does not fit one line
+- **WHEN** 使用者輸入 `/effort`
+- **THEN** 清單走可捲動的浮層，而不是只看得到最後一行的提示列

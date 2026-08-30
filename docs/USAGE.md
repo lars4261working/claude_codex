@@ -539,7 +539,7 @@ thinking，只能留在信任的本機。
 | `/perm` | | | 切換 Claude 權限模式 |
 | `/sandbox` | | | 切換 Codex 沙箱模式 |
 | `/qperm` | `[模式]` | | 切換 Qwen 工具權限（帶參數直接設定，例如 `/qperm read-only`；不帶參數則依安全等級循環切換） |
-| `/effort` | `[後端] [強度]` | | 思考強度。不帶參數列出 claude／codex／qwen 目前的值；`/effort high` 改目前這個後端；`/effort codex minimal` 指定後端；`/effort default` 改回「不指定」（Qwen 沒有這一檔） |
+| `/effort` | `[後端] [強度]` | | 思考強度。不帶參數開一頁清單，每個後端寫出**目前是多少**、**實際會送出什麼**（`claude --effort high` / `-c model_reasoning_effort="high"` / 模板的 `reasoning_effort`）、**可填什麼**；`/effort high` 改目前這個後端；`/effort codex minimal` 指定後端；`/effort default` 改回「不指定」（Qwen 沒有這一檔）。目前值也顯示在狀態列的 🧠 |
 | `/scope` | `[目錄\|clear]` | | 把專案外的目錄加進 Qwen 唯讀範圍 |
 | `/tools` | | | 本機 Qwen 的工具層狀態 |
 | `/unload` | | `/free` | 卸載本機模型、釋放記憶體。下次用到 Qwen 會自動重新載入 |
@@ -1072,7 +1072,7 @@ mflux 0.19.x 的 private Qwen loop API，啟動前會檢查版本；其他版本
 > 「叫它做事它就能做」的體驗，預設給 Codex `workspace-write`（能在**專案資料夾內**
 > 建檔/改檔，限這個資料夾）、Claude `acceptEdits`（能改檔）。想最保守就把上面兩個
 > 值改成 `read-only` / `default`，或在 TUI 用 `/sandbox`、`/perm` 當場切換
-> （狀態列的 📦 / 🔑 會顯示目前設定）。思考強度是另一組設定，見 `/effort` 與 README 的「思考強度」一節；設了之後狀態列會多一個 🧠。
+> （狀態列的 📦 / 🔑 會顯示目前設定；🧠 則是思考強度）。思考強度是另一組設定，見 `/effort` 與 README 的「思考強度」一節；設了之後狀態列會多一個 🧠。
 
 ---
 

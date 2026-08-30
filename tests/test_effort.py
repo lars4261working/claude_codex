@@ -131,12 +131,41 @@ class EffortSurfacesTest(unittest.TestCase):
         self.assertEqual(self.ctl.project.config.get("codex_effort"), "minimal")
         self.assertTrue(any("Codex 思考強度" in n for n in self.ctl.notices))
 
-    def test_effort_command_without_argument_lists_all_backends(self):
+    def test_effort_command_without_argument_opens_the_info_overlay(self):
+        # 提示列一次只看得到最後一行，這份清單有十幾行
         dispatch(self.ctl, "/effort")
-        text = "\n".join(self.ctl.notices)
+        kinds = self.ctl.take_view_requests()
+        self.assertEqual([k for k, _ in kinds], ["info"])
+        text = "\n".join(kinds[0][1])
         for backend in ("claude", "codex", "qwen"):
             self.assertIn(backend, text)
         self.assertEqual(self.ctl.project.config.get("claude_effort"), "")
+
+    def test_effort_listing_states_value_dispatch_and_choices(self):
+        # 只寫「high」的話，看不出它到底會不會被送出去
+        self.ctl.project.update_config({"claude_effort": "high",
+                                        "codex_effort": "low"})
+        text = "\n".join(self.ctl.effort_lines())
+        self.assertIn("目前：high", text)
+        self.assertIn("claude --effort high", text)
+        self.assertIn('model_reasoning_effort="low"', text)
+        self.assertIn("可填：", text)
+
+    def test_effort_listing_spells_out_what_unset_means(self):
+        text = "\n".join(self.ctl.effort_lines())
+        self.assertIn("不帶 --effort", text)
+        self.assertIn("~/.codex/config.toml", text)
+
+    def test_effort_listing_warns_when_qwen_thinking_is_off(self):
+        self.ctl.project.update_config({"qwen_enable_thinking": False})
+        self.assertIn("不會送出", "\n".join(self.ctl.effort_lines()))
+        self.ctl.project.update_config({"qwen_enable_thinking": True})
+        self.assertNotIn("不會送出", "\n".join(self.ctl.effort_lines()))
+
+    def test_settings_row_states_what_gets_sent(self):
+        self.ctl.project.update_config({"codex_effort": "high"})
+        row = self._row("codex_effort")
+        self.assertIn("model_reasoning_effort=high", row["shown"])
 
     def test_effort_command_applies_to_the_current_backend(self):
         self.ctl.mode = "claude"
@@ -168,20 +197,34 @@ class EffortSurfacesTest(unittest.TestCase):
         dispatch(self.ctl, "/effort default")
         self.assertEqual(self.ctl.project.config.get("claude_effort"), "")
 
-    def test_status_bar_shows_the_level_only_when_set(self):
+    def test_status_bar_always_states_the_current_level(self):
+        # 「現在是多少」跟「有沒有設」一樣重要；空著會讓人以為沒有這個旋鈕
         self.ctl.mode = "claude"
-        self.assertEqual(self.ctl.status_effort(), "")   # 沒設定就不佔位
+        self.assertEqual(self.ctl.status_effort(), "預設")
         self.ctl.project.update_config({"claude_effort": "low"})
         self.assertEqual(self.ctl.status_effort(), "low")
         self.assertEqual(self.ctl.snapshot()["effort"], "low")
 
-    def test_status_bar_hides_qwen_level_while_thinking_is_off(self):
-        # 沒開思考模式時那個值根本不會送給模型，顯示它會讓人以為有生效
+    def test_status_bar_marks_qwen_level_as_not_sent_while_thinking_is_off(self):
+        # 沒開思考模式時那個值不會送給模型，只寫 low 會讓人以為調了有生效
         self.ctl.mode = "qwen"
         self.ctl.project.update_config({"qwen_enable_thinking": False})
-        self.assertEqual(self.ctl.status_effort(), "")
+        self.assertEqual(self.ctl.status_effort(), "low·未開思考")
         self.ctl.project.update_config({"qwen_enable_thinking": True})
         self.assertEqual(self.ctl.status_effort(), "low")
+
+    def test_status_bar_lists_all_three_in_auto_mode(self):
+        # auto 還不知道會走哪個後端，寫一個就是猜
+        self.ctl.mode = "auto"
+        shown = self.ctl.status_effort()
+        for backend in ("claude", "codex", "qwen"):
+            self.assertIn(backend, shown)
+
+    def test_stats_line_renders_the_brain_tag(self):
+        from ccb.chat.tui import build_stats_line
+        self.ctl.mode = "claude"
+        self.ctl.project.update_config({"claude_effort": "max"})
+        self.assertIn("🧠 max", build_stats_line(self.ctl.snapshot()))
 
     def test_status_command_lists_all_three(self):
         line = next(x for x in self.ctl.status_lines() if x.startswith("思考強度"))
@@ -278,6 +321,14 @@ class EffortWebSettingsTest(unittest.TestCase):
         ok, _ = self.hub.update_settings({"codex_effort": ""})
         self.assertTrue(ok)
         self.assertEqual(self.hub.settings()["codex_effort"], "")
+
+    def test_state_exposes_current_levels_for_the_composer(self):
+        # 輸入列的 🧠 要在開頁時就顯示目前值，所以 /api/state 得帶著它
+        self.hub.update_settings({"claude_effort": "high"})
+        state = self.hub.state()
+        self.assertEqual(state["default_effort"]["claude"], "high")
+        self.assertEqual(state["default_effort"]["qwen"], "low")
+        self.assertIn("qwen_thinking", state)
 
     def test_rejects_an_unknown_level(self):
         ok, message = self.hub.update_settings({"claude_effort": "ultra"})

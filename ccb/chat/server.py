@@ -38,6 +38,7 @@ from ..config import (
     QWEN_EFFORTS,
     Project,
     effort_options,
+    effort_value,
     variant_limits,
 )
 from ..util import info, ok
@@ -94,6 +95,12 @@ class ChatServer:
             },
             "default_permission": cfg.get("claude_permission", "acceptEdits"),
             "default_sandbox": cfg.get("codex_sandbox", "workspace-write"),
+            # 輸入列的 🧠 下拉要在開頁時就顯示目前值（強度沒有「單次覆寫」，
+            # 改它等於改設定，所以這裡給的是目前設定而不是預設候選）
+            "default_effort": {"claude": effort_value(cfg, "claude"),
+                               "codex": effort_value(cfg, "codex"),
+                               "qwen": effort_value(cfg, "qwen")},
+            "qwen_thinking": bool(cfg.get("qwen_enable_thinking")),
             "routes": cfg.get("routes") or {},   # 給 UI 顯示「自動」模式的規則
             "image_jobs": self.image_jobs(),
         }

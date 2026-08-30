@@ -452,8 +452,9 @@ class FrontendSettingsTest(unittest.TestCase):
             capture_output=True, text=True, timeout=5)
         return json.loads(result.stdout)
 
-    def test_worker_and_preview_toggles_render_and_post_boolean_patches(self):
-        prelude = f"""
+    def _prelude(self) -> str:
+        """共用的 DOM／api stub：兩個前端回歸測試都跑同一份設定 renderer。"""
+        return f"""
 class Element {{
   constructor(id) {{
     this.id = id; this.value = ""; this.innerHTML = "";
@@ -476,12 +477,54 @@ function esc(value) {{
     .replaceAll("&", "&amp;").replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }}
+let backend = "claude";   // renderSettings 會回頭同步輸入列的 🧠 下拉
 const apiCalls = [];
 async function api(path, body) {{
   apiCalls.push({{ path, body }});
   return {{ ok: true, message: "saved" }};
 }}
 """
+
+    def test_effort_select_shows_current_level_and_posts_the_right_key(self):
+        """輸入列的 🧠：顯示目前值、依後端寫回對應的設定 key。"""
+        prelude = self._prelude()
+        exercise = r"""
+(async () => {
+  renderSettings({ profiles: [], routes: {}, claude_effort: "high",
+                   codex_effort: "", qwen_reasoning_effort: "medium",
+                   qwen_enable_thinking: false });
+  const sel = $("effortSelect");
+  const claudeValue = sel.value;
+  backend = "codex";
+  renderEffortSelect(backend);
+  const codexValue = sel.value;
+  sel.value = "xhigh";
+  await sel.onchange({ target: sel });
+  backend = "qwen";
+  renderEffortSelect(backend);
+  const qwenValue = sel.value;
+  const qwenTitle = sel.title;
+  sel.value = "xhigh";
+  await sel.onchange({ target: sel });
+  backend = "auto";
+  renderEffortSelect(backend);
+  const autoDisplay = sel.style.display;
+  process.stdout.write(JSON.stringify({ claudeValue, codexValue, qwenValue,
+                                        qwenTitle, autoDisplay, apiCalls }));
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+        out = self.run_node(prelude + self.settings_source + exercise)
+        self.assertEqual(out["claudeValue"], "high")
+        self.assertEqual(out["codexValue"], "")      # 空＝預設（不帶參數）
+        self.assertEqual(out["qwenValue"], "medium")
+        self.assertIn("未開思考", out["qwenTitle"])
+        self.assertEqual(out["autoDisplay"], "none")  # auto 還不知道走哪個後端
+        self.assertEqual([c["body"] for c in out["apiCalls"]],
+                         [{"codex_effort": "xhigh"},
+                          {"qwen_reasoning_effort": "xhigh"}])
+
+    def test_worker_and_preview_toggles_render_and_post_boolean_patches(self):
+        prelude = self._prelude()
         exercise = r"""
 (async () => {
   const settings = {

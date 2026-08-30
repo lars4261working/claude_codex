@@ -21,6 +21,7 @@ from ..config import (
     EFFORT_SETTINGS,
     QWEN_EFFORTS,
     Project,
+    effort_dispatch,
     effort_options,
     effort_value,
     variant_limits,
@@ -242,6 +243,13 @@ class TuiController:
     def notify_many(self, lines) -> None:
         self.notices.extend(lines)
 
+    def show_info(self, lines) -> None:
+        """把多行說明放進 info 浮層（任意鍵關閉）。
+
+        提示列（notify）一次只看得到最後一行，十幾行的清單放在那裡等於沒寫。
+        """
+        self.request_view("info", list(lines))
+
     def request_view(self, kind: str, payload=None) -> None:
         """請檢視層做一件它才做得到的事（開浮層、填輸入框、切換滑鼠回報）。"""
         self.view_requests.append((kind, payload))
@@ -411,21 +419,27 @@ class TuiController:
         ("qwen_show_thinking", False): "不顯示",
         ("auto_compact", True): "開（達門檻自動摘要舊訊息）",
         ("auto_compact", False): "關（要自己 /compact）",
-        ("qwen_reasoning_effort", "low"): "low（簡短，建議本機用這個）",
-        ("qwen_reasoning_effort", "medium"): "medium",
-        ("qwen_reasoning_effort", "xhigh"): "xhigh（很慢，本機不建議）",
-        ("claude_effort", ""): "不指定（用 claude 自己的預設）",
-        ("claude_effort", "low"): "low（最快、最省額度）",
-        ("claude_effort", "medium"): "medium",
-        ("claude_effort", "high"): "high（難題建議）",
-        ("claude_effort", "xhigh"): "xhigh",
-        ("claude_effort", "max"): "max（最慢、最耗額度）",
-        ("codex_effort", ""): "不指定（用 ~/.codex/config.toml 的值）",
-        ("codex_effort", "minimal"): "minimal（幾乎不思考）",
-        ("codex_effort", "low"): "low",
-        ("codex_effort", "medium"): "medium",
-        ("codex_effort", "high"): "high（難題建議）",
-        ("codex_effort", "xhigh"): "xhigh（最慢；模型不支援時會回 400）",
+        ("qwen_reasoning_effort", "low"):
+            "low → reasoning_effort=low（簡短，本機建議）",
+        ("qwen_reasoning_effort", "medium"):
+            "medium → reasoning_effort=medium",
+        ("qwen_reasoning_effort", "xhigh"):
+            "xhigh → reasoning_effort=xhigh（很慢，本機不建議）",
+        ("claude_effort", ""): "預設 → 不帶 --effort（用 claude 自己的）",
+        ("claude_effort", "low"): "low → --effort low（最快、最省額度）",
+        ("claude_effort", "medium"): "medium → --effort medium",
+        ("claude_effort", "high"): "high → --effort high（難題建議）",
+        ("claude_effort", "xhigh"): "xhigh → --effort xhigh",
+        ("claude_effort", "max"): "max → --effort max（最慢、最耗額度）",
+        ("codex_effort", ""): "預設 → 不帶 -c（用 ~/.codex/config.toml）",
+        ("codex_effort", "minimal"):
+            "minimal → -c model_reasoning_effort=minimal",
+        ("codex_effort", "low"): "low → -c model_reasoning_effort=low",
+        ("codex_effort", "medium"): "medium → -c model_reasoning_effort=medium",
+        ("codex_effort", "high"):
+            "high → -c model_reasoning_effort=high（難題建議）",
+        ("codex_effort", "xhigh"):
+            "xhigh → -c model_reasoning_effort=xhigh（不支援會 400）",
     }
 
     def _profile_choices(self) -> list[str]:
@@ -638,32 +652,53 @@ class TuiController:
     # ------------------------------------------------------------ 思考強度
 
     def status_effort(self) -> str:
-        """狀態列要顯示的強度；沒設定就回空字串（不佔位）。
+        """狀態列要顯示的強度。永遠寫得出來——「現在是多少」跟「有沒有設」
+        一樣重要，空著會讓人以為這個旋鈕不存在。
 
-        Qwen 沒開思考模式時也回空：那個值根本不會送出去，顯示它只會讓人
-        以為調了有生效。
+        沒設定就寫「預設」（代表不帶參數）；Qwen 沒開思考模式時標「未開思考」，
+        因為那個值根本不會送出去，只寫 low 會讓人以為調了有生效。
+        auto 模式還不知道會走哪個後端，三個一起寫。
         """
         cfg = self.project.config
-        if self.mode == "qwen" and not cfg.get("qwen_enable_thinking"):
+        if self.mode == "auto":
+            return "／".join(f"{name} {effort_value(cfg, name) or '預設'}"
+                             for name in EFFORT_SETTINGS)
+        if self.mode not in EFFORT_SETTINGS:
             return ""
-        return effort_value(cfg, self.mode) if self.mode in EFFORT_SETTINGS else ""
+        value = effort_value(cfg, self.mode) or "預設"
+        if self.mode == "qwen" and not cfg.get("qwen_enable_thinking"):
+            return f"{value}·未開思考"
+        return value
 
     def effort_label(self, backend: str) -> str:
-        """狀態列用的強度字串。這裡只給值本身——設定浮層才需要那句解釋，
-        塞進括號裡的括號只會讓那一行更難掃。"""
-        return effort_value(self.project.config, backend) or "CLI 預設"
+        """啟動畫面用：值 ＋ 它實際會變成什麼參數。"""
+        value = effort_value(self.project.config, backend)
+        return f"{value or '預設'}（{effort_dispatch(self.project.config, backend)}）"
 
     def effort_lines(self) -> list[str]:
-        """`/effort` 不帶參數時的清單：三個後端一次看完。"""
-        lines = ["思考強度（想得多久／多深；越高越慢也越貴）："]
-        for backend, (key, allowed, _) in EFFORT_SETTINGS.items():
-            current = effort_value(self.project.config, backend)
-            options = "、".join(x or "不指定" for x in allowed)
+        """`/effort` 的完整說明（走 info 浮層，不是單行提示）。
+
+        每個後端寫三件事：**現在是多少**、**實際會送出什麼**、**可以填什麼**。
+        只寫「high」的話，使用者無從判斷它到底有沒有真的送出去。
+        """
+        cfg = self.project.config
+        thinking = bool(cfg.get("qwen_enable_thinking"))
+        lines = ["思考強度＝模型想多深；越高越慢、也越耗額度。",
+                 "●＝目前這個後端（狀態列的 🧠 顯示的就是它）", ""]
+        for backend, (_, allowed, _) in EFFORT_SETTINGS.items():
             mark = "●" if backend == self.mode else " "
-            lines.append(f"  {mark} {backend:<7}{current or '不指定'}"
-                         f"　（可用：{options}）")
-        lines.append("用 /effort <強度> 改目前這個後端，或 /effort <後端> <強度>")
-        lines.append("Qwen 的強度只有在「思考模式」開啟時才會送給模型")
+            current = effort_value(cfg, backend) or "預設（不指定）"
+            note = ("　⚠ 思考模式關閉，這一檔不會送出"
+                    if backend == "qwen" and not thinking else "")
+            lines.append(f"{mark} {backend:<7}目前：{current}{note}")
+            lines.append(f"  {'':<7}送出：{effort_dispatch(cfg, backend)}")
+            lines.append(f"  {'':<7}可填：" + " / ".join(x or "default"
+                                                        for x in allowed))
+            lines.append("")
+        lines += ["改法：/effort <強度>　　　　改目前這個後端",
+                  "　　　/effort <後端> <強度>　指定後端（claude／codex／qwen）",
+                  "　　　/effort default　　　　回到不指定（Qwen 沒有這一檔）",
+                  "也可以在 /settings 設定浮層裡調同一組值。"]
         return lines
 
     def set_effort(self, arg: str) -> None:
@@ -673,7 +708,7 @@ class TuiController:
         if parts and parts[0].lower() in EFFORT_SETTINGS:
             backend = parts.pop(0).lower()
         if not parts:
-            self.notify_many(self.effort_lines())
+            self.show_info(self.effort_lines())
             return
         if backend not in EFFORT_SETTINGS:
             # auto 模式沒有「目前這個後端」可以改，猜錯的代價是改到別人的設定
@@ -1138,10 +1173,11 @@ class TuiController:
             f"　路由偏好：{cfg.get('route_bias', 'balanced')}"
             f"　分類器：{cfg.get('router_backend', 'claude')}",
             "思考強度："
-            + "　".join(f"{name} {effort_value(cfg, name) or '（不指定）'}"
+            + "　".join(f"{name} {effort_value(cfg, name) or '預設'}"
                         for name in EFFORT_SETTINGS)
-            + ("" if cfg.get("qwen_enable_thinking") else "（qwen 未開思考模式，"
-               "它那一檔不會送出）"),
+            + "（詳細與改法用 /effort）"
+            + ("" if cfg.get("qwen_enable_thinking")
+               else "　⚠ qwen 未開思考模式，它那一檔不會送出"),
             f"claude 執行檔：{find_claude() or '（找不到）'}",
             f"codex 執行檔：{find_codex() or '（找不到）'}",
             f"Qwen 模型：{backends.variant_model_name(cfg)}"
@@ -1284,9 +1320,12 @@ class TuiController:
                 tools_on = cfg.get("qwen_tools", True)
                 tools_label = ("動態工具包" if cfg.get("qwen_dynamic_tools", True)
                                else "完整工具集")
+                thinking = cfg.get("qwen_enable_thinking")
+                effort = (f"強度 {effort_value(cfg, 'qwen')}" if thinking
+                          else "未開思考（強度不會送出）")
                 detail = (f"（{self.qwen_permission}、"
                           f"{'離線' if not cfg.get('qwen_allow_network') else '可連網'}、"
-                          f"{tools_label if tools_on else '無工具'}）")
+                          f"{tools_label if tools_on else '無工具'}、{effort}）")
             lines.append(f"🤖 AI      {label}"
                          + (f" · {model}" if model else " · 預設")
                          + (f"　{detail}" if detail else ""))

@@ -223,7 +223,8 @@ def _cmd_effort(ctl, arg):
     因為使用者調它們的頻率差不多（難題調高、閒聊調低）。
     """
     if not arg.strip():
-        ctl.notify_many(ctl.effort_lines())
+        # 十幾行的清單放提示列只看得到最後一行，所以走 info 浮層
+        ctl.show_info(ctl.effort_lines())
         return
     ctl.set_effort(arg)
 

@@ -965,6 +965,9 @@ class _View:
                     self.open_settings()
                 else:
                     self._open_overlay(str(payload))
+            elif kind == "info":
+                self.overlay = {"kind": "info", "items": list(payload or []),
+                                "sel": 0, "scroll": 0}
             elif kind == "ask":
                 # 模型在問問題：把選項擺成浮層。不想選就直接打字——
                 # controller.handle_input() 會把那一行當成答案（R-H25）。
