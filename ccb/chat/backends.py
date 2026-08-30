@@ -71,13 +71,28 @@ from ..agent.tools import (
 )
 from .. import imagegen
 from . import tokens as token_mod
-from ..config import CODEX_GENERATED_IMAGES_DIR, control_plane_runtime_config
+from ..config import (
+    CODEX_GENERATED_IMAGES_DIR,
+    control_plane_runtime_config,
+    effort_value,
+)
 from ..launcher import find_claude, find_codex
 
 # stop() 送出 SIGTERM 後，等這麼久還沒結束就升級 SIGKILL
 _KILL_GRACE_SEC = 3
 
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+
+
+def _effort(options: dict, backend: str) -> str:
+    """這回合要用的思考強度；空字串代表不帶參數。
+
+    白名單在 config.EFFORT_SETTINGS。這裡再過一次而不是信任呼叫端，是因為
+    這個值最後會進 argv：無論它是從設定檔、網頁 body 還是舊版 options 來的，
+    只有白名單內的值才會被送出去。
+    """
+    key = {"claude": "claude_effort", "codex": "codex_effort"}[backend]
+    return effort_value({key: options.get(key)}, backend)
 
 
 def _scan_generated_images(since: float) -> list[str]:
@@ -215,6 +230,9 @@ class ClaudeBackend(_CLIBackend):
         cmd = [binary, "-p", "--output-format", "stream-json", "--verbose"]
         if model:
             cmd += ["--model", model]
+        effort = _effort(options, "claude")
+        if effort:
+            cmd += ["--effort", effort]
         if session_id:
             cmd += ["--resume", session_id]
         permission = options.get("permission")
@@ -293,6 +311,11 @@ class CodexBackend(_CLIBackend):
                "-C", str(cwd), "-s", options.get("sandbox") or "read-only"]
         if model:
             cmd += ["-m", model]
+        effort = _effort(options, "codex")
+        if effort:
+            # -c 的值先被當 TOML 解析，帶引號才會穩定落在字串型別（裸字會
+            # 解析失敗後退回字面字串，能動但不該依賴那條路）。
+            cmd += ["-c", f'model_reasoning_effort="{effort}"']
         if session_id:
             cmd += ["resume", session_id, "--", prompt]
         else:

@@ -362,7 +362,7 @@
         </select>
       </div>
       <div class="row">
-        <label for="setEffort">思考強度</label>
+        <label for="setEffort">Qwen 思考強度</label>
         <select id="setEffort">
           <option value="low">low（簡短，建議本機用這個）</option>
           <option value="medium">medium</option>
@@ -436,6 +436,34 @@
         </select>
       </div>
       <div class="row"><div class="note">這是**預設值**；下方輸入列的選單可以就單次對話覆寫它。</div></div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Claude / Codex 的思考強度</legend>
+      <div class="row">
+        <label for="setClaudeEffort">Claude</label>
+        <select id="setClaudeEffort">
+          <option value="">不指定（用 claude 自己的預設）</option>
+          <option value="low">low（最快、最省額度）</option>
+          <option value="medium">medium</option>
+          <option value="high">high（難題建議）</option>
+          <option value="xhigh">xhigh</option>
+          <option value="max">max（最慢、最耗額度）</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="setCodexEffort">Codex</label>
+        <select id="setCodexEffort">
+          <option value="">不指定（用 ~/.codex/config.toml 的值）</option>
+          <option value="minimal">minimal（幾乎不思考）</option>
+          <option value="low">low</option>
+          <option value="medium">medium</option>
+          <option value="high">high（難題建議）</option>
+          <option value="xhigh">xhigh（模型不支援時會回 400）</option>
+        </select>
+      </div>
+      <div class="row"><div class="note">越高越慢也越貴。「不指定」就完全不帶參數，
+        跟你在終端機直接跑 claude / codex 的行為一樣。</div></div>
     </fieldset>
 
     <div class="modalFoot">
@@ -1145,6 +1173,8 @@ function renderSettings(s) {
   // Claude / Codex 預設權限（同步到下方輸入列的選單）
   $("setClaudePerm").value = s.claude_permission || "acceptEdits";
   $("setSandbox").value = s.codex_sandbox || "workspace-write";
+  $("setClaudeEffort").value = s.claude_effort || "";
+  $("setCodexEffort").value = s.codex_effort || "";
   $("permSelect").value = s.claude_permission || "acceptEdits";
   $("sandboxSelect").value = s.codex_sandbox || "workspace-write";
 }
@@ -1193,6 +1223,8 @@ $("setAutoCompact").onchange = (e) => applySetting({ auto_compact: e.target.valu
 $("setWindow").onchange = (e) => applySetting({ context_window_tokens: e.target.value });
 $("setClaudePerm").onchange = (e) => applySetting({ claude_permission: e.target.value });
 $("setSandbox").onchange = (e) => applySetting({ codex_sandbox: e.target.value });
+$("setClaudeEffort").onchange = (e) => applySetting({ claude_effort: e.target.value });
+$("setCodexEffort").onchange = (e) => applySetting({ codex_effort: e.target.value });
 
 setBackend(backend);          // 實際值由 renderState 依對話記錄恢復
 api("/api/state").then(renderState);

@@ -398,11 +398,12 @@ ccb tui（↑↓ 選，Enter 確定，Esc 直接開始）
 
 **指令**（打 `/` 開頭，跟一般訊息一樣直接送出，不必額外觸發）
 
-一共 40 個，分「做事 / 上下文 / 輸出 / 設定 / 其他」五組，輸入時有補全與錯字建議；
+一共 41 個，分「做事 / 上下文 / 輸出 / 設定 / 其他」五組，輸入時有補全與錯字建議；
 完整表格見下一節 [ccb tui 的斜線指令](#ccb-tui-的斜線指令)。常用的幾個：
 
 `/auto` `/claude` `/codex` `/qwen` 切後端 · `/model <名稱>` 設模型 · `/again` 換一個 AI 重答
 · `/compact` 壓縮對話 · `/copy` 複製回覆 · `/perm` 切 Claude 權限 · `/sandbox` 切 Codex 沙箱
+· `/effort` 調思考強度（三個後端都可以）
 · `/image` `/jobs` `/cancel` 管理圖片工作 · `/new` `/stop` `/help` `/quit`。
 
 **底部版面**
@@ -538,6 +539,7 @@ thinking，只能留在信任的本機。
 | `/perm` | | | 切換 Claude 權限模式 |
 | `/sandbox` | | | 切換 Codex 沙箱模式 |
 | `/qperm` | `[模式]` | | 切換 Qwen 工具權限（帶參數直接設定，例如 `/qperm read-only`；不帶參數則依安全等級循環切換） |
+| `/effort` | `[後端] [強度]` | | 思考強度。不帶參數列出 claude／codex／qwen 目前的值；`/effort high` 改目前這個後端；`/effort codex minimal` 指定後端；`/effort default` 改回「不指定」（Qwen 沒有這一檔） |
 | `/scope` | `[目錄\|clear]` | | 把專案外的目錄加進 Qwen 唯讀範圍 |
 | `/tools` | | | 本機 Qwen 的工具層狀態 |
 | `/unload` | | `/free` | 卸載本機模型、釋放記憶體。下次用到 Qwen 會自動重新載入 |
@@ -1041,6 +1043,11 @@ ccb --version / --help
   "claude_permission": "acceptEdits",   // default / acceptEdits / bypassPermissions
   "codex_sandbox": "workspace-write",   // read-only / workspace-write / danger-full-access
 
+  // 思考強度。空字串 = 不帶參數，用該 CLI 自己的預設（`ccb claude`/`ccb codex`
+  // 這條原生切換流也讀這兩個值）
+  "claude_effort": "",                  // low / medium / high / xhigh / max
+  "codex_effort": "",                   // minimal / low / medium / high / xhigh
+
   // /compact 與 /recap 的摘要器
   "compact_backend": "auto",            // auto / claude / codex / qwen
                                          // auto = 本機 Qwen 已載入就用它，否則退回 Claude haiku
@@ -1065,7 +1072,7 @@ mflux 0.19.x 的 private Qwen loop API，啟動前會檢查版本；其他版本
 > 「叫它做事它就能做」的體驗，預設給 Codex `workspace-write`（能在**專案資料夾內**
 > 建檔/改檔，限這個資料夾）、Claude `acceptEdits`（能改檔）。想最保守就把上面兩個
 > 值改成 `read-only` / `default`，或在 TUI 用 `/sandbox`、`/perm` 當場切換
-> （狀態列的 📦 / 🔑 會顯示目前設定）。
+> （狀態列的 📦 / 🔑 會顯示目前設定）。思考強度是另一組設定，見 `/effort` 與 README 的「思考強度」一節；設了之後狀態列會多一個 🧠。
 
 ---
 

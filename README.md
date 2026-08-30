@@ -250,6 +250,21 @@ ccb sync --recent        # 重新匯入最近一個 session
    Qwen 使用 `qwen_model_path`
 3. **對話中**：CLI 內建指令照常可用（Claude 的 `/model`、Codex 的 `/model`）
 
+## 思考強度（effort）
+
+三個後端各自有「想多深」的旋鈕，`ccb tui` 的 `/effort`、設定浮層（`/settings`）
+與網頁設定面板都調得到，改的是同一組設定：
+
+| 設定名 | 預設值 | 說明 |
+|---|---|---|
+| `claude_effort` | `""` | 空＝不帶參數，用 `claude` 自己的預設。可選 `low` / `medium` / `high` / `xhigh` / `max`，會轉成 `claude --effort <值>` |
+| `codex_effort` | `""` | 空＝沿用 `~/.codex/config.toml`。可選 `minimal` / `low` / `medium` / `high` / `xhigh`，會轉成 `-c model_reasoning_effort="<值>"`（模型不支援該檔會回 400） |
+| `qwen_reasoning_effort` | `"low"` | 本機 Qwen，chat template 只認 `low` / `medium` / `xhigh`，而且**只有在 `qwen_enable_thinking` 開啟時才會送** |
+
+`ccb claude` / `ccb codex` 這條原生切換流也讀同一份設定，所以「這個專案要想多深」
+設一次就到處一致。用法：`/effort` 看三個後端目前的值、`/effort high` 改目前這個
+後端、`/effort codex minimal` 指定後端、`/effort default` 改回不指定。
+
 ## Qwen 工具層設定
 
 本機 Qwen 的代理層（`ccb/agent/`）由 `.ai-shared/config.json` 的 `qwen_*`

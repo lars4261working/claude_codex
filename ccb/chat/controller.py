@@ -15,7 +15,16 @@ import time
 from pathlib import Path
 
 from .. import imagegen, imagejobs
-from ..config import Project, variant_limits
+from ..config import (
+    CLAUDE_EFFORTS,
+    CODEX_EFFORTS,
+    EFFORT_SETTINGS,
+    QWEN_EFFORTS,
+    Project,
+    effort_options,
+    effort_value,
+    variant_limits,
+)
 from . import backends
 from . import commands as commands_mod
 from . import compact as compact_mod
@@ -341,7 +350,7 @@ class TuiController:
         ("qwen_allow_network", "Qwen shell 網路", (False, True)),
         ("qwen_project_memory", "Qwen 專案記憶", (True, False)),
         ("qwen_enable_thinking", "Qwen 思考模式", (False, True)),
-        ("qwen_reasoning_effort", "思考強度", ("low", "medium", "xhigh")),
+        ("qwen_reasoning_effort", "Qwen 思考強度", QWEN_EFFORTS),
         ("qwen_show_thinking", "顯示思考過程", (True, False)),
         # 「它能做多久」是這三個一起決定的，所以擺在一起：任何一個先用完，
         # 回合就會被強制收尾。只調輪數不調另外兩個，多半是工具額度先見底。
@@ -349,7 +358,9 @@ class TuiController:
         ("qwen_tool_budget_chars", "Qwen 工具額度", (120000, 240000, 400000)),
         ("qwen_turn_timeout", "Qwen 回合時限", (900, 1800, 3600)),
         ("claude_permission", "Claude 權限", tuple(_PERMISSIONS)),
+        ("claude_effort", "Claude 思考強度", CLAUDE_EFFORTS),
         ("codex_sandbox", "Codex 沙箱", tuple(_SANDBOXES)),
+        ("codex_effort", "Codex 思考強度", CODEX_EFFORTS),
         ("auto_compact", "自動壓縮對話", (True, False)),
         ("tui_mouse", "滑鼠", (False, True)),
     )
@@ -403,6 +414,18 @@ class TuiController:
         ("qwen_reasoning_effort", "low"): "low（簡短，建議本機用這個）",
         ("qwen_reasoning_effort", "medium"): "medium",
         ("qwen_reasoning_effort", "xhigh"): "xhigh（很慢，本機不建議）",
+        ("claude_effort", ""): "不指定（用 claude 自己的預設）",
+        ("claude_effort", "low"): "low（最快、最省額度）",
+        ("claude_effort", "medium"): "medium",
+        ("claude_effort", "high"): "high（難題建議）",
+        ("claude_effort", "xhigh"): "xhigh",
+        ("claude_effort", "max"): "max（最慢、最耗額度）",
+        ("codex_effort", ""): "不指定（用 ~/.codex/config.toml 的值）",
+        ("codex_effort", "minimal"): "minimal（幾乎不思考）",
+        ("codex_effort", "low"): "low",
+        ("codex_effort", "medium"): "medium",
+        ("codex_effort", "high"): "high（難題建議）",
+        ("codex_effort", "xhigh"): "xhigh（最慢；模型不支援時會回 400）",
     }
 
     def _profile_choices(self) -> list[str]:
@@ -611,6 +634,60 @@ class TuiController:
         if self.qwen_permission == "full-access":
             note += "（⚠ 路徑邊界與危險指令攔截全部解除）"
         self.notify(note)
+
+    # ------------------------------------------------------------ 思考強度
+
+    def status_effort(self) -> str:
+        """狀態列要顯示的強度；沒設定就回空字串（不佔位）。
+
+        Qwen 沒開思考模式時也回空：那個值根本不會送出去，顯示它只會讓人
+        以為調了有生效。
+        """
+        cfg = self.project.config
+        if self.mode == "qwen" and not cfg.get("qwen_enable_thinking"):
+            return ""
+        return effort_value(cfg, self.mode) if self.mode in EFFORT_SETTINGS else ""
+
+    def effort_label(self, backend: str) -> str:
+        """狀態列用的強度字串。這裡只給值本身——設定浮層才需要那句解釋，
+        塞進括號裡的括號只會讓那一行更難掃。"""
+        return effort_value(self.project.config, backend) or "CLI 預設"
+
+    def effort_lines(self) -> list[str]:
+        """`/effort` 不帶參數時的清單：三個後端一次看完。"""
+        lines = ["思考強度（想得多久／多深；越高越慢也越貴）："]
+        for backend, (key, allowed, _) in EFFORT_SETTINGS.items():
+            current = effort_value(self.project.config, backend)
+            options = "、".join(x or "不指定" for x in allowed)
+            mark = "●" if backend == self.mode else " "
+            lines.append(f"  {mark} {backend:<7}{current or '不指定'}"
+                         f"　（可用：{options}）")
+        lines.append("用 /effort <強度> 改目前這個後端，或 /effort <後端> <強度>")
+        lines.append("Qwen 的強度只有在「思考模式」開啟時才會送給模型")
+        return lines
+
+    def set_effort(self, arg: str) -> None:
+        """`/effort [後端] <強度>`。後端省略時改目前這個模式的。"""
+        parts = (arg or "").split()
+        backend = self.mode
+        if parts and parts[0].lower() in EFFORT_SETTINGS:
+            backend = parts.pop(0).lower()
+        if not parts:
+            self.notify_many(self.effort_lines())
+            return
+        if backend not in EFFORT_SETTINGS:
+            # auto 模式沒有「目前這個後端」可以改，猜錯的代價是改到別人的設定
+            self.notify("自動模式要指定後端：/effort claude|codex|qwen <強度>")
+            return
+        key, allowed, _ = EFFORT_SETTINGS[backend]
+        value = parts[0].strip().lower()
+        if value in ("default", "off", "預設", "不指定", "-"):
+            value = ""
+        if value not in allowed:
+            options = "、".join(x or "不指定（default）" for x in allowed)
+            self.notify(f"{backend} 的強度只能是：{options}")
+            return
+        self._write_setting(key, value)
 
     # ------------------------------------------------------------ 本機生圖
 
@@ -1060,6 +1137,11 @@ class TuiController:
             f"取向：{prompts.active_name(self.project) or '（無）'}"
             f"　路由偏好：{cfg.get('route_bias', 'balanced')}"
             f"　分類器：{cfg.get('router_backend', 'claude')}",
+            "思考強度："
+            + "　".join(f"{name} {effort_value(cfg, name) or '（不指定）'}"
+                        for name in EFFORT_SETTINGS)
+            + ("" if cfg.get("qwen_enable_thinking") else "（qwen 未開思考模式，"
+               "它那一檔不會送出）"),
             f"claude 執行檔：{find_claude() or '（找不到）'}",
             f"codex 執行檔：{find_codex() or '（找不到）'}",
             f"Qwen 模型：{backends.variant_model_name(cfg)}"
@@ -1195,9 +1277,9 @@ class TuiController:
                 model = backends.variant_model_name(cfg)
             detail = ""
             if self.mode == "claude":
-                detail = f"（權限 {self.permission}）"
+                detail = f"（權限 {self.permission}、強度 {self.effort_label('claude')}）"
             elif self.mode == "codex":
-                detail = f"（沙箱 {self.sandbox}）"
+                detail = f"（沙箱 {self.sandbox}、強度 {self.effort_label('codex')}）"
             elif self.mode == "qwen":
                 tools_on = cfg.get("qwen_tools", True)
                 tools_label = ("動態工具包" if cfg.get("qwen_dynamic_tools", True)
@@ -1397,7 +1479,8 @@ class TuiController:
                               {"permission": self.permission,
                                "sandbox": self.sandbox,
                                "qwen_permission": self.qwen_permission,
-                               "qwen_extra_roots": list(self.extra_roots)},
+                               "qwen_extra_roots": list(self.extra_roots),
+                               **effort_options(self.project.config)},
                               self._emit, self.control)
             self._accumulate_usage(result)
         except Exception as exc:
@@ -1688,6 +1771,7 @@ class TuiController:
             "model": self.model,
             "permission": self.permission,
             "sandbox": self.sandbox,
+            "effort": self.status_effort(),
             "busy": self.busy,
             "status": self.status,
             "title": self.conv.title or "（新對話）",

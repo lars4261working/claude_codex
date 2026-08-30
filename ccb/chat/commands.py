@@ -216,6 +216,18 @@ def _cmd_sandbox(ctl, arg):
     ctl.cycle_sandbox()
 
 
+def _cmd_effort(ctl, arg):
+    """三個後端共用的「想多久」旋鈕。
+
+    /perm、/sandbox 是「能做什麼」，這個是「想多深」——同一組指令風格，
+    因為使用者調它們的頻率差不多（難題調高、閒聊調低）。
+    """
+    if not arg.strip():
+        ctl.notify_many(ctl.effort_lines())
+        return
+    ctl.set_effort(arg)
+
+
 def _cmd_qperm(ctl, arg):
     if arg.strip():
         ctl.set_qwen_permission(arg)
@@ -430,6 +442,8 @@ COMMANDS: tuple[Command, ...] = (
     Command("/perm", "設定", "切換 Claude 權限模式", _cmd_perm),
     Command("/sandbox", "設定", "切換 Codex 沙箱模式", _cmd_sandbox),
     Command("/qperm", "設定", "切換 Qwen 工具權限", _cmd_qperm, "[模式]"),
+    Command("/effort", "設定", "思考強度（claude／codex／qwen）", _cmd_effort,
+            "[後端] [強度]"),
     Command("/scope", "設定", "把專案外的目錄加進 Qwen 唯讀範圍", _cmd_scope,
             "[目錄|clear]"),
     Command("/tools", "設定", "本機 Qwen 的工具層狀態", _cmd_tools),

@@ -120,7 +120,7 @@ Git、測試、shell、Web、圖片、任務續跑與受控 worker 能力。
 | 設定 | 內建預設 | 說明 |
 |---|---:|---|
 | `qwen_enable_thinking` | `false` | 開啟後才會產生 `<think>` 內容 |
-| `qwen_reasoning_effort` | `low` | 可選 `low` / `medium` / `xhigh` |
+| `qwen_reasoning_effort` | `low` | 可選 `low` / `medium` / `xhigh`（Claude／Codex 的對應設定是 `claude_effort` / `codex_effort`，見 README「思考強度」） |
 | `qwen_show_thinking` | `true` | 有產生時是否在 UI 顯示 |
 | `qwen_max_tokens` | `2048` | 工具輪單次呼叫預設上限 |
 | `qwen_final_max_tokens` | `8192` | 最終回答、熔斷與續寫呼叫；強制關閉 thinking |
@@ -321,7 +321,7 @@ Qwen 下一則訊息立即生效；Claude/Codex 要等新 session 重讀專案�
 | 做事 | `/auto` `/claude` `/codex` `/qwen` `/model` `/again` `/rewind` `/image` `/inpaint` `/jobs` `/cancel` `/stop` `/new` `/resume` `/continue` |
 | 上下文 | `/compact` `/recap` `/context` |
 | 輸出 | `/copy` `/export` `/search` `/title` |
-| 設定 | `/perm` `/sandbox` `/qperm` `/scope` `/tools` `/unload` `/settings` `/route` `/prompt` `/bias` `/think` `/mouse` |
+| 設定 | `/perm` `/sandbox` `/qperm` `/effort` `/scope` `/tools` `/unload` `/settings` `/route` `/prompt` `/bias` `/think` `/mouse` |
 | 其他 | `/cost` `/status` `/sync` `/note` `/help` `/quit` |
 
 完整參數、別名、自動補全與快捷鍵見

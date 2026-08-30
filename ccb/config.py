@@ -214,6 +214,13 @@ DEFAULTS = {
     "claude_permission": "acceptEdits",     # default / acceptEdits / bypassPermissions
     "codex_sandbox": "workspace-write",     # read-only / workspace-write / danger-full-access
 
+    # 雲端後端的思考強度。空字串＝不帶參數，沿用該 CLI 自己的預設（升級 ccb
+    # 不會偷偷改變既有行為）。合法值見下面的 CLAUDE_EFFORTS / CODEX_EFFORTS。
+    # Qwen 的對應設定是上面的 qwen_reasoning_effort——它不能是空字串，因為
+    # chat template 的預設是 xhigh，那對本機 27B 太重。
+    "claude_effort": "",
+    "codex_effort": "",
+
     # /compact 與 /recap 的摘要器 -----------------------------------
     # 用便宜快的模型就夠：摘要不需要推理，需要的是忠實。
     # "auto"＝本機 Qwen 服務已經載入好就用它（免費、離線、不動 Max 額度），
@@ -394,6 +401,55 @@ VARIANT_LIMITS = {
         "qwen_writable_workers": False,
     },
 }
+
+
+# ------------------------------------------------------------------ 思考強度
+
+# 三個後端的合法「思考強度」。這是唯一的來源：後端組指令、TUI 設定浮層、
+# 網頁設定 API 都讀這裡，不要再各自寫死清單。
+#
+#   CLAUDE_EFFORTS  `claude --effort` 認得的值（claude 2.1.251 的 --help）。
+#   CODEX_EFFORTS   `-c model_reasoning_effort=` 最後是送進 API 的 reasoning.effort；
+#                   送錯值會拿到 400 並附上支援清單，不是靜默忽略。這裡只列
+#                   codex 這條路實際會用到的幾檔（`none` 對 agentic 沒有意義）。
+#   QWEN_EFFORTS    chat template 寫死的三檔；其他值會讓模板 raise_exception。
+#
+# 空字串一律排在最前面，代表「不指定」——設定浮層循環一輪之後一定回得到它。
+CLAUDE_EFFORTS = ("", "low", "medium", "high", "xhigh", "max")
+CODEX_EFFORTS = ("", "minimal", "low", "medium", "high", "xhigh")
+QWEN_EFFORTS = ("low", "medium", "xhigh")
+
+# 後端 → (設定 key, 合法值, 預設值)
+EFFORT_SETTINGS = {
+    "claude": ("claude_effort", CLAUDE_EFFORTS, ""),
+    "codex": ("codex_effort", CODEX_EFFORTS, ""),
+    "qwen": ("qwen_reasoning_effort", QWEN_EFFORTS, "low"),
+}
+
+
+def effort_value(cfg: dict | None, backend: str) -> str:
+    """某個後端目前的強度；設定檔被手改成白名單以外的值時回退到預設。
+
+    回退而不是報錯：這個值會被放進 argv，錯字不該變成「把任意字串交給 CLI」，
+    也不該讓整個回合失敗——沿用該後端的預設才是最不意外的行為。
+    """
+    spec = EFFORT_SETTINGS.get(str(backend or "").strip().lower())
+    if not spec:
+        return ""
+    key, allowed, fallback = spec
+    value = str((cfg or {}).get(key, fallback) or "").strip().lower()
+    return value if value in allowed else fallback
+
+
+def effort_options(cfg: dict | None) -> dict:
+    """放進回合 options 的雲端後端強度。
+
+    auto 路由到最後才知道走哪個後端，所以兩個都帶，由各後端挑自己那個。
+    Qwen 的強度走 backend_options["qwen"] 那份設定快照，不在這裡。
+    """
+    return {key: effort_value(cfg, backend)
+            for backend, (key, _, _) in EFFORT_SETTINGS.items()
+            if backend != "qwen"}
 
 
 def variant_limits(variant: str | None) -> dict:

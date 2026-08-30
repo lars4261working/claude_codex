@@ -81,6 +81,8 @@ def build_stats_line(snap: dict, *, now: float | None = None) -> str:
         parts.append(f"🔑 {snap['permission']}")
     elif snap["mode"] == "codex":
         parts.append(f"📦 {snap['sandbox']}")
+    if snap.get("effort"):
+        parts.append(f"🧠 {snap['effort']}")
     if session["turns"]:
         parts.append(f"🪙 累計 in {_fmt_n(session['input'])} · out "
                      f"{_fmt_n(session['output'])}")

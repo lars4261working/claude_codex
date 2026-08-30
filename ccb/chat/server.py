@@ -32,7 +32,14 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .. import imagegen, imagejobs
-from ..config import Project, variant_limits
+from ..config import (
+    CLAUDE_EFFORTS,
+    CODEX_EFFORTS,
+    QWEN_EFFORTS,
+    Project,
+    effort_options,
+    variant_limits,
+)
 from ..util import info, ok
 from . import backends
 from .conversation import BACKENDS, Conversation
@@ -106,7 +113,9 @@ class ChatServer:
         "qwen_permission": ("read-only", "workspace-write", "full-access"),
         "claude_permission": ("default", "acceptEdits", "bypassPermissions"),
         "codex_sandbox": ("read-only", "workspace-write", "danger-full-access"),
-        "qwen_reasoning_effort": ("low", "medium", "xhigh"),
+        "qwen_reasoning_effort": QWEN_EFFORTS,
+        "claude_effort": CLAUDE_EFFORTS,
+        "codex_effort": CODEX_EFFORTS,
     }
     _BOOLS = ("qwen_tools", "qwen_writable_workers", "qwen_mcp_enabled",
               "qwen_allow_network", "qwen_web_access",
@@ -156,7 +165,9 @@ class ChatServer:
         for key, value in (patch or {}).items():
             if key in self._ENUMS:
                 if value not in self._ENUMS[key]:
-                    return False, f"{key} 只能是：{'、'.join(self._ENUMS[key])}"
+                    allowed = "、".join(x or "空字串（不指定）"
+                                       for x in self._ENUMS[key])
+                    return False, f"{key} 只能是：{allowed}"
                 clean[key] = value
             elif key in self._BOOLS:
                 if not isinstance(value, bool):
@@ -241,6 +252,9 @@ class ChatServer:
     # ------------------------------------------------------------ 送訊息
 
     def send(self, text: str, backend: str, model: str, options: dict) -> tuple[bool, str]:
+        # 思考強度不從瀏覽器帶：設定面板已經寫進 config.json，在這裡補上伺服器
+        # 端的值，多分頁才不會各自送出自己畫面上的舊選擇。
+        options = {**(options or {}), **effort_options(self.project.config)}
         with self.busy_lock:
             if self.busy:
                 return False, "上一則訊息還在處理中"

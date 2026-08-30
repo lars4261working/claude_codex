@@ -16,7 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .config import HOME, Project
+from .config import HOME, Project, effort_value
 from .sync import run_sync
 from .util import error, info
 
@@ -77,13 +77,23 @@ def launch(project: Project, tool: str, model: str | None,
     info("啟動前同步交接檔…")
     run_sync(project, quiet=True)
 
+    # 思考強度沿用同一份設定（`ccb tui` 的 /effort 與設定浮層改的就是它），
+    # 這樣同一個專案在原生 CLI 與 ccb 對話介面裡想得一樣深。空字串＝不帶。
+    effort = effort_value(project.config, tool)
+
     cmd = [binary]
     if model:
         # 兩個 CLI 都吃 --model（codex 亦支援 -m）
         cmd += ["--model", model]
+    if effort:
+        # claude 有專用旗標；codex 走 config 覆寫（值先被當 TOML 解析）
+        cmd += (["--effort", effort] if tool == "claude"
+                else ["-c", f'model_reasoning_effort="{effort}"'])
     cmd += extra_args
 
-    info(f"啟動 {tool}" + (f"（模型：{model}）" if model else "") + "，結束後會自動回收本次對話。")
+    info(f"啟動 {tool}" + (f"（模型：{model}）" if model else "")
+         + (f"（強度：{effort}）" if effort else "")
+         + "，結束後會自動回收本次對話。")
     code = subprocess.call(cmd, cwd=project.root)
 
     counts = run_sync(project, quiet=True)
