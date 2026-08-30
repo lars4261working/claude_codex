@@ -1012,6 +1012,7 @@ class SettingsApiTest(unittest.TestCase):
         self.base, hub = start_server({
             "claude": make_fake(), "codex": make_fake(), "qwen": make_fake(),
         })
+        self.hub = hub
         self.root = hub.project.root
 
     def post(self, body):
@@ -1058,6 +1059,41 @@ class SettingsApiTest(unittest.TestCase):
         self.assertIn("重啟", res["message"])
         rejected = self.post({"qwen_model_variant": "q6_k_m"})
         self.assertIn("只能是", rejected.get("error", ""))
+
+    def test_variant_switch_writes_the_whole_budget_set(self):
+        """網頁跟 TUI 走同一條規則：換版本＝整組預算換掉，不留上一顆的殘值。"""
+        from ccb.config import variant_settings
+        self.assertTrue(self.post({"qwen_model_variant": "flash_next"}).get("ok"))
+        self.assertEqual(self.hub.project.config["qwen_max_tokens"], 1024)
+
+        res = self.post({"qwen_model_variant": "flash_next_reap"})
+        self.assertTrue(res.get("ok"), res)
+        cfg = self.hub.project.config
+        for key, expected in variant_settings("flash_next_reap").items():
+            with self.subTest(key=key):
+                self.assertEqual(cfg[key], expected)
+        self.assertIn("68.5", res["message"], "告知用的是別顆的數字")
+        self.assertNotIn("96.2", res["message"])
+
+    def test_settings_without_a_variant_never_touch_the_budgets(self):
+        """`variant_settings()` 回的是完整聯集，少了守衛，改別的設定就會順手
+        把每一項預算重設成預設值——使用者只是改了取向，預算卻被還原。"""
+        from ccb.config import VARIANT_LIMIT_KEYS
+        self.assertTrue(self.post({"qwen_model_variant": "flash_next"}).get("ok"))
+        before = {key: self.hub.project.config[key] for key in VARIANT_LIMIT_KEYS}
+
+        self.assertTrue(self.post({"route_bias": "local"}).get("ok"))
+        after = self.hub.project.config
+        for key in VARIANT_LIMIT_KEYS:
+            with self.subTest(key=key):
+                self.assertEqual(after[key], before[key])
+
+    def test_variant_limits_beat_a_context_window_sent_in_the_same_request(self):
+        """同一次請求送出「有上限的版本」與更大的視窗時，版本的上限勝出。"""
+        res = self.post({"qwen_model_variant": "flash_next",
+                         "context_window_tokens": 200_000})
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(self.hub.project.config["context_window_tokens"], 6000)
 
     def test_controlled_web_toggle_is_independent_from_shell_network(self):
         res = self.post({"qwen_web_access": True})

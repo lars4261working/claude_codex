@@ -24,7 +24,8 @@ from ..config import (
     effort_dispatch,
     effort_options,
     effort_value,
-    variant_limits,
+    variant_change_notes,
+    variant_settings,
 )
 from . import backends
 from . import commands as commands_mod
@@ -514,26 +515,24 @@ class TuiController:
     def _write_setting(self, key: str, value) -> bool:
         """寫入一個設定並通知使用者。設定浮層與 Ctrl+P 選單共用這條路。
 
-        有些權重版本大到沿用現有的上下文預算就一定會 Metal OOM，切過去時要
-        一併把預算收緊（見 config.VARIANT_LIMITS），並明講改了什麼。
+        切換權重版本時一併寫入**整組**受版本管轄的預算，不是只寫新版本宣告的
+        那幾個（理由見 config.variant_settings）。措辭也由那邊產生，這裡不再
+        自己組字串——同一段話以前在 TUI 與網頁各寫死一份，而且寫的是完整版
+        Flash-Next 的數字。
         """
-        limits = variant_limits(value) if key == "qwen_model_variant" else {}
+        is_variant = key == "qwen_model_variant"
+        budgets = variant_settings(value) if is_variant else {}
         try:
-            self.project.update_config({key: value, **limits})
+            self.project.update_config({key: value, **budgets})
         except OSError as exc:
             self.notify(f"寫入設定失敗：{exc}")
             return False
         label = self._VALUE_LABEL.get((key, value), str(value))
         name = next((s[1] for s in self._SETTINGS if s[0] == key), key)
         self.notify(f"{name}：{label}")
-        if limits:
-            self.notify(
-                f"已一併收緊：視窗 {limits['context_window_tokens']} tokens、"
-                f"輪數上限 {limits['qwen_max_iterations']}、"
-                "工具與可寫 worker 關閉")
-            self.notify(
-                "原因：這顆載入就佔 96 GiB，只剩約 11 GiB。開工具或放寬任何一項"
-                "預算都會 Metal OOM——那會拖垮整台機器，不只是這回合失敗")
+        if is_variant:
+            for note in variant_change_notes(value):
+                self.notify(note)
         return True
 
     def prompt_lines(self) -> list[str]:

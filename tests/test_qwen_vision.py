@@ -107,11 +107,21 @@ class ServerFlavorTest(unittest.TestCase):
             self.assertNotEqual(limits["qwen_max_iterations"], 0,
                                 f"{variant}：0 是「不限輪數」，等於沒有上限")
 
+    # 生成長度不受「必須比預設小」這條線管，因為它**不累積**：一個回合只有一次
+    # 生成，決定會不會 Metal OOM 的是「視窗＋一次生成」的總量，不是它跟全域預設
+    # 誰大誰小。REAP-288 的 qwen_max_tokens 就是刻意比預設（2,048）大的——它的
+    # 餘裕放得下 4,096，而壓在 1,024 的那次實測，開著思考的回合把配額全花在思考
+    # 上、答案 0 字元、finish_reason=length，續寫只好接在空開頭後面硬掰。
+    # 約束這兩個鍵的是下面那個 envelope 測項。
+    _ENVELOPE_ONLY = ("qwen_final_max_tokens", "qwen_max_tokens")
+
     def test_every_variant_limit_is_actually_a_clamp(self):
-        """收緊的值必須真的比預設嚴格，否則寫了等於沒寫。"""
+        """累積型預算收緊的值必須真的比預設嚴格，否則寫了等於沒寫。"""
         from ccb.config import DEFAULTS, VARIANT_LIMITS
         for variant, limits in VARIANT_LIMITS.items():
             for key, value in limits.items():
+                if key in self._ENVELOPE_ONLY:
+                    continue
                 with self.subTest(variant=variant, key=key):
                     default = DEFAULTS[key]
                     if isinstance(value, bool):
@@ -119,6 +129,84 @@ class ServerFlavorTest(unittest.TestCase):
                     else:
                         self.assertLess(value, default,
                                         f"{variant}.{key} 沒有比預設小")
+
+    def test_every_variant_request_fits_its_measured_envelope(self):
+        """「視窗＋一次生成」必須落在該版本實測可行的最壞情況之內。"""
+        from ccb.config import VARIANT_LIMITS, VARIANT_PROFILES, variant_settings
+        for variant in VARIANT_LIMITS:
+            with self.subTest(variant=variant):
+                ceiling = VARIANT_PROFILES[variant]["safe_request_tokens"]
+                settings = variant_settings(variant)
+                worst = settings["context_window_tokens"] + max(
+                    settings["qwen_final_max_tokens"],
+                    settings["qwen_max_tokens"])
+                self.assertLessEqual(
+                    worst, ceiling,
+                    f"{variant}：最壞 {worst} tokens 超過實測安全點 {ceiling}")
+
+    def test_every_limited_variant_has_a_memory_profile(self):
+        """有上限就一定要有實測數字，否則切換時的告知會變成沒有數字的空話。"""
+        from ccb.config import VARIANT_LIMITS, VARIANT_PROFILES
+        self.assertEqual(set(VARIANT_LIMITS), set(VARIANT_PROFILES))
+
+    def test_memory_profile_keys_never_reach_the_config_file(self):
+        """PROFILES 是給人看的事實，混進 LIMITS 就會被寫成假的設定項。"""
+        from ccb.config import DEFAULTS, VARIANT_LIMIT_KEYS, VARIANT_PROFILES
+        for variant, profile in VARIANT_PROFILES.items():
+            for key in profile:
+                with self.subTest(variant=variant, key=key):
+                    self.assertNotIn(key, VARIANT_LIMIT_KEYS)
+                    self.assertNotIn(key, DEFAULTS)
+
+    def test_variant_settings_covers_every_managed_key(self):
+        """每個版本都要對整組受管轄的鍵表態，包含沒有自己上限的版本。"""
+        from ccb.chat.backends import MODEL_VARIANTS
+        from ccb.config import VARIANT_LIMIT_KEYS, variant_settings
+        for variant in (*MODEL_VARIANTS, "Q6_K_M", "", None):
+            with self.subTest(variant=variant):
+                self.assertEqual(set(variant_settings(variant)),
+                                 set(VARIANT_LIMIT_KEYS))
+
+    def test_variant_settings_restores_defaults_for_undeclared_keys(self):
+        """這就是那個 bug：REAP 沒宣告 qwen_max_tokens，就不該留著完整版的 1024。
+
+        2026-08-30 使用者的設定檔實際長這樣——版本是 flash_next_reap、
+        qwen_max_tokens 是 flash_next 的 1024，介面上完全看不出來。
+        """
+        from ccb.config import DEFAULTS, VARIANT_LIMIT_KEYS, variant_settings
+        self.assertEqual(variant_settings("flash_next")["qwen_max_tokens"], 1024)
+        self.assertEqual(variant_settings("flash_next_reap")["qwen_max_tokens"],
+                         4096, "REAP 的單輪生成不該沿用完整版的值")
+        for variant in ("original", "mlx_8bit", "mlx_6bit"):
+            settings = variant_settings(variant)
+            for key in VARIANT_LIMIT_KEYS:
+                with self.subTest(variant=variant, key=key):
+                    self.assertEqual(settings[key], DEFAULTS[key],
+                                     "切回 27B 要拿回預設值，不是別人的上限")
+
+    def test_change_notes_state_each_variants_own_numbers(self):
+        """告知裡的每個數字都要屬於被選中的那個版本。"""
+        from ccb.config import variant_change_notes
+        full = "\n".join(variant_change_notes("flash_next"))
+        reap = "\n".join(variant_change_notes("flash_next_reap"))
+        self.assertIn("96.2", full)
+        self.assertIn("11.3", full)
+        self.assertIn("工具", full, "完整版關掉了工具，要講")
+        self.assertIn("68.5", reap)
+        self.assertIn("39.0", reap)
+        self.assertNotIn("96.2", reap, "REAP 不該被告知完整版的常駐量")
+        self.assertNotIn("關閉", reap, "REAP 的工具是開著的")
+        for variant in ("flash_next", "flash_next_reap"):
+            with self.subTest(variant=variant):
+                notes = "\n".join(variant_change_notes(variant))
+                self.assertIn("OOM", notes, "沒說明放寬的後果")
+
+    def test_change_notes_for_an_unlimited_variant_say_defaults_are_back(self):
+        """切回沒有上限的版本會改動預算，所以一定要講——沉默才是意外。"""
+        from ccb.config import variant_change_notes
+        notes = "\n".join(variant_change_notes("original"))
+        self.assertIn("預設值", notes)
+        self.assertNotIn("GiB", notes)
 
     def test_flash_next_turns_tools_off_but_reap_keeps_them(self):
         """完整版剩 11 GiB 放不下工具 schema；REAP 剩 39 GiB 放得下。"""

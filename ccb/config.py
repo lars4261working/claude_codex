@@ -384,6 +384,13 @@ VARIANT_LIMITS = {
     "flash_next_reap": {
         "context_window_tokens": 16000,
         "qwen_final_max_tokens": 4096,
+        # 這一項比全域預設（2048）**大**，而且是刻意的。工具輪跟末輪走的是同一個
+        # 記憶體上限（視窗＋一次生成），16,000+4,096 就是上面算過的那 20K；把工具輪
+        # 壓到 2,048 並不會省下任何峰值，只會讓開著思考的回合把配額全花在思考上、
+        # 答案 0 字元 → finish_reason=length → 觸發續寫，接在一個空開頭後面硬掰。
+        # 2026-08-30 實測就是這樣：qwen_max_tokens 還留著 flash_next 的 1024，
+        # 一個「這份程式碼有沒有問題」的回合寫出整段自我矛盾的分析。
+        "qwen_max_tokens": 4096,
         "qwen_context_chars": 16000,
         "qwen_tool_budget_chars": 80000,
         "qwen_tool_output_chars": 12000,
@@ -401,6 +408,27 @@ VARIANT_LIMITS = {
         "qwen_writable_workers": False,
     },
 }
+
+
+# 每個版本的記憶體事實，供切換時的告知使用。**不要把這些鍵混進 VARIANT_LIMITS**：
+# 那份 dict 會被原封不動寫進使用者的設定檔，多一個鍵就是多一筆假設定。
+#
+# 以前這段告知是寫死在 TUI 與網頁各一份的字串，內容是 flash_next 的「96 GiB、
+# 只剩 11 GiB、工具與可寫 worker 關閉」。REAP-288 常駐 68 GiB、餘裕 39 GiB、工具
+# 是開著的，切到它卻照樣跳那段話——使用者被告知的每一個數字都是錯的。
+METAL_BUDGET_GIB = 107.5          # M5 Max／128 GB 的 Metal 建議上限（實測 OOM 點）
+
+VARIANT_PROFILES = {
+    # safe_request_tokens：實測可行的「視窗＋一次生成」最壞情況，也是下面那條
+    # 不變式的上限。改預算之前先確認新的組合仍在這個數字之內。
+    "flash_next":      {"resident_gib": 96.2, "safe_request_tokens": 8_048},
+    "flash_next_reap": {"resident_gib": 68.5, "safe_request_tokens": 20_096},
+}
+
+# 任何版本宣告過的預算鍵的聯集。切換版本時要重設的就是這一組，理由見
+# variant_settings()。
+VARIANT_LIMIT_KEYS = tuple(sorted(
+    {key for limits in VARIANT_LIMITS.values() for key in limits}))
 
 
 # ------------------------------------------------------------------ 思考強度
@@ -475,8 +503,67 @@ def effort_options(cfg: dict | None) -> dict:
 
 
 def variant_limits(variant: str | None) -> dict:
-    """回傳某個權重版本必須套用的上下文上限；沒有限制就回空 dict。"""
+    """回傳某個權重版本**自己宣告**的上下文上限；沒有宣告就回空 dict。
+
+    這是「這個版本說了什麼」，不是「切過去之後設定檔會變成什麼」——後者是
+    variant_settings()。要寫進設定檔請用那一個。
+    """
     return dict(VARIANT_LIMITS.get(str(variant or "").strip().lower(), {}))
+
+
+def variant_profile(variant: str | None) -> dict:
+    """某個權重版本的記憶體事實；沒有紀錄就回空 dict。"""
+    return dict(VARIANT_PROFILES.get(str(variant or "").strip().lower(), {}))
+
+
+def variant_settings(variant: str | None) -> dict:
+    """切到某個權重版本之後，每一個受版本管轄的預算應該是多少。
+
+    **回傳的是完整的聯集，不是該版本宣告的子集**，沒宣告的鍵一律還原成預設值。
+    只寫子集是個真的踩過的坑：flash_next 宣告 `qwen_max_tokens: 1024`，
+    flash_next_reap 沒有宣告，於是從前者切到後者時那個 1024 原封不動留著——
+    設定面板顯示的是 REAP 的預算，實際送出去的卻是完整版的生成上限，而且沒有任何
+    地方看得出來。同樣的漏洞在切回 27B 時更嚴重：使用者以為換回大模型了，視窗卻
+    還鎖在 6,000。
+
+    代價講清楚：這表示「受版本管轄的鍵」是版本的財產，不是使用者的。使用者在原檔
+    版本手動調過的 qwen_max_iterations，繞一趟 flash_next 再回來會變回預設值。用
+    可預測換掉靜默不一致——目前選用的版本完全決定這幾個預算，看設定就知道會送什麼。
+    """
+    limits = variant_limits(variant)
+    return {key: limits.get(key, DEFAULTS[key]) for key in VARIANT_LIMIT_KEYS}
+
+
+def variant_change_notes(variant: str | None) -> list[str]:
+    """切換權重版本時要告訴使用者的話。TUI 與網頁共用這一份措辭。
+
+    數字一律由 variant_settings()／VARIANT_PROFILES 算出來，不寫死任何一個版本的
+    值——寫死的那一版對另一顆模型每個數字都是錯的。
+    """
+    settings = variant_settings(variant)
+    profile = variant_profile(variant)
+    if not variant_limits(variant):
+        return ["每一項預算已還原成預設值（這個版本沒有自己的上限）"]
+
+    changed = [f"視窗 {settings['context_window_tokens']:,} tokens",
+               f"單輪生成 {settings['qwen_max_tokens']:,}",
+               f"末輪生成 {settings['qwen_final_max_tokens']:,}",
+               f"輪數上限 {settings['qwen_max_iterations']}"]
+    if settings.get("qwen_tools") is False:
+        changed.append("工具與可寫 worker 關閉")
+    notes = ["已套用這個版本的預算：" + "、".join(changed)]
+
+    resident = profile.get("resident_gib")
+    if resident is None:
+        return notes
+    headroom = round(METAL_BUDGET_GIB - resident, 1)
+    reason = (f"原因：這顆載入就佔 {resident} GiB，Metal 上限 "
+              f"{METAL_BUDGET_GIB} GiB 只剩約 {headroom} GiB")
+    if settings.get("qwen_tools") is False:
+        reason += "，連工具 schema 都放不下"
+    notes.append(reason + "。放寬任何一項預算都可能 Metal OOM"
+                          "——那會拖垮整台機器，不只是這回合失敗")
+    return notes
 
 
 _CONTROL_PLANE_BOOL_KEYS = (

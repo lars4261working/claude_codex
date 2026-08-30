@@ -39,7 +39,8 @@ from ..config import (
     Project,
     effort_options,
     effort_value,
-    variant_limits,
+    variant_change_notes,
+    variant_settings,
 )
 from ..util import info, ok
 from . import backends
@@ -208,11 +209,15 @@ class ChatServer:
         if not clean:
             return False, "沒有可套用的設定"
 
-        # 大到會 Metal OOM 的權重版本，切過去時一併收緊上下文預算。這裡刻意
+        # 大到會 Metal OOM 的權重版本，切過去時一併套用它的上下文預算。這裡刻意
         # 覆蓋使用者同一次送來的 context_window_tokens——切到那顆模型而不收緊，
         # 結果是 server 直接掛掉，不是這一回合失敗而已。
-        limits = variant_limits(clean.get("qwen_model_variant"))
-        clean.update(limits)
+        #
+        # **只在這次請求真的換了版本時才動**：variant_settings() 回的是完整聯集，
+        # 沒有這個判斷的話，任何一次「只改 prompt_profile」的請求都會順手把每一項
+        # 預算重設成預設值。
+        if "qwen_model_variant" in clean:
+            clean.update(variant_settings(clean["qwen_model_variant"]))
 
         try:
             self.project.update_config(clean)
@@ -228,12 +233,8 @@ class ChatServer:
                     "Claude／Codex 要等它們開新 session 才讀得到")
         elif "qwen_model_variant" in clean:
             note = "已切換 Qwen 權重；下次使用 Qwen 時會重啟本機模型服務"
-            if limits:
-                note += (
-                    f"。已一併收緊：視窗 {limits['context_window_tokens']} tokens、"
-                    f"輪數上限 {limits['qwen_max_iterations']}、工具與可寫 worker "
-                    "關閉。這顆載入就佔 96 GiB，只剩約 11 GiB，開工具或放寬預算"
-                    "都會 Metal OOM 並拖垮整台機器")
+            note += "。" + "。".join(
+                variant_change_notes(clean["qwen_model_variant"]))
         return True, note
 
     def broadcast(self, event: dict) -> None:

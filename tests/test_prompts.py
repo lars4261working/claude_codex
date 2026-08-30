@@ -470,18 +470,74 @@ class SettingsOverlayTest(unittest.TestCase):
 
     def test_cycle_to_flash_next_tightens_context_budget(self):
         """切到 Flash-Next 一定要一併收緊每一項預算，否則會 Metal OOM 到重開機。"""
-        from ccb.config import variant_limits
+        from ccb.config import variant_settings
         for _ in range(3):
             self.ctl.cycle_setting("qwen_model_variant")
         cfg = self.ctl.project.config
         self.assertEqual(cfg["qwen_model_variant"], "flash_next")
-        for key, expected in variant_limits("flash_next").items():
+        for key, expected in variant_settings("flash_next").items():
             with self.subTest(key=key):
                 self.assertEqual(cfg[key], expected)
         notices = "\n".join(self.ctl.notices)
-        self.assertIn("收緊", notices, f"沒告知預算被改：{self.ctl.notices}")
+        self.assertIn("預算", notices, f"沒告知預算被改：{self.ctl.notices}")
         self.assertIn("工具", notices, f"沒告知工具被關：{self.ctl.notices}")
         self.assertIn("OOM", notices, f"沒說明後果：{self.ctl.notices}")
+
+    def test_switching_between_two_limited_variants_leaves_nothing_stale(self):
+        """換版本要換掉**整組**預算，不是只蓋掉新版本剛好也宣告的那幾個。
+
+        2026-08-30 的真實災情：使用者從 flash_next 切到 flash_next_reap，
+        flash_next 的 qwen_max_tokens=1024 原封不動留著（REAP 沒宣告這個鍵）。
+        設定面板顯示 REAP 的預算，送出去的卻是完整版的生成上限；開著思考的回合
+        1,024 tokens 全花在思考上、答案 0 字元，續寫接在空開頭後面自我矛盾。
+        """
+        from ccb.config import variant_settings
+        self.ctl.apply_choice("qwen", "flash_next")
+        self.assertEqual(self.ctl.project.config["qwen_max_tokens"], 1024)
+
+        self.ctl.apply_choice("qwen", "flash_next_reap")
+        cfg = self.ctl.project.config
+        self.assertEqual(cfg["qwen_model_variant"], "flash_next_reap")
+        self.assertNotEqual(cfg["qwen_max_tokens"], 1024,
+                            "上一個版本的單輪生成上限還留在設定裡")
+        for key, expected in variant_settings("flash_next_reap").items():
+            with self.subTest(key=key):
+                self.assertEqual(cfg[key], expected)
+
+    def test_switching_back_to_27b_restores_default_budgets(self):
+        """切回沒有上限的版本要拿回預設值，不是留著上一顆的枷鎖。"""
+        from ccb.config import DEFAULTS, VARIANT_LIMIT_KEYS
+        self.ctl.apply_choice("qwen", "flash_next")
+        self.assertEqual(self.ctl.project.config["context_window_tokens"], 6000)
+
+        self.ctl.apply_choice("qwen", "original")
+        cfg = self.ctl.project.config
+        for key in VARIANT_LIMIT_KEYS:
+            with self.subTest(key=key):
+                self.assertEqual(cfg[key], DEFAULTS[key])
+        self.assertIn("預設值", "\n".join(self.ctl.notices),
+                      f"還原了卻沒講：{self.ctl.notices}")
+
+    def test_switch_notice_numbers_follow_the_selected_variant(self):
+        """告知的數字必須屬於剛選的那顆，不能是寫死的另一顆的數字。"""
+        self.ctl.apply_choice("qwen", "flash_next_reap")
+        notices = "\n".join(self.ctl.notices)
+        self.assertIn("68.5", notices, f"沒講 REAP 自己的常駐量：{notices}")
+        # 比對 "96.2" 而不是 "96"：後者會被 "4,096" 這種生成上限誤中。
+        self.assertNotIn("96.2", notices, f"講的是完整版的數字：{notices}")
+        self.assertNotIn("工具與可寫 worker 關閉", notices,
+                         f"REAP 的工具是開著的：{notices}")
+
+    def test_non_variant_setting_does_not_touch_budgets(self):
+        """只有換版本才動預算——別的設定順手重設預算會靜默毀掉使用者的調整。"""
+        self.ctl.apply_choice("qwen", "flash_next")
+        before = dict(self.ctl.project.config)
+        self.ctl.cycle_setting("qwen_permission")
+        after = self.ctl.project.config
+        from ccb.config import VARIANT_LIMIT_KEYS
+        for key in VARIANT_LIMIT_KEYS:
+            with self.subTest(key=key):
+                self.assertEqual(after[key], before[key])
 
     def test_model_menu_lists_every_variant(self):
         """Ctrl+P 要能選到每一個權重版本——只顯示目前這個等於把選單變成唯讀。"""
