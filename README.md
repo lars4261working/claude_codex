@@ -212,6 +212,7 @@ ccb sync --recent        # 重新匯入最近一個 session
 | `/again` | 換一個 AI 重答上一題 |
 | `/model [名稱]` | 設定模型 |
 | `/compact` | 壓縮對話（舊訊息換成摘要，會先備份） |
+| `/artifact` | 匯入本機已落地的 Claude Artifact（只讀本機檔案，不連網路） |
 | `/recap` | 只看摘要、不修改對話 |
 | `/copy` | 複製回覆到剪貼簿 |
 | `/scope [目錄\|clear]` | 把專案外的目錄加進 Qwen 唯讀範圍 |
@@ -318,6 +319,8 @@ Qwen 沒開思考模式會標「未開思考」）、啟動畫面的 🤖 AI 那
 | 設定名 | 預設值 | 說明 |
 |---|---|---|
 | `compact_backend` | `"auto"` | `/compact` `/recap` 用哪個後端跑摘要：`auto` / `claude` / `codex` / `qwen`；`auto`＝本機 Qwen 服務已經載入好就用它（免費、離線、不動 Max 額度），沒載入就不為了摘要另外載入 52 GB 權重，退回 Claude haiku |
+| `artifact_import_chars` | `40000` | `/artifact` 單次匯入的字元上限；匯入的文字要跟對話歷史搶 `qwen_history_chars` 的預算，超過就截斷並在訊息裡註明省略了多少 |
+| `artifact_roots` | `[]` | `/artifact` 額外的搜尋根目錄；空＝互動式 Claude Code 的專案目錄 |
 | `compact_model` | `"haiku"` | 摘要用的模型；空字串＝該後端預設 |
 | `compact_keep_recent` | `6` | 壓縮後保留最近幾則原文，其餘進摘要 |
 | `tui_mouse` | `true` | `ccb tui` 的滑鼠：滾輪捲動、拖曳選取即複製、點一下展開思考。框選由 ccb 自己做（終端機原生框選會被關掉）；`/mouse` 可關回原生行為 |

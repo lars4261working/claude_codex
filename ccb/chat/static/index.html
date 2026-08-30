@@ -92,6 +92,9 @@
   .msg .stream > .body { margin: 4px 0; }
   .msg.summary { opacity: .82; border-left: 3px solid var(--dim); padding-left: 10px; }
   .msg.summary .chip.meta { background: transparent; border: 1px solid var(--dim); color: var(--dim); }
+  .msg.artifact { opacity: .9; border-left: 3px solid var(--accent); padding-left: 10px; }
+  .msg.artifact .chip.meta { background: transparent; border: 1px solid var(--accent); color: var(--accent); }
+  .msg.artifact > details > summary { cursor: pointer; color: var(--dim); }
   .body code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; font-size: 13px; }
   .body pre {
     background: var(--panel2); padding: 10px; border-radius: 8px;
@@ -618,6 +621,20 @@ function addMessage(msg) {
     div.innerHTML =
       `<div class="who"><span class="chip meta">✻ 先前 ${msg.covers || "?"} 則對話已壓縮成摘要</span></div>` +
       `<div class="body">${renderMarkdown(msg.text || "")}</div>`;
+    $("messages").appendChild(div);
+    scrollBottom();
+    return div;
+  }
+  if (msg.role === "artifact") {
+    // 匯入的外部內容：跟使用者打的字、AI 說的話都要看得出差別
+    div.className = "msg artifact";
+    const omitted = Number(msg.truncated || 0);
+    const head = `⎘ 匯入的 artifact：${esc(msg.title || "未命名")}` +
+                 (omitted ? `（已截斷，省略約 ${omitted.toLocaleString()} 字元）` : "");
+    div.innerHTML =
+      `<div class="who"><span class="chip meta">${head}</span></div>` +
+      `<details><summary>展開匯入的內容</summary>` +
+      `<div class="body">${renderMarkdown(msg.text || "")}</div></details>`;
     $("messages").appendChild(div);
     scrollBottom();
     return div;

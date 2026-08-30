@@ -223,6 +223,12 @@ def thinking_key(msg: dict, ordinal: int) -> str:
     return f"{ts:.6f}#{ordinal}" if isinstance(ts, (int, float)) else f"p#{ordinal}"
 
 
+def artifact_key(msg: dict) -> str:
+    """匯入 artifact 的識別鍵。跟思考／活動共用「已展開」集合，用 #art 區隔避免撞號。"""
+    ts = msg.get("ts")
+    return f"{ts:.6f}#art" if isinstance(ts, (int, float)) else "p#art"
+
+
 def _render_body(add, msg: dict, expand_thinking: bool = False,
                  live: bool = False, expanded=frozenset(),
                  clickable: bool = False,
@@ -423,6 +429,21 @@ def build_lines_with_hits(
             add(f"✻ 先前 {msg.get('covers', '?')} 則對話已壓縮成摘要"
                 f"（原對話已備份在 chat/archive/）", "meta")
             add(msg.get("text", ""), "meta", indent="  ")
+        elif msg["role"] == "artifact":
+            # 匯入來的外部內容。它不是使用者打的字，也不是 AI 說的話——
+            # 看不出差別的話，讀的人會把別人寫的東西當成自己的脈絡。
+            title = msg.get("title") or "未命名"
+            head = f"⎘ 匯入的 artifact：{title}"
+            omitted = int(msg.get("truncated") or 0)
+            if omitted:
+                head += f"（已截斷，省略約 {omitted:,} 字元）"
+            add(head, "meta")
+            akey = artifact_key(msg)
+            aopen = akey in expanded
+            add(msg.get("text", ""), "meta", indent="  ", hit=akey,
+                collapse=not aopen,
+                window_key=akey if aopen else None,
+                window_start=(snapshot.get("activity_windows") or {}).get(akey, 0))
         else:
             b = msg.get("backend", "claude")
             head = f"{_backend_label(b)}" + (f"·{msg['model']}" if msg.get("model") else "")

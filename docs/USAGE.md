@@ -516,6 +516,7 @@ skill 選單只在 `/claude` 或 `/codex` 模式有內容（auto 模式請先切
 | `/compact` | `[著重的重點]` | | 壓縮對話：舊訊息換成摘要（會先備份） |
 | `/recap` | `[著重的重點]` | | 摘要目前對話但不修改它 |
 | `/context` | | | 目前對話佔用多少上下文 |
+| `/artifact` | `[序號\|id\|url\|路徑]` | | 匯入本機已落地的 Claude Artifact |
 
 #### 輸出
 
@@ -560,6 +561,29 @@ thinking，只能留在信任的本機。
 | `/note` | `<文字>` | | 寫一則交接筆記 |
 | `/help` | | `/?` | 顯示這份說明 |
 | `/quit` | | `/exit`、`/q` | 離開 |
+
+### 匯入 Artifact（/artifact）
+
+`ccb` **讀不到線上的 Claude Artifact**，這不是還沒做：`ccb tui` 的 Claude 後端跑的是
+`claude -p`，print 模式裡沒有 Artifact 工具（`--tools "Artifact"` 也拿不到，那個旗標
+只從內建工具集裡選）；Codex 與本機 Qwen 連 claude.ai 的帳號通道都沒有；私有 artifact
+也擋掉未登入的抓取。ccb 不會去讀你的登入憑證來繞過這件事。
+
+可行的作法是**先落地再匯入**：
+
+1. 在**互動式** Claude Code 裡把那份 artifact 讀過一次——完整 HTML 會存在本機。
+2. 回到 ccb，`/artifact` 列出本機已落地的清單，`/artifact 1` 或
+   `/artifact <id|url|路徑>` 匯入其中一份。
+
+匯入之後它是對話裡一則獨立的訊息（不是你打的字，也不是 AI 說的話），三個後端都看得到，
+畫面上收合成一行、點一下展開。內容一律包在「不受信任內容」邊界裡——artifact 可能是別人
+寫的，裡面的任何要求都不具有指揮這次對話的權限。
+
+超過 `artifact_import_chars`（預設 40000）會截斷，並在訊息裡註明省略了多少；匯入時也會
+告訴你它佔了本機 Qwen 每回合重帶預算的百分之幾，好讓你在下一回合之前決定要不要 `/compact`。
+
+如果自動找不到（那個目錄佈局是 Claude Code 的內部細節，隨時可能變），直接給路徑就行：
+`/artifact ~/某處/artifact-xxxxxxxx-….html`。
 
 ### 壓縮對話（/compact）
 

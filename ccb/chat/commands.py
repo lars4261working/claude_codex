@@ -100,6 +100,11 @@ def _cmd_recap(ctl, arg):
     ctl.start_compact(arg, replace=False)
 
 
+def _cmd_artifact(ctl, arg):
+    """匯入本機已落地的 Claude Artifact。線上的讀不到，理由見 controller。"""
+    ctl.import_artifact(arg)
+
+
 def _cmd_context(ctl, arg):
     stats = compact_mod.context_stats(ctl.conv, config=ctl.project.config)
     limit = int(ctl.project.config.get("qwen_history_chars", 240000))
@@ -431,6 +436,8 @@ COMMANDS: tuple[Command, ...] = (
     Command("/recap", "上下文", "摘要目前對話但不修改它", _cmd_recap,
             "[著重的重點]"),
     Command("/context", "上下文", "目前對話佔用多少上下文", _cmd_context),
+    Command("/artifact", "上下文", "匯入本機已落地的 Claude Artifact",
+            _cmd_artifact, "[序號|id|url|路徑]"),
     # ---- 輸出
     Command("/copy", "輸出", "複製回覆到剪貼簿", _cmd_copy, "[第幾則]"),
     Command("/export", "輸出", "匯出 Markdown（精簡／遮罩診斷／本機完整）",

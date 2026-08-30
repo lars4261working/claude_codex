@@ -17,7 +17,7 @@ import time
 import uuid
 from pathlib import Path
 
-from ..markers import CHAT_END_MARKER, CHAT_PREAMBLE_PREFIX
+from ..markers import CHAT_END_MARKER, CHAT_PREAMBLE_PREFIX, delimit_untrusted
 
 BACKENDS = ("claude", "codex", "qwen")
 
@@ -149,6 +149,27 @@ class Conversation:
         self.messages.append(msg)
         if not self.title:
             self.title = _make_title(text)
+        return msg
+
+    def add_artifact(self, text: str, *, title: str, source: str,
+                     provenance: dict | None = None,
+                     truncated: int = 0) -> dict:
+        """匯入一份 artifact。
+
+        它有自己的 role，不是折進 user 訊息裡——匯入來的文字後面會被重播進
+        build_prompt()／build_messages()，還會被 ccb sync 收進 HANDOFF.md，
+        「這段不是使用者寫的」必須在每一層都活著（跟 role="summary" 同一個理由）。
+        """
+        msg = {
+            "role": "artifact", "text": text, "ts": time.time(),
+            "title": title, "source": source,
+            "provenance": dict(provenance or {}),
+        }
+        if truncated:
+            msg["truncated"] = int(truncated)
+        self.messages.append(msg)
+        if not self.title:
+            self.title = _make_title(title)
         return msg
 
     def add_assistant(self, backend: str, model: str | None, text: str,
@@ -287,7 +308,8 @@ class Conversation:
                 dropped = index + 1
                 break
             # 摘要放在 user 位置：它是「給模型的背景資料」，不是模型說過的話。
-            role = "user" if msg["role"] in ("user", "summary") else "assistant"
+            role = ("user" if msg["role"] in ("user", "summary", "artifact")
+                    else "assistant")
             kept.insert(0, {"role": role, "content": content})
             total += len(content)
         if dropped and kept:
@@ -314,6 +336,9 @@ class Conversation:
             return text
         if msg["role"] == "summary":
             return f"（先前 {msg.get('covers', '?')} 則對話的摘要）\n{text}"
+        if msg["role"] == "artifact":
+            # 先截斷再包邊界（上面已截過），順序反過來會把結束標記切掉
+            return _artifact_body(msg, text)
         # 別的 AI 的回覆放在 assistant 位置，但標明來源，免得模型把它當成
         # 自己說過的話而前後矛盾。標記的意義由系統提示詞解釋。
         origin = msg.get("backend")
@@ -360,6 +385,8 @@ class Conversation:
                 label = "【使用者】"
             elif msg["role"] == "summary":
                 label = f"【先前 {msg.get('covers', '?')} 則對話的摘要】"
+            elif msg["role"] == "artifact":
+                label = f"【匯入的 artifact：{msg.get('title') or '未命名'}】\n"
             else:
                 who = _ROLE_LABEL.get(msg.get("backend", ""), "AI")
                 model = msg.get("model") or ""
@@ -367,7 +394,14 @@ class Conversation:
             text = msg["text"]
             if len(text) > message_limit:
                 text = text[:message_limit] + "…（截斷）"
+            if msg["role"] == "artifact":
+                # 邊界要成對，所以先截內文再包；包好之後就不能再切了
+                text = _artifact_body(msg, text)
             entry = f"{label}{text}"
+            if msg["role"] == "artifact" and len(entry) > total_limit:
+                # 切下去會留下沒有結束標記的容器——界線不明比缺席更糟，整則丟掉
+                dropped = len(gap) - len(lines)
+                break
             if total + len(entry) > total_limit and lines:
                 dropped = len(gap) - len(lines)
                 break
@@ -380,6 +414,14 @@ class Conversation:
             total += len(entry)
         return lines, dropped
 
+
+
+def _artifact_body(msg: dict, text: str) -> str:
+    """匯入的 artifact 內文：截斷說明在裡面，外面包一層不受信任邊界。"""
+    omitted = int(msg.get("truncated") or 0)
+    if omitted:
+        text = f"{text}\n\n（此處截斷，省略約 {omitted:,} 字元）"
+    return delimit_untrusted(text, source=msg.get("source") or "未知來源")
 
 def _make_title(text: str) -> str:
     """從使用者訊息取側欄標題：首個非空行、去掉 markdown 記號、截 40 字。"""

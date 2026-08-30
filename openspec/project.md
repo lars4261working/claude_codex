@@ -79,9 +79,9 @@ Qwen 拿到的是**真正的 role 訊息陣列**，由 `conversation.build_messa
 
 ## 已知問題
 
-- **git 倉庫損毀**：`git fsck` 顯示 HEAD commit `788a813` 的父 commit 與多個 tree/blob 物件
-  遺失（`.git/objects` 只剩 53 個物件），`git log` / `git status` 都無法執行，且沒有設定 remote。
-  工作目錄本身完整。要恢復版本控管只能重建倉庫（備份舊 `.git` 後 `git init` 重新提交）。
+- ~~**git 倉庫損毀**~~ **已解決**（2026-08-30 複核）：`git status` / `git log` 都正常，
+  HEAD 是 `825c1b5`，remote `origin` 指向 `git@github.com:lars4261working/claude_codex.git`，
+  分支 `main` 與上游一致。倉庫已重建，這條不再是限制。
 
 ## 非目標（刻意不做）
 

@@ -105,6 +105,12 @@ def _fmt_ago(ts: float) -> str:
 _QWEN_PERMISSIONS = ["workspace-write", "read-only", "full-access"]
 
 
+ARTIFACT_HOWTO = (
+    "ccb 讀不到線上的 artifact：`claude -p` 裡沒有 Artifact 工具，Codex 與本機 Qwen "
+    "也沒有 claude.ai 的帳號通道。請在互動式 Claude Code 裡把它讀過一次"
+    "（完整 HTML 會落在本機），再回來執行同一個指令。")
+
+
 class TuiController:
     """終端聊天狀態機。所有變更後呼叫 self._touch() 通知檢視層重繪。"""
 
@@ -158,6 +164,8 @@ class TuiController:
         self.status = ""            # 暫時狀態列（分類中/回覆中/錯誤）
         self.progress_updated_at = 0.0  # 最後一個真實後端／工具事件
         self.notices: list[str] = []  # 給使用者的一次性提示（/help 等）
+        # 上一次 /artifact 列出的清單——序號要指向使用者剛看到的那張表
+        self.last_artifacts: list = []
         self.should_quit = False
         # 本次工作階段統計（底部狀態列用）
         self.started_at = time.time()
@@ -1258,6 +1266,79 @@ class TuiController:
             self.notify("已寫入交接筆記")
         except OSError as exc:
             self.notify(f"寫入失敗：{exc}")
+
+    def import_artifact(self, arg: str) -> None:
+        """把一份已落在本機的 artifact 匯入這個對話。
+
+        ccb 讀不到線上的 artifact（`claude -p` 沒有 Artifact 工具，Codex 與 Qwen
+        連帳號通道都沒有），所以這裡只讀本機檔案：不連網路、不碰任何憑證。
+        找不到時要講出唯一能修好它的動作，而不是回一句查無資料（R-U11 的精神）。
+        """
+        def work():
+            from . import artifacts as art
+            cfg = self.project.config
+            landed, skipped = art.discover(cfg.get("artifact_roots") or None)
+            self.last_artifacts = landed
+            want = (arg or "").strip()
+            if not want:
+                self.show_info(self._artifact_list_lines(landed, skipped))
+                return
+            item, why = art.resolve(want, landed)
+            if item is None:
+                self.notify_many([f"匯入失敗：{why}", ARTIFACT_HOWTO])
+                return
+            try:
+                html = item.path.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                self.notify(f"讀不到 {item.path}：{exc.strerror or exc}")
+                return
+            body = art.reduce_html(html)
+            if not body.strip():
+                self.notify(f"{item.path.name} 抽不出任何文字（可能不是 artifact HTML）")
+                return
+            cap = max(1000, int(cfg.get("artifact_import_chars") or 40000))
+            omitted = max(0, len(body) - cap)
+            if omitted:
+                body = body[:cap]
+            if self.control is not None and self.control.stop_requested:
+                # 中斷不能留半則訊息：加進對話是最後一步，這裡回頭還來得及
+                self.notify("已取消，沒有匯入任何內容")
+                return
+            self.conv.add_artifact(
+                body, title=item.title,
+                source=item.url or str(item.path),
+                provenance={"artifact_id": item.artifact_id,
+                            "path": str(item.path),
+                            "title": item.title,
+                            **({"url": item.url} if item.url else {})},
+                truncated=omitted)
+            self.conv.save()
+            budget = max(1, int(cfg.get("qwen_history_chars") or 240000))
+            lines = [f"已匯入「{item.title}」：{len(body):,} 字元"
+                     f"（約佔 Qwen 每回合重帶預算的 {len(body) * 100 // budget}%）"]
+            if omitted:
+                lines.append(f"  超過匯入上限，省略約 {omitted:,} 字元"
+                             f"（上限設定：artifact_import_chars）")
+            if skipped:
+                lines.append(f"  掃描時略過 {len(skipped)} 個檔案")
+            self.notify_many(lines)
+            self._touch()
+
+        self._run_background("匯入 artifact…", work)
+
+    def _artifact_list_lines(self, landed, skipped) -> list[str]:
+        if not landed:
+            return ["本機沒有找到任何已落地的 artifact。", "", ARTIFACT_HOWTO,
+                    "也可以直接給路徑：/artifact ~/某處/artifact-xxxx.html"] + (
+                        [f"（掃描時略過：{why}）" for why in skipped[:5]] if skipped else [])
+        lines = [f"本機已落地的 artifact（{len(landed)} 筆，新的在前）：", ""]
+        for i, item in enumerate(landed, 1):
+            lines.append(f"{i:>2}. {item.title}")
+            lines.append(f"    {item.artifact_id} · {item.age_text()}")
+        lines += ["", "用 /artifact <序號|id|url|路徑> 匯入其中一份。"]
+        if skipped:
+            lines.append(f"（掃描時略過 {len(skipped)} 個檔案）")
+        return lines
 
     def export_markdown(self, target: str = "") -> str | None:
         """依明確隱私模式原子匯出；舊的 `/export [path]` 仍可用。"""

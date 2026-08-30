@@ -283,6 +283,14 @@ DEFAULTS = {
     # 設 false（或 ccb tui --no-splash）就沿用舊行為：直接載入最近的對話。
     "tui_startup": True,
 
+    # ---- /artifact：匯入本機已落地的 Claude Artifact
+    # 搜尋根目錄（空清單＝用 artifacts.DEFAULT_ROOTS，也就是互動式 Claude Code
+    # 的專案目錄）。那個目錄佈局是另一個程式的內部細節，掃不到就退回給路徑。
+    "artifact_roots": [],
+    # 單次匯入的字元上限。匯入的文字要跟對話歷史搶 qwen_history_chars 的預算，
+    # 不設限的話一份長文件會把它本來要幫忙理解的對話擠掉。
+    "artifact_import_chars": 40000,
+
     # 提示詞設定檔（.ai-shared/prompts/*.md）---------------------------
     # 空字串 = 不套用。用 `ccb prompt import <檔案>` 匯入、`ccb prompt use <名稱>`
     # 啟用，或在對話中用 /prompt 切換。
