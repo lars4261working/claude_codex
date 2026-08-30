@@ -9,7 +9,7 @@
 
 ## 2. 依 checkpoint 偵測 RMSNorm 慣例
 
-- [x] 2.1 新增 `ccb/chat/vlm_launcher.py`：解析 `--model`、讀 config 判斷架構、抽樣 norm weight 取 |mean| 中位數、必要時 monkeypatch `Qwen4ExpRMSNorm`，其餘參數原樣轉發給 `mlx_vlm.server`。
+- [x] 2.1 新增 `ccb/chat/vlm_launcher.py`：解析 `--model`、讀 config 判斷架構、抽樣 norm weight 取中位數、必要時 monkeypatch `Qwen4ExpRMSNorm`，其餘參數原樣轉發給 `mlx_vlm.server`。
 - [x] 2.2 只讀 index 指到的那一個分片，不把整個模型讀進來；取樣上限 8 個張量。
 - [x] 2.3 讀不到 config／權重／沒有 mlx 時一律回 None 並沿用上游行為，錯誤寫到 stderr 不擋啟動。
 - [x] 2.4 `backends.py` 的 mlx_vlm 啟動指令改走 launcher，並在註解說明為什麼不直接 `-m mlx_vlm.server`。
@@ -88,7 +88,7 @@ agent 迴圈另外吃 `qwen_context_chars`（預設 80,000 字元）、工具結
 - [x] 8.4 立即把使用者現有的設定套上新上限，不等他下次切換——舊設定留在那裡就會再炸一次。
 - [x] 8.5 測試：每一個會累積進單次請求的預算鍵都要在 limits 裡、輪數不得為 0、工具必須關閉、每個收緊值都真的小於預設值（否則等於沒收）。
 
-## 9. REAP-288 版本（已註冊，權重尚未下載）
+## 9. REAP-288 版本（已下載、已驗收、已取代完整版）
 
 完整版在 128 GiB 上只剩 11 GiB 餘裕、必須關工具，實用性很低。上游有一份 REAP 剪枝版
 （`sh0wie/Qwen3.8-Flash-Next-REAP-288-MLX-4bit`，每層 288／512 個 expert，routing 寬度
@@ -101,8 +101,15 @@ stock mlx-vlm 直接載得起來——我們的 launcher 會照權重判定「�
       收斂成單一來源，只有 `index.html` 的下拉需要手動加一行，測試完全不必改。
 - [x] 9.2 先放一組**推算的**上下文上限（見 `VARIANT_LIMITS` 註解），工具不關——68 GiB
       的餘裕放得下工具 schema。
-- [ ] 9.3 未做：下載。當時對 huggingface 只有 10 KB/s（同時 GitHub 只有 301 KB/s，是整體
-      網路慢而不是 HF 特有），73.5 GB 需要約 3 天，已中止。續傳腳本放在
-      `~/Desktop/LLM類/LLM/resume_reap_download.sh`，網路好的時候重跑即可接續。
-- [ ] 9.4 未做：權重到位後實測記憶體曲線，把 9.2 的推算值換成實測值。
-- [ ] 9.5 未做：刪除完整版的 98 GB。**新的還沒下載成功，舊的不能刪。**
+- [x] 9.3 下載完成（69.23 GiB／131 分片）。第一次嘗試卡在 Xet 協商——8 個 chunk 全停在
+      0 bytes、8 分鐘只落地 3.6 MB；`HF_HUB_DISABLE_XET=1` 改走 `cdn.hf.co` 的
+      bridge 路徑後穩定在 3–5 MB/s。下載器改成 fork+setsid 的 daemon（PPID=1），
+      不再掛在 session 底下，中途斷線自動退避重連，實際重試 5 次全部接回。
+- [x] 9.4 實測記憶體曲線並取代推算值：常駐 68.46 GiB、餘裕 39.1 GiB；4K/8K/16K/32K
+      的峰值為 74.88／78.63／86.47／104.30 GiB。取 16,000 的視窗，工具保持開啟。
+- [x] 9.5 驗收與端到端全部通過後刪除完整版的 98 GB。
+- [x] 9.6 **launcher 的慣例判斷被這份權重照出兩個錯**：取絕對值平均（zero-centered
+      的權重橫跨零點，取絕對值量到的是離散程度不是中心——同一批 tensor 帶號 -0.089、
+      絕對值 0.549，後者越過門檻會給好權重套上 patch），以及取樣抓錯 tensor
+      （`linear_attn.norm` 是 Gated 版本，兩份權重都是 +1.002，與慣例無關；而真正
+      走 `(1+w)` 的 `hc_norm` 反被排除）。改成帶號平均＋八個 suffix 的白名單。
