@@ -22,10 +22,25 @@ import runpy
 import sys
 from pathlib import Path
 
-# norm weight 的 |mean| 低於這個值就當作 zero-centered。實測未 center 的是
-# 0.89~1.00，已 center 的應該落在 0 附近，中間留了很寬的空白帶。
-_CENTERED_MAX_ABS_MEAN = 0.35
+# norm weight 的**帶號**平均低於這個值就當作 zero-centered。
+# 2026-08-30 兩份權重的實測值：未 center 的 +0.9108、已 center 的 -0.0892，
+# 門檻落在中間很寬的空白帶裡。
+#
+# 這裡有兩個踩過的坑，改動前請先讀懂：
+#
+# 1. **不能用絕對值平均。**zero-centered 的權重有正有負，取絕對值之後平均會變成
+#    離散程度而不是中心位置（同一份 REAP 權重：帶號 -0.089，取絕對值後 0.549），
+#    於是一份好權重會被誤判成未 center 而套上錯誤的 patch。
+# 2. **不能拿所有 `*norm.weight` 來測。**mlx-vlm 有兩種 RMSNorm：只有下面這幾個
+#    欄位走 `y*(1+w)`；`linear_attn.norm` 是 `Qwen4ExpRMSNormGated`，用 ones 初始化
+#    直接乘 w，兩份權重都是 +1.002，跟慣例無關。把它混進來就是拿錯的尺量錯的東西。
+_CENTERED_MAX_MEAN = 0.35
 _SAMPLE_LIMIT = 8
+_CENTERED_NORM_SUFFIXES = (
+    "q_layernorm.weight", "k_layernorm.weight",
+    "q_norm.weight", "k_norm.weight", "hc_norm.weight",
+    "norm_key.weight", "norm_query.weight", "norm_conv.weight",
+)
 
 
 def _model_path_from_argv(argv: list[str]) -> Path | None:
@@ -38,9 +53,9 @@ def _model_path_from_argv(argv: list[str]) -> Path | None:
 
 
 def _norm_weight_mean(model_path: Path) -> float | None:
-    """抽樣 checkpoint 的 RMSNorm weight，回傳 |mean| 的中位數；讀不到回 None。
+    """抽樣走 `(1+w)` 的那些 RMSNorm weight，回傳帶號 mean 的中位數。
 
-    只開 index 指到的那一個分片，不會把整個模型讀進來。
+    讀不到回 None。只開 index 指到的那一兩個分片，不會把整個模型讀進來。
     """
     try:
         import mlx.core as mx
@@ -53,12 +68,10 @@ def _norm_weight_mean(model_path: Path) -> float | None:
     except (OSError, ValueError, KeyError):
         return None
 
-    # 只取語言模型的 layer norm；vision tower 與 hyper-connection 的慣例不一定相同。
+    # 只取真正走 (1+w) 的那幾種，並排除 vision tower（慣例未必相同）。
     names = [
         key for key in weight_map
-        if key.endswith("norm.weight")
-        and "vision" not in key
-        and "hyper_connection" not in key
+        if key.endswith(_CENTERED_NORM_SUFFIXES) and "vision" not in key
     ]
     if not names:
         return None
@@ -77,7 +90,8 @@ def _norm_weight_mean(model_path: Path) -> float | None:
             value = weights.get(key)
             if value is None:
                 continue
-            means.append(float(mx.mean(mx.abs(value.astype(mx.float32)))))
+            # 帶號平均：zero-centered 會落在 0 附近，未 center 會落在 1 附近。
+            means.append(float(mx.mean(value.astype(mx.float32))))
             if len(means) >= _SAMPLE_LIMIT:
                 break
         if len(means) >= _SAMPLE_LIMIT:
@@ -100,7 +114,7 @@ def _needs_uncentered_rmsnorm(model_path: Path) -> bool | None:
     mean = _norm_weight_mean(model_path)
     if mean is None:
         return None
-    return mean > _CENTERED_MAX_ABS_MEAN
+    return mean > _CENTERED_MAX_MEAN
 
 
 def _patch_rmsnorm() -> bool:

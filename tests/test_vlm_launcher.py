@@ -60,9 +60,19 @@ class RMSNormVerdictTest(unittest.TestCase):
         self.assertIsNone(vlm_launcher._needs_uncentered_rmsnorm(self.root))
 
     def test_threshold_sits_between_the_two_conventions(self):
-        """實測值：未 center 的是 0.89~1.00，已 center 的應該落在 0 附近。"""
-        self.assertLess(vlm_launcher._CENTERED_MAX_ABS_MEAN, 0.89)
-        self.assertGreater(vlm_launcher._CENTERED_MAX_ABS_MEAN, 0.0)
+        """2026-08-30 兩份權重的帶號 mean 實測：未 center +0.9108、已 center -0.0892。"""
+        self.assertLess(vlm_launcher._CENTERED_MAX_MEAN, 0.9108)
+        self.assertGreater(vlm_launcher._CENTERED_MAX_MEAN, -0.0892)
+
+    def test_gated_norms_are_excluded_from_sampling(self):
+        """linear_attn.norm 是 Qwen4ExpRMSNormGated，兩份權重都是 +1.002，
+        跟慣例無關。混進來就會把已 center 的權重誤判成未 center。"""
+        sufs = vlm_launcher._CENTERED_NORM_SUFFIXES
+        self.assertFalse("linear_attn.norm.weight".endswith(sufs))
+        for name in ("q_norm.weight", "k_norm.weight", "hc_norm.weight",
+                     "norm_conv.weight"):
+            with self.subTest(name=name):
+                self.assertTrue(name.endswith(sufs), f"{name} 應該要被取樣")
 
 
 if __name__ == "__main__":

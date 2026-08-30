@@ -375,19 +375,19 @@ DEFAULTS = {
 # 工具也一併關掉：光是工具 schema 加系統提示就要好幾千 token，扣掉之後這顆模型
 # 在 128 GiB 的機器上已經沒有可用的對話空間。要開工具請自己開，並知道會 OOM。
 VARIANT_LIMITS = {
-    # REAP-288：常駐 68 GiB，比完整版少 28 GiB，餘裕約 39 GiB，所以工具可以開。
-    # **下面這組數字是推算的，還沒在本機實測過**——權重尚未下載完（下載當時對
-    # huggingface 只有 10 KB/s）。推算方式：KV/activation 的成長曲線與完整版相同
-    # （層數與 kv_heads 沒被剪，只有 expert 數變少），完整版實測 8,010 tokens 要
-    # +9.94 GiB，據此 12,000 tokens 約 +14 GiB → 82 GiB，留 25 GiB 餘裕。
-    # 權重到位後要照 flash_next 的做法實測一次曲線，再把這組數字換成實測值。
+    # REAP-288：常駐 68.46 GiB，比完整版少 28 GiB，餘裕 39.1 GiB，工具可以開。
+    # 2026-08-30 在 M5 Max／128 GiB 實測的峰值（Metal 上限 107.5 GiB）：
+    #      4,007 tokens →  74.88 GiB       16,004 tokens →  86.47 GiB
+    #      8,006 tokens →  78.63 GiB       32,000 tokens → 104.30 GiB（只剩 3 GiB）
+    # 取 16,000 的視窗：最壞加上末輪 4,096 的生成約 20K tokens、90 GiB 上下，
+    # 留 17 GiB 餘裕。32K 那一點雖然沒 OOM，但餘裕太薄，不拿它當日常上限。
     "flash_next_reap": {
-        "context_window_tokens": 12000,
-        "qwen_final_max_tokens": 2048,
+        "context_window_tokens": 16000,
+        "qwen_final_max_tokens": 4096,
         "qwen_context_chars": 16000,
-        "qwen_tool_budget_chars": 60000,
-        "qwen_tool_output_chars": 8000,
-        "qwen_max_iterations": 12,
+        "qwen_tool_budget_chars": 80000,
+        "qwen_tool_output_chars": 12000,
+        "qwen_max_iterations": 16,
     },
     "flash_next": {
         "context_window_tokens": 6000,
