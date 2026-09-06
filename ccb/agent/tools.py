@@ -108,6 +108,8 @@ class ToolContext:
     registry_runtime: object | None = field(default=None, repr=False)
     hook_diagnostics: list[dict] = field(default_factory=list, repr=False)
     last_tool_outcome: object | None = field(default=None, repr=False)
+    process_sandbox_mode: str = "legacy"
+    enforcement_reports: list[dict] = field(default_factory=list, repr=False)
     # Parent-only writable-worker hooks.  launcher(args) returns
     # (opaque_bundle, bounded_summary); merger(bundle) returns a bounded summary
     # only after it has atomically published the bundle.  The registry is owned by

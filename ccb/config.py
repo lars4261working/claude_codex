@@ -110,6 +110,7 @@ DEFAULTS = {
     # Frozen at frontend startup. Switch only after draining the old runtime.
     "job_runtime_mode": "legacy",
     "qwen_tool_registry_mode": "legacy",
+    "qwen_process_sandbox": "legacy",
     # 預設離線——這是「對話不離開這台 Mac」承諾的一部分。開啟後 curl / git
     # clone / pip install 等網路指令才會被放行。
     "qwen_allow_network": False,

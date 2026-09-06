@@ -9,7 +9,7 @@ MODES = frozenset({"legacy", "observe", "enforce"})
 
 
 def validate_mode(mode):
-    if mode not in MODES:
+    if not isinstance(mode, str) or mode not in MODES:
         raise RegistryError("qwen_tool_registry_mode 必須是 legacy、observe 或 enforce")
     parent = current_job()
     if mode == "enforce" and (parent is None or parent.manager.mode != "enforce"):

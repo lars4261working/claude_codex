@@ -473,6 +473,7 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
                 "qwen_web_access",
                 "qwen_tool_names", "qwen_dynamic_tools", "qwen_bash_denylist",
                 "qwen_tool_registry_mode",
+                "qwen_process_sandbox",
                 "qwen_extra_roots",
                 "qwen_project_memory", "qwen_max_iterations",
                 "qwen_turn_timeout", "qwen_tool_output_chars",
@@ -502,6 +503,9 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
         registry_override = getattr(project, "_tool_registry_override", None)
         if registry_override is not None:
             backend_options["qwen"]["qwen_tool_registry_mode"] = registry_override
+        sandbox_override = getattr(project, "_process_sandbox_override", None)
+        if sandbox_override is not None:
+            backend_options["qwen"]["qwen_process_sandbox"] = sandbox_override
         # Qwen 的 generate_image 工具是同一套設定，不該只屬於其中一邊。
         backend_options["image"] = {
             key: cfg.get(key) for key in (
@@ -633,5 +637,7 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
           "evidence": result.get("evidence") or [],
           "pending_work": result.get("pending_work") or [],
           "durable_progress": result.get("durable_progress") or "",
-          "prompt_reference": result.get("prompt_reference") or {}})
+          "prompt_reference": result.get("prompt_reference") or {},
+          "enforcement_reports": result.get("enforcement_reports") or [],
+          "hook_diagnostics": result.get("hook_diagnostics") or []})
     return result

@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "kind": "native-seatbelt-spike",
+  "platform": "macOS-26.4.1-arm64-arm-64bit-Mach-O",
+  "results": {
+    "python_fork": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "s,\n    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n                        pass_fds, cwd, env,\n                        ^^^^^^^^^^^^^^^^^^^\n    ...<5 lines>...\n                        gid, gids, uid, umask,\n                        ^^^^^^^^^^^^^^^^^^^^^^\n                        start_new_session, process_group)\n                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/homebrew/Cellar/python@3.14/3.14.6/Frameworks/Python.framework/Versions/3.14/lib/python3.14/subprocess.py\", line 1990, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nPermissionError: [Errno 1] Operation not permitted: '/opt/homebrew/opt/python@3.14/bin/python3.14'\n"
+    },
+    "direct_write": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "orks/Python.framework/Versions/3.14/lib/python3.14/pathlib/__init__.py\", line 809, in write_text\n    with self.open(mode='w', encoding=encoding, errors=errors, newline=newline) as f:\n         ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/homebrew/Cellar/python@3.14/3.14.6/Frameworks/Python.framework/Versions/3.14/lib/python3.14/pathlib/__init__.py\", line 771, in open\n    return io.open(self, mode, buffering, encoding, errors, newline)\n           ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nPermissionError: [Errno 1] Operation not permitted: '/private/var/folders/kg/rwln8n3n2d3cyf9d52rqmrq00000gn/T/ccb-seatbelt-native-spike-59vdzyax/outside'\n"
+    },
+    "symlink_write": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "        ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^\n  File \"/opt/homebrew/Cellar/python@3.14/3.14.6/Frameworks/Python.framework/Versions/3.14/lib/python3.14/pathlib/__init__.py\", line 809, in write_text\n    with self.open(mode='w', encoding=encoding, errors=errors, newline=newline) as f:\n         ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/opt/homebrew/Cellar/python@3.14/3.14.6/Frameworks/Python.framework/Versions/3.14/lib/python3.14/pathlib/__init__.py\", line 771, in open\n    return io.open(self, mode, buffering, encoding, errors, newline)\n           ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nPermissionError: [Errno 1] Operation not permitted: 'sym'\n"
+    },
+    "existing_hardlink_write": {
+      "exit": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "outside_after_hardlink": "escaped",
+    "deny_file_link_supported": {
+      "exit": 0,
+      "stdout": "probe\n",
+      "stderr": ""
+    },
+    "new_external_hardlink": {
+      "exit": 1,
+      "stdout": "",
+      "stderr": "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n    import os;os.link('/private/var/folders/kg/rwln8n3n2d3cyf9d52rqmrq00000gn/T/ccb-seatbelt-native-spike-59vdzyax/outside','new-hard')\n              ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nPermissionError: [Errno 1] Operation not permitted: '/private/var/folders/kg/rwln8n3n2d3cyf9d52rqmrq00000gn/T/ccb-seatbelt-native-spike-59vdzyax/outside' -> 'new-hard'\n"
+    },
+    "sockets": {
+      "exit": 0,
+      "stdout": "{\"tcp\": 1, \"udp\": 1, \"unix\": 1}\n",
+      "stderr": ""
+    },
+    "setsid": {
+      "exit": 0,
+      "stdout": "new-session\n",
+      "stderr": ""
+    }
+  },
+  "policy_source": "existing worker profile adjusted only in disposable probe; canonical interpreter argv; not product policy",
+  "verdict": "partial: writable hardlink alias changes external inode"
+}

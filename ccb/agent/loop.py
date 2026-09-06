@@ -189,6 +189,7 @@ class LoopConfig:
     read_version_ledger: read_versions_mod.ReadVersionLedger | None = None
     task_ownership: TaskOwnership | None = None
     tool_registry_mode: str = "legacy"
+    process_sandbox_mode: str = "legacy"
 
 
 @dataclass
@@ -220,6 +221,7 @@ class LoopResult:
     pending_work: list[str] = field(default_factory=list)
     prompt_reference: dict = field(default_factory=dict)
     hook_diagnostics: list[dict] = field(default_factory=list)
+    enforcement_reports: list[dict] = field(default_factory=list)
 
 
 def _args_key(call: ToolCall) -> str:
@@ -371,6 +373,7 @@ def _run_agent_loop(client, workspace, messages, specs, config, emit, is_stopped
                       conflict_protection=bool(config.conflict_protection),
                       read_version_ledger=config.read_version_ledger,
                       task_ownership=config.task_ownership)
+    ctx.process_sandbox_mode = config.process_sandbox_mode
     tool_runtime.bind(ctx, specs)
     deadline = time.time() + config.turn_timeout
     explore_calls = 0
@@ -1411,6 +1414,7 @@ def _run_agent_loop(client, workspace, messages, specs, config, emit, is_stopped
                 spec_summary = _summarise(specs, call)
                 note(spec_summary)
                 prior_diagnostics = list(ctx.hook_diagnostics)
+                prior_enforcement = len(ctx.enforcement_reports)
                 output, failed = execute(ctx, call.name, call.arguments, correlation={
                     "call_id": call.id,
                     "span_id": tool_started_event.span_id if tool_started_event else None})
@@ -1419,6 +1423,11 @@ def _run_agent_loop(client, workspace, messages, specs, config, emit, is_stopped
                         note("工具擴充診斷：" + diagnostic.get("stage", "") +
                              "/" + diagnostic.get("code", "unknown"))
                 result.hook_diagnostics = [dict(item) for item in ctx.hook_diagnostics]
+                for report in ctx.enforcement_reports[prior_enforcement:]:
+                    if report["mode"] != "legacy":
+                        note("程序隔離：" + report["backend"] + " / " + report["status"] +
+                             ("；" + "；".join(report["issues"]) if report["issues"] else ""))
+                result.enforcement_reports = list(ctx.enforcement_reports)
                 used_chars += len(output)
                 if config.explore_mode:
                     headline = next((line.strip() for line in output.splitlines()

@@ -54,6 +54,8 @@ def main(argv: list[str] | None = None) -> int:
         project._job_runtime_override = args.job_runtime
     if args.command in {"chat", "tui"} and args.tool_registry is not None:
         project._tool_registry_override = args.tool_registry
+    if args.command in {"chat", "tui"} and args.process_sandbox is not None:
+        project._process_sandbox_override = args.process_sandbox
     # status 唯讀，不自動建立；其餘使用指令會自動建立 .ai-shared/（像 claude/codex 一樣即開即用）
     if args.command not in ("init", "status", "tools", "route"):
         _auto_init(project)
@@ -453,12 +455,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("chat", help="統一對話介面（網頁）：隨時切換後端與模型，免複製上下文")
     p.add_argument("-p", "--port", type=int, default=8765, help="埠號（預設 8765）")
     p.add_argument("--no-browser", action="store_true", help="不自動開瀏覽器")
+    p.add_argument("--process-sandbox", choices=("legacy", "required"),
+                   help="程序隔離要求；原生限制未通過時 required 拒絕執行")
     p.add_argument("--tool-registry", choices=("legacy", "observe", "enforce"),
                    help="本次啟動的工具註冊模式；enforce 需要 --job-runtime enforce")
     p.add_argument("--job-runtime", choices=("legacy", "observe", "enforce"),
                    help="本次啟動的工作管理模式；不修改專案設定")
 
     p = sub.add_parser("tui", help="統一對話介面（終端）：同 chat 但留在命令列，不開瀏覽器")
+    p.add_argument("--process-sandbox", choices=("legacy", "required"),
+                   help="程序隔離要求；原生限制未通過時 required 拒絕執行")
     p.add_argument("--tool-registry", choices=("legacy", "observe", "enforce"),
                    help="本次啟動的工具註冊模式；enforce 需要 --job-runtime enforce")
     p.add_argument("--no-splash", action="store_true",

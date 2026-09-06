@@ -1049,13 +1049,19 @@ class QwenBackend:
 
     def run(self, prompt: str, model: str | None, session_id: str | None,
             cwd, options: dict, on_event) -> dict:
-        cfg = options.get("qwen") or {}
+        cfg = dict(options.get("qwen") or {})
+        options = {**options, "qwen": cfg}
+        for key in ("qwen_tool_registry_mode", "qwen_process_sandbox"):
+            if cfg.get(key) is None:
+                cfg[key] = "legacy"
         self._clients.set_join_timeout(cfg.get("qwen_worker_stop_join_timeout", 5))
         from ..agent.tool_runtime import validate_mode
         from ..agent.tool_registry import RegistryError
+        from ..agent.process_sandbox import validate_mode as validate_sandbox_mode, SandboxError
         try:
-            validate_mode(cfg.get("qwen_tool_registry_mode") or "legacy")
-        except RegistryError as exc:
+            validate_mode(cfg["qwen_tool_registry_mode"])
+            validate_sandbox_mode(cfg["qwen_process_sandbox"], cfg["qwen_tool_registry_mode"])
+        except (RegistryError, SandboxError) as exc:
             return _fail(str(exc))
         if not self._clients.begin_turn():
             if self._clients.stopped:
@@ -1496,6 +1502,7 @@ class QwenBackend:
 
         loop_config = LoopConfig(
             tool_registry_mode=cfg.get("qwen_tool_registry_mode") or "legacy",
+            process_sandbox_mode=cfg.get("qwen_process_sandbox") or "legacy",
             # 下限是 0（不限輪數），不是 1——寫 1 的話 0 會被夾成 1，
             # 「不限」變成「只跑一輪」
             max_iterations=_cfg_int(cfg.get("qwen_max_iterations"),
@@ -1656,6 +1663,8 @@ class QwenBackend:
             "pending_work": list(outcome.pending_work),
             "durable_progress": outcome.durable_progress,
             "prompt_reference": dict(outcome.prompt_reference),
+            "enforcement_reports": list(outcome.enforcement_reports),
+            "hook_diagnostics": list(outcome.hook_diagnostics),
         }
         if outcome.finish_reason == "length":
             # 走到這裡代表連續寫都沒把話講完——續寫次數是有限的（R-H19），
@@ -1724,7 +1733,9 @@ def _fail(error: str, text: str = "", sid: str | None = None,
           outcome: str | None = None, evidence: list[dict] | None = None,
           pending_work: list[str] | None = None,
           durable_progress: str = "",
-          prompt_reference: dict | None = None) -> dict:
+          prompt_reference: dict | None = None,
+          enforcement_reports: list[dict] | None = None,
+          hook_diagnostics: list[dict] | None = None) -> dict:
     return {"text": text, "session_id": sid, "ok": False,
             "error": error, "activities": activities or [],
             "resume_failed": resume_failed, "images": [], "usage": {},
@@ -1733,7 +1744,9 @@ def _fail(error: str, text: str = "", sid: str | None = None,
             "outcome": outcome or "failed", "evidence": evidence or [],
             "pending_work": pending_work or [],
             "durable_progress": str(durable_progress or ""),
-            "prompt_reference": dict(prompt_reference or {})}
+            "prompt_reference": dict(prompt_reference or {}),
+            "enforcement_reports": list(enforcement_reports or []),
+            "hook_diagnostics": list(hook_diagnostics or [])}
 
 
 BACKEND_CLASSES = {

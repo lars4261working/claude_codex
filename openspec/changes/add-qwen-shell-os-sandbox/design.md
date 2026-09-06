@@ -63,3 +63,12 @@ S1 先做不執行使用者命令的 native policy probes；S2 接 J/T shell/tes
 ## Open Questions
 
 O-S1：最小 Mac runtime roots；O-S2：alias/daemon/fd 真正限制；O-S3：Linux user namespaces。都是對應實作階段的必需 spike／gate，未驗證時不宣稱完成。
+
+### 2026-09-06 原生 gate 結果
+
+O-S2 已重現 direct-workspace 硬連結競態：即使初始 st_nlink=1 且 sandbox
+禁止自身 file-link，同 UID 外部程序仍可換入硬連結，使命令改寫外部 inode。
+因此 Mac fs_read/fs_write 保持 partial，required 不予 admission；未採用
+execution-copy 替代設計。共用 plans、J scratch ownership、T/CLI/HTTP
+拒絕與回退已實作。完整 npm/socket/process gates 與 Linux native release
+維持未完成。詳見 docs/PROCESS_SANDBOX.md 及 docs/benchmarks/process-sandbox-v1。

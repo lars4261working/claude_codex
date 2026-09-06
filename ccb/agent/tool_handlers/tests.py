@@ -182,6 +182,9 @@ def _worker_test_profile(root: Path, scratch: Path) -> str:
 
 
 def _do_run_tests(ctx: ToolContext, args: dict) -> str:
+    from ..process_sandbox import run_sandboxed, validate_arguments
+    if not ctx.worker_mode:
+        validate_arguments(ctx, args)
     ctx.workspace.require(NEED_EXEC, "執行測試")
     command = _arg(args, "command").strip()
     if command:
@@ -224,11 +227,14 @@ def _do_run_tests(ctx: ToolContext, args: dict) -> str:
     started = time.time()
     proc = None
     try:
-        proc = run_process(ProcessRequest(
+        request = ProcessRequest(
             tuple(argv), ctx.workspace.root, env=env,
-            timeout=timeout, producer="tests", output_bytes=16 * 1024),
-            should_stop=ctx.should_stop,
-            after_cleanup=sandbox_tmp.cleanup if sandbox_tmp is not None else None)
+            timeout=timeout, producer="tests", output_bytes=16 * 1024)
+        if ctx.worker_mode:
+            proc = run_process(request, should_stop=ctx.should_stop,
+                               after_cleanup=sandbox_tmp.cleanup if sandbox_tmp is not None else None)
+        else:
+            proc = run_sandboxed(ctx, request, env_updates=env_updates)
     except OSError as exc:
         raise ToolError(f"無法執行測試：{exc}") from exc
     stdout, stderr = proc.stdout, proc.stderr

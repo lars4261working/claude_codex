@@ -49,6 +49,8 @@ def _require_full_access_confirmation(ctx: ToolContext, command: str) -> None:
 
 
 def _do_run_bash(ctx: ToolContext, args: dict) -> str:
+    from ..process_sandbox import run_sandboxed, validate_arguments
+    validate_arguments(ctx, args)
     ws = ctx.workspace
     ws.require(NEED_EXEC, "執行指令")
     command = _require(args, "command")
@@ -61,11 +63,10 @@ def _do_run_bash(ctx: ToolContext, args: dict) -> str:
     env["CCB_AGENT"] = "1"          # 讓被呼叫的腳本能認出自己是被代理跑的
     env.pop("CLAUDECODE", None)
     try:
-        proc = run_process(ProcessRequest(
+        proc = run_sandboxed(ctx, ProcessRequest(
             ("/bin/bash", "-c", command), ws.root, env=env,
             timeout=timeout, producer="shell",
-            output_bytes=limits.BASH_MAX_OUTPUT_CHARS * 4),
-            should_stop=ctx.should_stop)
+            output_bytes=limits.BASH_MAX_OUTPUT_CHARS * 4))
     except OSError as exc:
         raise ToolError(f"無法執行指令：{exc}") from exc
     if not proc.cleanup.released:

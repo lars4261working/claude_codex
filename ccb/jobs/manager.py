@@ -95,7 +95,7 @@ class JobHandle:
 
     def correlate(self, **identifiers: str) -> None:
         allowed = {"trace_id", "turn_id", "call_id", "span_id", "assignment_id",
-                   "registration_id", "source_id"}
+                   "registration_id", "source_id", "policy_digest", "sandbox_backend"}
         if set(identifiers) - allowed:
             raise ValueError("unknown correlation field")
         safe = {}
