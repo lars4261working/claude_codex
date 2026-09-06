@@ -1,6 +1,6 @@
 ## Context
 
-依據 [研究 R5](../../../docs/plans/harness-evolution-20260906/research.md)。現有 evaluation.py 已有 RunEnvironment、RunRecord、veto-aware metrics、prefix replay、ablation、matrix 及 schema snapshot；tests 的假後端和真 HTTP/PTY/DOM 可沿用。此 change 先針對 baseline 交付，其後各功能加入相同格式 fixture。
+依據 [研究 R5](../../../docs/plans/harness-evolution-20260906/research.md)。現有 evaluation.py 已有 RunRecord、matrix environment metadata、veto-aware metrics、prefix replay、ablation、matrix 及 schema snapshot；tests 的假後端和真 HTTP/PTY/DOM 可沿用。此 change 先針對 baseline 交付，其後各功能加入相同格式 fixture。
 
 ## Goals / Non-Goals
 

@@ -87,7 +87,7 @@ deepseek-harness：d347e703908d0406b7a7ef80e3a0e594d86b2215（2026-09-04），�
 
 ## R5：評估要查外部效果，且實驗模式不能混用
 
-觀察：evaluation.py 有 RunRecord、RunEnvironment、first-error replay、ablation、matrix；scripts/evaluate_qwen_control_plane.py 是既有入口。tests 已有真子程序、HTTP/PTY/DOM fixture，但缺少跨情境一致的 manifest／effect oracle／adapter 執行規格。
+觀察：evaluation.py 有 RunRecord、matrix 的 environment metadata、first-error replay、ablation、matrix；scripts/evaluate_qwen_control_plane.py 是既有入口。tests 已有真子程序、HTTP/PTY/DOM fixture，但缺少跨情境一致的 manifest／effect oracle／adapter 執行規格。實作核對時已校正先前誤稱的 RunEnvironment 類別名稱。
 
 對方 [testing policy](https://github.com/deepseek-ai/deepseek-harness/blob/d347e70/docs/testing.md) 要求測真正入口及外部世界：重新讀檔、重跑命令、確認未動的檔案位元一致；只對模型／網路等外部邊界做替身。其 [BENCHMARK.md](https://github.com/deepseek-ai/deepseek-harness/blob/d347e70/BENCHMARK.md) 提供 SDK 起點，不是與 ccb 同模型比較結果。
 

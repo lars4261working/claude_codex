@@ -83,9 +83,13 @@ Qwen 拿到的是**真正的 role 訊息陣列**，由 `conversation.build_messa
   HEAD 是 `825c1b5`，remote `origin` 指向 `git@github.com:lars4261working/claude_codex.git`，
   分支 `main` 與上游一致。倉庫已重建，這條不再是限制。
 
-## 非目標（刻意不做）
+## 能力邊界與非目標
 
-- 不做多代理（本機一次只跑一個 27B 就已經吃滿記憶體）
-- 不做動態工具發現 / 工具嵌入索引（教材實測對這個規模的模型是負收益）
-- 不做 OS 級沙箱（macOS 的 `sandbox-exec` 已 deprecated；改以路徑硬邊界 + 指令黑名單 + 誠實文件）
-- 不讓 Qwen 生圖（那條路走 Codex 的 imagegen）
+目前已有受控 Qwen worker（worker request 上限二，未驗證的外部服務上限一）、
+固定 argv 與 allowlist 的 MCP discovery，以及共用圖片 FIFO 的 Qwen 生圖／改圖。
+Worker 測試使用嚴格 Seatbelt；一般 shell 的 OS 隔離由獨立 OpenSpec 漸進加入。
+
+- 不提供無上限模型／worker 平行執行，不因模型理論 context 放寬本機記憶體界線。
+- 不自動載入任意工作區 Python plugin 或安裝外部工具；工具可被發現不等於獲准執行。
+- 不把檔案限制或指令黑名單當成完整網路／程序樹隔離；能力須按平台原生驗證。
+- 不取代 Claude/Codex 原生 session 與登入機制，不全面重寫為另一個 harness。
