@@ -569,6 +569,11 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                  }},
         durable=True)
     turn_span_id = turn_event.span_id if turn_event is not None else None
+    from ..jobs.manager import current_job, child_job
+    active_job = current_job()
+    if active_job is not None:
+        active_job.correlate(trace_id=result.trace_id, turn_id=result.turn_id,
+                             span_id=turn_span_id)
     trace_append(
         trajectory_mod.EventKind.USER_EVENT,
         source=trajectory_mod.EventSource.USER,
@@ -736,6 +741,8 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                      "message_count": len(result.messages)},
             parent=turn_span_id, durable=True)
         try:
+            if current_job() is not None and started_event is not None:
+                current_job().correlate(span_id=started_event.span_id)
             stream = client.stream(
                 result.messages,
                 tools=schema if (with_tools and schema) else None,
@@ -911,11 +918,13 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             if kind == "status":
                 live_status(f"探索：{payload}")
 
-        outcome = run_agent_loop(
-            client, sub_workspace,
-            [{"role": "system", "content": system},
-             {"role": "user", "content": explore_prompt}],
-            sub_specs, sub_config, sub_emit, is_stopped)
+        with child_job("explore") as exploration:
+            outcome = run_agent_loop(
+                client, sub_workspace,
+                [{"role": "system", "content": system},
+                 {"role": "user", "content": explore_prompt}],
+                sub_specs, sub_config, sub_emit,
+                lambda: is_stopped() or bool(exploration and exploration.cancelled))
         total_in += int(outcome.usage.get("input", 0) or 0)
         total_out += int(outcome.usage.get("output", 0) or 0)
         interrupted = is_stopped() or not outcome.ok
@@ -1386,7 +1395,9 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             else:
                 spec_summary = _summarise(specs, call)
                 note(spec_summary)
-                output, failed = execute(ctx, call.name, call.arguments)
+                output, failed = execute(ctx, call.name, call.arguments, correlation={
+                    "call_id": call.id,
+                    "span_id": tool_started_event.span_id if tool_started_event else None})
                 used_chars += len(output)
                 if config.explore_mode:
                     headline = next((line.strip() for line in output.splitlines()

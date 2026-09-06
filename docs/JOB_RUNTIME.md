@@ -1,9 +1,48 @@
 # Job runtime
 
-The J2 implementation connects turns, shell commands, test commands and the
-existing image FIFO to a common resource completion contract. Qwen request,
-writable worker and MCP session/call adapters remain the next implementation
-stage; a turn record alone does not establish coverage of those resources.
+The runtime connects turns, shell/test commands, the existing image FIFO,
+Qwen HTTP requests and exploration, writable assignments, MCP sessions/calls,
+and the outer Claude/Codex CLI process to a common resource completion contract.
+The Job outcome remains separate from semantic task completion.
+
+## Resource ownership decisions (O-J1 and O-J2)
+
+| Resource | Owner and release boundary |
+|---|---|
+| Turn | Host-issued workspace/runtime/conversation/turn capability; backend and descendant jobs release before assistant persistence |
+| Shell/tests | One process group, bounded stdout/stderr readers and any temporary test environment |
+| Image | Existing FIFO producer plus inference children; final output is delivered once after release |
+| Qwen request | Its HTTP connection/response and model request lease; cancellation closes acquired sockets and waits for the request to return |
+| Exploration | A child execution scope with the existing read-only tool restrictions; sequential requests may reuse the parent's client |
+| Writable assignment | Detached checkout, scoped tool/request children, deadline timer and global concurrency slot |
+| MCP session | A turn-owned service job, separate from each short request lease; successful calls retain the same session |
+| Native CLI | Outer acquired process group and bounded JSONL readers; native session/resume and internal policy stay with the CLI |
+
+Owners are passed through trusted host objects and execution context, including
+assignment executor threads. Tool arguments, HTTP bodies and old sidecars never
+issue an owner capability. Correlation fields link existing trace, turn, span,
+call and assignment identifiers. Unexpected identifier shapes are hashed instead
+of becoming arbitrary diagnostic text. No new trajectory EventKind is added.
+
+A worker join deadline never triggers worktree deletion while its body is still
+active. The assignment waits for its owned children and timer, collects its
+canonical patch, then releases only its own checkout. Cleanup failure retains
+the global slot and vetoes delivery of a mergeable bundle. Retrying cleanup does
+not rerun the worker or issue a new merge token. The existing two-worker hard
+ceiling and conservative external-server cap of one remain in force.
+
+MCP calls settle their own request lease without waiting for the session to exit.
+The session is closed at turn disposal or after protocol failure. Unconfirmed
+session cleanup blocks a replacement for that server; repeated close cannot
+turn unknown release into success. Protocol queues, messages and both output
+captures are bounded, and writes have cancellation/deadline checks.
+
+The existing MLX server manager retains ownership of the loaded shared service;
+request cancellation does not unload it. Process-local endpoint leases also
+prevent weight unload, manual service shutdown and configuration-driven restart
+while ccb requests are active. These leases cannot observe requests from other
+processes or applications. A released HTTP request does not prove that an
+external server has reclaimed its internal GPU allocations.
 
 ## Start and inspect
 
@@ -97,7 +136,7 @@ load the new sidecar as conversation data.
 ## Verification
 
 ```sh
-python3 -B -m unittest tests.test_job_processes tests.test_job_runtime tests.test_job_adapters
+python3 -B -m unittest tests.test_job_processes tests.test_job_runtime tests.test_job_adapters tests.test_job_services
 python3 -B scripts/evaluate_qwen_control_plane.py entrypoints --job-mode enforce --output /tmp/new-job-report.json
 ```
 

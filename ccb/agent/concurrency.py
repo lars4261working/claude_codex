@@ -59,23 +59,29 @@ class _CleanupOnce:
         self._lock = threading.Lock()
         self._ran = False
 
-    def run(self) -> None:
-        with self._lock:
+    def run(self) -> bool:
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
             if self._ran:
-                return
-            self._ran = True
-            callback = self._callback
-        if callback is not None:
+                return True
             try:
-                callback()
-            except Exception:  # noqa: BLE001 -- cleanup must not break /stop
-                pass
+                if self._callback is not None:
+                    self._callback()
+            except Exception:
+                return False  # Retain the lease; an explicit retry may release it.
+            self._ran = True
+            return True
+        finally:
+            self._lock.release()
 
 
 @dataclass
 class _ClientRecord:
     client: object
     role: str
+    closing: bool = False
+    closed: bool = False
 
 
 @dataclass
@@ -83,6 +89,8 @@ class _WorkerRecord:
     thread: threading.Thread
     cleanup: _CleanupOnce
     worker_id: str
+    owns_thread: bool = False
+    finished: bool = False
 
 
 @dataclass(frozen=True)
@@ -126,6 +134,7 @@ class ClientRegistry:
         miss cancellation, so a new turn is admitted only when both registries are
         empty.
         """
+        self._reap()
         with self._lock:
             if self._turn_active or self._clients or self._workers:
                 return False
@@ -154,36 +163,78 @@ class ClientRegistry:
         with self._lock:
             self._join_timeout = timeout
 
-    @staticmethod
-    def _close(client: object) -> None:
+    def _close_token(self, token: str) -> None:
+        with self._lock:
+            record = self._clients.get(token)
+            if record is None or record.closing or record.closed:
+                return
+            record.closing = True
+        succeeded = False
         try:
-            close = getattr(client, "close", None)
+            close = getattr(record.client, "close", None)
             if callable(close):
                 close()
-        except Exception:  # noqa: BLE001 -- one broken client must not hide others
-            pass
+            succeeded = True
+        except Exception:
+            pass  # A failed close remains owned and visible for retry.
+        finally:
+            with self._lock:
+                record.closing = False
+                record.closed = succeeded
+        self._reap()
+
+    def _reap(self) -> None:
+        with self._lock:
+            clients, workers = list(self._clients.items()), list(self._workers.items())
+        closed, finished = [], []
+        for token, record in clients:
+            if not record.closed or record.closing:
+                continue
+            probe = getattr(record.client, "cleanup_report", None)
+            try:
+                if not callable(probe) or probe().released:
+                    closed.append((token, record))
+            except Exception:
+                pass
+        for key, record in workers:
+            if (record.finished and record.cleanup._ran
+                    and (not record.owns_thread or not record.thread.is_alive())):
+                finished.append((key, record))
+        with self._lock:
+            for token, record in closed:
+                if self._clients.get(token) is record:
+                    self._clients.pop(token)
+            for key, record in finished:
+                if self._workers.get(key) is record:
+                    self._workers.pop(key)
+
+    def cleanup_report(self):
+        from ..jobs.records import CleanupReport
+        self._reap()
+        with self._lock:
+            return CleanupReport(
+                "qwen-registry", handles_released=not self._clients,
+                threads_quiescent=not self._workers and not self._turn_active,
+                worktree_released=all(r.cleanup._ran for r in self._workers.values()),
+                acquired=True)
 
     def register_client(self, client: object, *, role: str = "worker") -> str | None:
-        """Register before the first request; reject-and-close after stop.
-
-        ``None`` means the stop boundary already won the race.  Callers MUST
-        issue no request unless a token was returned.
-        """
+        """Register before requests, retaining even rejected clients until close."""
         token = uuid.uuid4().hex
         with self._lock:
             rejected = self._stop_event.is_set()
-            if not rejected:
-                self._clients[token] = _ClientRecord(client=client, role=str(role))
+            self._clients[token] = _ClientRecord(client=client, role=str(role))
         if rejected:
-            self._close(client)
+            self._close_token(token)
             return None
         return token
 
     def unregister_client(self, token: str, *, close: bool = True) -> None:
-        with self._lock:
-            record = self._clients.pop(token, None)
-        if close and record is not None:
-            self._close(record.client)
+        if close:
+            self._close_token(token)
+        else:
+            with self._lock:
+                self._clients.pop(token, None)
 
     @contextmanager
     def client(self, client: object, *, role: str = "worker") -> Iterator[object]:
@@ -212,7 +263,7 @@ class ClientRegistry:
                 rejected = False
                 self._workers[key] = _WorkerRecord(
                     thread=thread, cleanup=cleanup_once,
-                    worker_id=str(worker_id or thread.name))
+                    worker_id=str(worker_id or thread.name), owns_thread=True)
                 try:
                     thread.start()
                 except Exception:
@@ -250,27 +301,25 @@ class ClientRegistry:
     def finish_worker(self, thread: threading.Thread | None = None) -> None:
         thread = thread or threading.current_thread()
         with self._lock:
-            record = self._workers.pop(id(thread), None)
+            record = self._workers.get(id(thread))
+            if record is not None:
+                record.finished = True
         if record is not None:
             record.cleanup.run()
+        self._reap()
 
     def stop(self, *, join_timeout: float | None = None) -> StopReport:
-        """Set the shared signal, close all clients, bounded-join, then clean."""
+        """Cancel and join; never reclaim a worktree still used by a worker."""
         with self._lock:
             self._stop_event.set()
-            clients = list(self._clients.values())
-            # Stop owns these records now.  Clearing makes repeated /stop calls
-            # idempotent while unregister_client() remains a harmless no-op.
-            self._clients.clear()
+            clients = list(self._clients)
             workers = list(self._workers.values())
             if clients or workers:
                 self._rearm_allowed = True
             timeout = (self._join_timeout if join_timeout is None
                        else clamp_join_timeout(join_timeout))
-
-        for record in clients:
-            self._close(record.client)
-
+        for token in clients:
+            self._close_token(token)
         deadline = time.monotonic() + timeout
         for record in workers:
             thread = record.thread
@@ -281,25 +330,19 @@ class ClientRegistry:
                 break
             try:
                 thread.join(remaining)
-            except RuntimeError:  # defensive: externally constructed unstarted thread
+            except RuntimeError:
                 pass
-
         for record in workers:
-            record.cleanup.run()
-
-        alive = sum(1 for record in workers if record.thread.is_alive())
-        if alive != len(workers):
-            with self._lock:
-                for record in workers:
-                    key = id(record.thread)
-                    if (not record.thread.is_alive()
-                            and self._workers.get(key) is record):
-                        self._workers.pop(key, None)
-        return StopReport(
-            clients_closed=len(clients), workers_seen=len(workers),
-            workers_alive=alive)
+            if not record.thread.is_alive():
+                record.finished = True
+            if record.finished:
+                record.cleanup.run()
+        self._reap()
+        return StopReport(clients_closed=len(clients), workers_seen=len(workers),
+                          workers_alive=sum(r.thread.is_alive() for r in workers))
 
     def snapshot(self) -> dict:
+        self._reap()
         with self._lock:
             roles: dict[str, int] = {}
             for record in self._clients.values():

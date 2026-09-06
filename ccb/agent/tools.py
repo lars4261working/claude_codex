@@ -2465,7 +2465,7 @@ def _versioned_read_paths(ctx: ToolContext, name: str, args: dict) -> list[Path]
     return [ctx.workspace.resolve(raw)]
 
 
-def execute(ctx: ToolContext, name: str, args: dict) -> tuple[str, bool]:
+def execute(ctx: ToolContext, name: str, args: dict, *, correlation=None) -> tuple[str, bool]:
     """執行一個工具。回傳 (給模型看的結果文字, 是否失敗)。
 
     **工具失敗不中斷會話**——錯誤訊息原樣回給模型，讓它自己修正後重試
@@ -2502,7 +2502,11 @@ def execute(ctx: ToolContext, name: str, args: dict) -> tuple[str, bool]:
         # Record absence as well as content/type.  Keeping the pre-read value on
         # handler failure lets a later create detect absent-then-created races.
         observed = ctx.observe_read(_versioned_read_paths(ctx, name, args))
-        output = limits.clip(spec.handler(ctx, args), ctx.result_max_chars)
+        from ..jobs.manager import child_job
+        with child_job("tool") as job:
+            if job is not None and correlation:
+                job.correlate(**correlation)
+            output = limits.clip(spec.handler(ctx, args), ctx.result_max_chars)
         ctx.confirm_read(observed)
         details = ctx.take_event_details()
         event_ok = not bool(details.get("timed_out"))

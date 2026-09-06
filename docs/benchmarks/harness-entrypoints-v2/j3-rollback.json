@@ -1,0 +1,27 @@
+{
+  "baseline_commit": "36871664388b3f57bbbe067ef42a4cbf0ddbed23",
+  "baseline_frontend_exited": true,
+  "baseline_reads_current_conversation_and_images": true,
+  "enforce_entrypoint_checks": {
+    "accepted": true,
+    "cleanup": true,
+    "completion": true,
+    "dispatch": true,
+    "effort": true,
+    "files": true,
+    "job_completion": true,
+    "job_owner": true,
+    "model_contacted": true,
+    "persistence": true,
+    "protocol": true,
+    "sse": true,
+    "tool_wire": true
+  },
+  "job_receipt_hashes": [
+    "89c69c005eb8dec3ce0aef183a00aa0cbffff510789635afcc3268c32172019a"
+  ],
+  "kind": "job-rollback-drill",
+  "live_model_trials": 0,
+  "old_reader_leaves_job_sidecars_unchanged": true,
+  "schema_version": 1
+}

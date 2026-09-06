@@ -29,6 +29,7 @@ import atexit
 import hashlib
 import http.client
 import json
+import queue
 import os
 import re
 import signal
@@ -126,96 +127,118 @@ class _CLIBackend:
     def __init__(self):
         self.proc: subprocess.Popen | None = None
         self._stopped = False
-        self._lock = threading.Lock()   # proc 建立與 stop() 的競態保護
-        self._kill_timer: threading.Timer | None = None
+        self._lock = threading.Lock()
+        self._scopes = []
 
     def stop(self) -> None:
-        """使用者按「停止」：終止整個行程群組（含 CLI 可能派生的子孫行程）。
-
-        先 SIGTERM，逾時未退再 SIGKILL；run() 會以「已停止」收尾。
-        """
         with self._lock:
             self._stopped = True
-            proc = self.proc
-        if proc and proc.poll() is None:
-            self._terminate(proc)
-
-    def _terminate(self, proc: subprocess.Popen) -> None:
-        """SIGTERM，逾時未退再升級 SIGKILL（行程正常退出時於 _run_cli 收尾取消）。"""
-        self._signal_group(proc, signal.SIGTERM)
-        self._kill_timer = threading.Timer(
-            _KILL_GRACE_SEC, self._signal_group, args=(proc, signal.SIGKILL))
-        self._kill_timer.daemon = True
-        self._kill_timer.start()
+            scopes = tuple(self._scopes)
+        for scope in scopes:
+            scope.cancel()
 
     @staticmethod
     def _signal_group(proc: subprocess.Popen, sig: int) -> None:
-        """對行程群組送訊號；群組不存在則退回單一行程。"""
+        """Compatibility hook for the separately owned MLX service manager.
+
+        Both owners spawn a new session, so the acquired group is the root PID.
+        Never look up a different group after the root has already exited.
+        """
+        if getattr(proc, "_ccb_group_gone", False) is True:
+            return
         try:
-            os.killpg(os.getpgid(proc.pid), sig)
-        except (ProcessLookupError, PermissionError):
-            pass
-        except OSError:
-            try:
+            if os.name == "posix":
+                os.killpg(proc.pid, sig)
+            elif proc.poll() is None:
                 proc.send_signal(sig)
-            except OSError:
-                pass
+        except ProcessLookupError:
+            proc._ccb_group_gone = True
+        except OSError:
+            pass
+
+    def cleanup_report(self):
+        from ..jobs.records import CleanupReport
+        with self._lock:
+            reports = [scope.cleanup_report() for scope in self._scopes]
+        return CleanupReport(
+            "native-cli", scope="process-group",
+            handles_released=all(r.handles_released for r in reports),
+            pipes_drained=all(r.pipes_drained for r in reports),
+            threads_quiescent=all(r.threads_quiescent for r in reports),
+            acquired=any(r.acquired for r in reports),
+            gaps=("native-harness-internal-resources-not-observable",
+                  "setsid-or-daemon-escape-not-contained"))
 
     def _run_cli(self, cmd: list[str], cwd, parse_line, on_event) -> tuple[int, str]:
-        """執行 CLI，逐行交給 parse_line；回傳 (returncode, stderr尾段)。
+        """Preserve native JSONL semantics, with bounded buffers and owned cleanup."""
+        from ..jobs.manager import child_job, ResourceLease
+        from ..jobs.processes import ProcessRequest, ProcessScope
+        scope = ProcessScope(ProcessRequest(tuple(cmd), Path(cwd), producer="native-cli",
+                                            output_bytes=16384))
+        incoming = queue.Queue(maxsize=256)
+        overflow = threading.Event()
+        pending = bytearray()
 
-        啟動失敗（執行檔/cwd 不存在等）丟 BackendError，由 run() 轉成失敗 dict。
-        """
-        try:
-            proc = subprocess.Popen(
-                cmd, cwd=cwd, text=True, encoding="utf-8", errors="replace",
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,   # 自成行程群組，stop() 才能連子孫一起收
-            )
-        except (FileNotFoundError, NotADirectoryError, PermissionError, OSError) as exc:
-            raise BackendError(f"無法啟動：{exc}") from exc
-
-        with self._lock:
-            self.proc = proc
-            stopped_early = self._stopped   # stop() 可能早於 Popen 就被呼叫
-        if stopped_early:
-            self._terminate(proc)   # 早停也要有 SIGKILL 升級，否則忽略 SIGTERM 的行程會卡死
-
-        stderr_buf: list[str] = []
-        reader = threading.Thread(  # stderr 另開執行緒讀，避免管線塞住死鎖
-            target=lambda: stderr_buf.extend(proc.stderr.read().splitlines()),
-            daemon=True)
-        reader.start()
-
-        try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
+        def receive(label, chunk):
+            if label == "stdout":
                 try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(record, dict):
-                    continue   # 合法 JSON 但非物件（如 123、"x"、[..]）：略過不當機
+                    incoming.put_nowait(chunk)
+                except queue.Full:
+                    overflow.set()
+                    scope.cancel()
+
+        def parse_pending(*, final=False):
+            while b"\n" in pending or (final and pending):
+                line, separator, rest = pending.partition(b"\n")
+                pending[:] = rest if separator else b""
                 try:
-                    parse_line(record, on_event)
+                    record = json.loads(line.decode("utf-8", "replace"))
+                    if isinstance(record, dict):
+                        parse_line(record, on_event)
                 except Exception:
-                    # 解析/推送單行失敗不該讓整個串流崩潰、遺留子行程
-                    pass
-            code = proc.wait()
-        finally:
-            if self._kill_timer:
-                self._kill_timer.cancel()
-            for stream in (proc.stdout, proc.stderr):
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-        reader.join(timeout=5)
-        return code, "\n".join(stderr_buf[-8:])
+                    pass  # An observer cannot bypass process cleanup.
+            if len(pending) > 4 * 1024 * 1024:
+                overflow.set()
+                pending.clear()
+                scope.cancel()
+
+        with child_job("native-cli") as job:
+            if job is not None:
+                job.attach(ResourceLease("native-cli", scope.cleanup_report, scope.cancel))
+            with self._lock:
+                self._scopes.append(scope)
+                if self._stopped:
+                    scope.cancel()
+            try:
+                if scope.cancel_event.is_set() or (job and job.cancelled):
+                    self._stopped = True
+                    return -15, "已由使用者停止"
+                proc = scope.start_interactive(on_chunk=receive)
+                proc.stdin.close()  # Native CLIs receive the same immediate EOF.
+                self.proc = proc
+                while not scope.cancel_event.is_set():
+                    try:
+                        pending.extend(incoming.get(timeout=.02))
+                        parse_pending()
+                    except queue.Empty:
+                        if proc.poll() is not None:
+                            break
+                if scope.cancel_event.is_set() and not overflow.is_set():
+                    self._stopped = True
+            except OSError as exc:
+                raise BackendError(f"無法啟動：{exc}") from exc
+            finally:
+                scope.close_interactive()
+            while not incoming.empty():
+                pending.extend(incoming.get_nowait())
+                parse_pending()
+            parse_pending(final=True)
+            if overflow.is_set():
+                raise BackendError("CLI JSONL 輸出超過有界接收上限")
+            if not scope.cleanup_report().released:
+                raise BackendError("CLI 行程已返回，但資源清理尚未確認")
+            tail = scope._captures["stderr"].snapshot()["text"].splitlines()[-8:]
+            return proc.returncode, "\n".join(tail)
 
 
 class ClaudeBackend(_CLIBackend):
@@ -481,15 +504,21 @@ def release_qwen_weights(cfg: dict) -> bool:
     """
     if _server_flavor(cfg) != "mlx_vlm":
         return False
+    from ..jobs.services import idle_service
     try:
         host, port, prefix = _qwen_endpoint(str(cfg.get("qwen_base_url") or ""))
-        conn = http.client.HTTPConnection(host, port, timeout=30)
-        conn.request("POST", f"{prefix}/unload", body=b"",
-                     headers={"Content-Length": "0"})
-        response = conn.getresponse()
-        body = response.read(512)
-        conn.close()
-        return response.status == 200 and b'"success"' in body
+        with idle_service((host, port, prefix)) as allowed:
+            if not allowed:
+                return False
+            conn = http.client.HTTPConnection(host, port, timeout=30)
+            try:
+                conn.request("POST", f"{prefix}/unload", body=b"",
+                             headers={"Content-Length": "0"})
+                response = conn.getresponse()
+                body = response.read(512)
+                return response.status == 200 and b'"success"' in body
+            finally:
+                conn.close()
     except (BackendError, OSError, http.client.HTTPException, TimeoutError):
         return False
 
@@ -881,6 +910,13 @@ class _QwenServerManager:
         self._log_file = None
 
     def _shutdown_locked(self) -> None:
+        from ..jobs.services import idle_service
+        with idle_service() as allowed:
+            if not allowed:
+                raise BackendError("模型仍有執行中的請求，不能關閉或切換服務")
+            self._shutdown_owned_locked()
+
+    def _shutdown_owned_locked(self) -> None:
         proc = self.proc
         if proc and self._owned and proc.poll() is None:
             _CLIBackend._signal_group(proc, signal.SIGTERM)
@@ -918,6 +954,8 @@ class _QwenServerManager:
         try:
             with self._lock:
                 self._shutdown_locked()
+        except BackendError:
+            return False
         except Exception:                        # noqa: BLE001
             proc = self.proc
             if proc and self._owned and proc.poll() is None:
@@ -968,9 +1006,13 @@ def unload_qwen() -> dict:
     要跑別的 MLX 工作（例如 Qwen-Image 生圖要 39 GB）時，
     以前只能整個關掉 ccb——現在可以只卸模型、保留對話。
     """
-    before = _QWEN_MANAGER.status()
-    _QWEN_MANAGER.shutdown()
-    return before
+    from ..jobs.services import idle_service
+    with idle_service() as allowed:
+        before = _QWEN_MANAGER.status()
+        if not allowed:
+            return {**before, "unload_blocked": True}
+        _QWEN_MANAGER.shutdown()
+        return before
 atexit.register(_QWEN_MANAGER.shutdown)
 
 
@@ -1001,6 +1043,9 @@ class QwenBackend:
     def stop(self) -> None:
         """中斷 parent/worker 串流並清理 worker；保留已載入模型服務。"""
         self._clients.stop()
+
+    def cleanup_report(self):
+        return self._clients.cleanup_report()
 
     def run(self, prompt: str, model: str | None, session_id: str | None,
             cwd, options: dict, on_event) -> dict:

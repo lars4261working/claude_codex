@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import http.client
+import functools
 import json
 import re
 import threading
@@ -257,6 +258,32 @@ def _normalise_native_call(raw: dict) -> ToolCall | None:
 
 # ------------------------------------------------------------ 客戶端
 
+def _tracked_request(method):
+    @functools.wraps(method)
+    def wrapped(self, *args, **kwargs):
+        from ..jobs.adapters.requests import RequestScope
+        from ..jobs.manager import ResourceLease, child_job
+        with child_job("qwen-request") as job:
+            scope = RequestScope()
+            with self._lock:
+                if self._closed:
+                    raise ClientError("已由使用者停止")
+                if self._scope is not None and not self._scope.cleanup_report().released:
+                    raise ClientError("上一個模型請求仍在執行或清理中")
+                self._scope = scope
+            try:
+                if job is not None:
+                    job.attach(ResourceLease("qwen-request", scope.cleanup_report, scope.cancel))
+                scope.acquire((self.host, self.port, self.prefix),
+                              lambda: self.closed or bool(job and job.cancelled))
+                return method(self, *args, **kwargs)
+            finally:
+                scope.finish()
+                with self._lock:
+                    self._response = self._connection = None
+    return wrapped
+
+
 class MlxClient:
     """對 MLX 的 OpenAI 相容 server 做串流呼叫。執行緒安全的 close()。"""
 
@@ -276,24 +303,29 @@ class MlxClient:
         self._connection = None
         self._response = None
         self._closed = False
+        self._scope = None
 
     def close(self) -> None:
-        """中斷進行中的串流；已載入的模型服務保持不動（下一回合秒回）。"""
+        """Cancel this client's request without unloading the shared service."""
         with self._lock:
             self._closed = True
-            targets = (self._response, self._connection)
-        for obj in targets:
-            try:
-                if obj:
-                    obj.close()
-            except OSError:
-                pass
+            scope = self._scope
+        if scope is not None:
+            scope.cancel()
+
+    def cleanup_report(self):
+        from ..jobs.records import CleanupReport
+        with self._lock:
+            scope = self._scope
+        return scope.cleanup_report() if scope else CleanupReport("qwen-request")
 
     @property
     def closed(self) -> bool:
         with self._lock:
-            return self._closed
+            return self._closed or bool(self._scope and self._scope.active
+                                        and self._scope.cancelled.is_set())
 
+    @_tracked_request
     def stream(self, messages: list[dict], *, tools: list[dict] | None = None,
                sampling: dict | None = None, on_delta=None,
                on_reasoning=None) -> StreamResult:
@@ -326,6 +358,7 @@ class MlxClient:
             if self._closed:
                 raise ClientError("已由使用者停止")
             self._connection = connection
+            self._scope.add(connection)
 
         chunks: list[str] = []
         reasoning: list[str] = []
@@ -362,6 +395,7 @@ class MlxClient:
             response = connection.getresponse()
             with self._lock:
                 self._response = response
+                self._scope.add(response)
             if response.status != 200:
                 detail = response.read(8192).decode("utf-8", errors="replace")
                 raise ClientError(f"HTTP {response.status}：{detail[:500]}")
@@ -411,14 +445,6 @@ class MlxClient:
             if self.closed:
                 raise ClientError("已由使用者停止") from exc
             raise ClientError(f"串流中斷：{exc}") from exc
-        finally:
-            try:
-                connection.close()
-            except OSError:
-                pass
-            with self._lock:
-                self._response = None
-                self._connection = None
 
         text = "".join(chunks)
         result.reasoning = "".join(reasoning)
@@ -439,6 +465,7 @@ class MlxClient:
         result.dropped_tool_calls = (result.finish_reason == "tool_calls")
         return result
 
+    @_tracked_request
     def count_input_tokens(self, messages: list[dict], *,
                            tools: list[dict] | None = None,
                            sampling: dict | None = None) -> int:
@@ -465,6 +492,7 @@ class MlxClient:
             if self._closed:
                 raise ClientError("已由使用者停止")
             self._connection = connection
+            self._scope.add(connection)
         try:
             connection.request(
                 "POST", f"{self.prefix}/v1/responses/input_tokens", body=body,
@@ -473,6 +501,7 @@ class MlxClient:
             response = connection.getresponse()
             with self._lock:
                 self._response = response
+                self._scope.add(response)
             raw = response.read(1_048_577)
             if response.status != 200:
                 detail = raw.decode("utf-8", errors="replace")
@@ -491,11 +520,3 @@ class MlxClient:
             if self.closed:
                 raise ClientError("已由使用者停止") from exc
             raise ClientError(f"input token 預檢失敗：{exc}") from exc
-        finally:
-            try:
-                connection.close()
-            except OSError:
-                pass
-            with self._lock:
-                self._response = None
-                self._connection = None

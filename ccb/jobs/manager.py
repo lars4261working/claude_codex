@@ -78,7 +78,7 @@ class JobHandle:
             if self.cancelled:
                 callbacks.append(self.manager._cancel_thread(self._job, [lease.cancel]))
         for callback in callbacks:
-            callback.start()
+            self.manager._start_callback(callback)
 
     def progress(self, step: int | None, total: int | None = None) -> None:
         for number in (step, total):
@@ -92,6 +92,28 @@ class JobHandle:
             if step is not None and (record.progress[0] is None or step > record.progress[0]):
                 updates["last_progress_at"] = time.time()
             self.manager._change(self._job, **updates)
+
+    def correlate(self, **identifiers: str) -> None:
+        allowed = {"trace_id", "turn_id", "call_id", "span_id", "assignment_id"}
+        if set(identifiers) - allowed:
+            raise ValueError("unknown correlation field")
+        safe = {}
+        for key, value in identifiers.items():
+            if value is None:
+                continue
+            text = str(value)
+            safe[key] = (text if 0 < len(text) <= 128 and all(
+                c.isascii() and (c.isalnum() or c in "_.:-") for c in text)
+                else "sha256:" + hashlib.sha256(text.encode()).hexdigest())
+        with self.manager._lock:
+            if self._job.record.state not in TERMINAL:
+                combined = {**dict(self._job.record.correlation), **safe}
+                self.manager._change(self._job, correlation=tuple(sorted(combined.items())))
+
+    def children_ready(self) -> bool:
+        with self.manager._lock:
+            return all(child.done.is_set() for child in self.manager._jobs.values()
+                       if child.record.parent_id == self.id)
 
     def finish(self, value=None, *, error: BaseException | None = None) -> None:
         with self.manager._lock:
@@ -107,13 +129,14 @@ class JobHandle:
     def wait(self, timeout: float | None = None) -> JobRecord | None:
         return self.manager.wait(self.owner, self.id, timeout)
 
-    def resources_ready(self) -> bool:
+    def resources_ready(self, *, exclude=(), include_callbacks=True) -> bool:
         with self.manager._lock:
-            leases = tuple(self._job.leases)
+            leases = tuple(lease for lease in self._job.leases if lease.name not in exclude)
             children = [c for c in self.manager._jobs.values()
                         if c.record.parent_id == self.id]
-            callbacks_done = (self._job.cancel_pending == 0 and all(
-                not t.is_alive() for t in self._job.cancel_threads))
+            callbacks_done = (not include_callbacks or (
+                self._job.cancel_pending == 0 and all(
+                    not t.is_alive() for t in self._job.cancel_threads)))
         try:
             return (callbacks_done and all(c.done.is_set() for c in children)
                     and all(lease.report().released for lease in leases))
@@ -254,7 +277,9 @@ class JobManager:
             identifier = job_id or "job-" + uuid.uuid4().hex[:16]
             if identifier in self._jobs:
                 raise JobError("job id already exists")
+            correlation = self._jobs[parent_id].record.correlation if parent_id else ()
             job = _Job(JobRecord(identifier, owner, kind, parent_id=parent_id,
+                                 correlation=correlation,
                                  lane=lane, submitted_at=time.time()), runner=runner)
             self._jobs[identifier] = job
             receipt = self._change(job)
@@ -335,6 +360,21 @@ class JobManager:
         job.cancel_threads.append(thread)
         return thread
 
+    def _start_callback(self, thread) -> None:
+        try:
+            thread.start()
+        except RuntimeError:
+            # Admission of cancellation stays acknowledged. A callback which
+            # never started must not permanently consume the retry slot.
+            with self._lock:
+                for job in self._jobs.values():
+                    if thread in job.cancel_threads:
+                        job.cancel_threads.remove(thread)
+                        job.cancel_pending -= 1
+                        self._change(job, cause="cancel_callback_start_failed")
+                        break
+            self._wake.set()
+
     def cancel(self, owner: JobOwner, job_id: str, *, descendants=True) -> bool:
         self._authorize(owner)
         callbacks = []
@@ -366,7 +406,7 @@ class JobManager:
                 if job.leases:
                     callbacks.append(self._cancel_thread(job, [r.cancel for r in job.leases]))
         for callback in callbacks:
-            callback.start()
+            self._start_callback(callback)
         return True
 
     def subscribe(self, owner: JobOwner, cursor: dict | None = None) -> dict:
@@ -412,7 +452,7 @@ class JobManager:
             if callbacks:
                 self._change(target, cause="cleanup_retry_requested")
         for callback in callbacks:
-            callback.start()
+            self._start_callback(callback)
         return bool(callbacks)
 
     def _run(self, job: _Job):

@@ -135,6 +135,13 @@ TUI 切換流的交接單位是「整個 session」；統一對話介面把交�
 
 關鍵設計：
 
+- **共用工作與資源完成契約**（`ccb/jobs/`）：使用 `--job-runtime enforce`
+  啟動時，回合、shell/tests、圖片、Qwen request/explore、worker、MCP 和外層
+  native CLI 具有 host-issued owner 與父子工作關聯。停止先回 ACK；資源未釋放
+  時仍顯示 stopping/cleanup_failed，不保存已完成的 assistant 或提早放回容量。
+  `/jobs`、`/job`、`/cancel` 與 Web 的版本化控制入口指向同一工作。
+  模式在前端啟動時固定，預設仍為 legacy；操作、限制與回退見
+  [Job runtime](JOB_RUNTIME.md)。
 - **雙層記憶**：Claude/Codex 有自己的原生 session，介面只補
   「seen 水位線之後」的缺口。Qwen HTTP 本身 stateless，每回合重帶近期
   完整對話，並用 `qwen_history_chars` 保守限制 prompt 大小。

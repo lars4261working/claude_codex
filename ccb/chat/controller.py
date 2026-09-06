@@ -787,7 +787,10 @@ class TuiController:
             if cfg.get("image_unload_qwen", True):
                 from .backends import qwen_status, unload_qwen
                 if qwen_status()["running"]:
-                    freed = unload_qwen()["rss"] / 1024 ** 3
+                    unloaded = unload_qwen()
+                    if unloaded.get("unload_blocked"):
+                        raise RuntimeError("模型仍有執行中的請求，請在請求結束後生圖")
+                    freed = unloaded["rss"] / 1024 ** 3
                     say(f"已卸載本機 LLM，釋放約 {freed:.1f} GB")
             return imagegen.generate(
                 cfg, prompt, on_activity=say, on_progress=progress,
@@ -885,7 +888,10 @@ class TuiController:
             if cfg.get("image_unload_qwen", True):
                 from .backends import qwen_status, unload_qwen
                 if qwen_status()["running"]:
-                    freed = unload_qwen()["rss"] / 1024 ** 3
+                    unloaded = unload_qwen()
+                    if unloaded.get("unload_blocked"):
+                        raise RuntimeError("模型仍有執行中的請求，請在請求結束後生圖")
+                    freed = unloaded["rss"] / 1024 ** 3
                     say(f"已卸載本機 LLM，釋放約 {freed:.1f} GB")
             return imagegen.fill(
                 cfg, prompt, source, mask, on_activity=say,
@@ -1139,6 +1145,9 @@ class TuiController:
         """卸載本機模型，把記憶體還給別的 MLX 工作（例如生圖）。"""
         from .backends import unload_qwen
         before = unload_qwen()
+        if before.get("unload_blocked"):
+            self.notify("模型仍有執行中的請求，請在請求結束後卸載")
+            return
         if not before["running"]:
             self.notify("本機模型目前沒有載入（下次用 Qwen 時才會啟動）")
             return

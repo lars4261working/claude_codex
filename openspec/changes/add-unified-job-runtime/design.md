@@ -90,5 +90,10 @@ J1 observer/process primitives → J2 image/shell/tests → J3 worker/MCP → J4
 
 ## Open Questions
 
-O-J1/J2 的 service lease 與 owner 穿透需以真入口 fixtures 驗證。
+O-J1/J2 已選定 host capability + execution context 傳遞；worker executor 顯式啟用
+assignment scope，MCP session 由 turn 持有、call 僅租用請求。MLX 保留既有共享
+server manager，Job 只釋放本次 HTTP request 的資源與 process-local service lease。
+其他 process/application 的 server request 不在此租約可觀測範圍；不得把 socket
+關閉說成遠端 GPU 已回收。完整持有者表及原生限制見 [Job runtime](../../../docs/JOB_RUNTIME.md)，
+Job services failure-injection、HTTP/SSE 真入口及 baseline rollback receipts 佐證。
 作業系統如何處理逃離 PGID 的後代由 S1 spike 決定；J 先提供誠實的受管範圍報告。

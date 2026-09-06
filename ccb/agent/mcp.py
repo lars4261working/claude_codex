@@ -16,10 +16,10 @@ import json
 import math
 import os
 import re
-import selectors
+import queue
 import shutil
-import signal
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -240,35 +240,42 @@ class MCPSession:
     """One strict JSON-lines stdio connection to a configured MCP server."""
 
     def __init__(self, config: MCPServerConfig, *,
-                 should_stop: Callable[[], bool] | None = None):
+                 should_stop: Callable[[], bool] | None = None, parent_job=None):
+        from ..jobs.manager import current_job
+        from ..jobs.processes import ProcessRequest, ProcessScope
         self.config = config
         self.should_stop = should_stop or (lambda: False)
         self.proc: subprocess.Popen | None = None
-        self.selector: selectors.BaseSelector | None = None
+        self._parent = parent_job or current_job()
+        self._job = None
+        self._scope = ProcessScope(ProcessRequest(
+            tuple(config.command), config.cwd, env=_minimal_environment(config.env),
+            producer="mcp-session", timeout=config.timeout, output_bytes=4096))
+        self._incoming = queue.Queue(maxsize=128)
+        self._overflow = threading.Event()
+        self._closed = threading.Event()
+        self._request_lock = threading.Lock()
+        self._call = None
         self.buffer = bytearray()
         self.next_id = 1
         self.protocol_version = ""
 
     def start(self, timeout: float) -> None:
-        if self.should_stop():
+        from ..jobs.manager import ResourceLease
+        if self.should_stop() or self._closed.is_set():
             raise MCPError("已由使用者停止")
         if self.proc is not None:
             return
+        if self._parent is not None and self._parent.manager.mode != "legacy":
+            self._job = self._parent.manager.begin(
+                self._parent.owner, "mcp-session", parent_id=self._parent.id)
+            self._job.attach(ResourceLease(
+                "mcp-session", self._scope.cleanup_report, self.close))
         try:
-            proc = subprocess.Popen(
-                list(self.config.command), cwd=self.config.cwd,
-                env=_minimal_environment(self.config.env),
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, bufsize=0, start_new_session=True)
-        except (OSError, ValueError) as exc:
-            raise MCPError(f"無法啟動 MCP server：{exc}") from exc
-        self.proc = proc
-        assert proc.stdout is not None
-        try:
-            os.set_blocking(proc.stdout.fileno(), False)
-            selector = selectors.DefaultSelector()
-            selector.register(proc.stdout, selectors.EVENT_READ)
-            self.selector = selector
+            if self.should_stop() or (self._job and self._job.cancelled):
+                raise MCPError("已由使用者停止")
+            self.proc = self._scope.start_interactive(on_chunk=self._receive)
+            os.set_blocking(self.proc.stdin.fileno(), False)
             result = self.request("initialize", {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {},
@@ -279,11 +286,25 @@ class MCPSession:
                 raise MCPError(f"server 回傳不支援的 MCP protocolVersion：{version!r}")
             self.protocol_version = version
             self.notify("notifications/initialized", {})
-        except Exception:
-            self.close()
+        except Exception as exc:
+            self.close(error=exc)
+            if isinstance(exc, (OSError, ValueError)):
+                raise MCPError(f"無法啟動 MCP server：{exc}") from exc
             raise
 
-    def _send(self, payload: dict) -> None:
+    def _receive(self, label: str, chunk: bytes) -> None:
+        if label != "stdout" or self._closed.is_set():
+            return
+        try:
+            self._incoming.put_nowait(chunk)
+        except queue.Full:
+            self._overflow.set()  # Continue draining; never grow protocol memory.
+
+    def _stopped(self) -> bool:
+        return (self._closed.is_set() or self.should_stop()
+                or bool(self._call and self._call.cancelled))
+
+    def _send(self, payload: dict, *, deadline: float | None = None) -> None:
         if self.proc is None or self.proc.stdin is None or self.proc.poll() is not None:
             raise MCPError("MCP server 已離線")
         try:
@@ -292,9 +313,18 @@ class MCPSession:
             raise MCPError(f"無法編碼 MCP JSON-RPC 訊息：{exc}") from exc
         if len(raw) > MAX_MESSAGE_BYTES:
             raise MCPError("MCP JSON-RPC 訊息超過大小上限")
+        deadline = deadline or (time.monotonic() + self.config.timeout)
         try:
-            self.proc.stdin.write(raw + b"\n")
-            self.proc.stdin.flush()
+            pending = memoryview(raw + b"\n")
+            while pending:
+                if self._stopped():
+                    raise MCPError("已由使用者停止")
+                if time.monotonic() >= deadline:
+                    raise MCPError("寫入 MCP server 逾時")
+                try:
+                    pending = pending[os.write(self.proc.stdin.fileno(), pending):]
+                except BlockingIOError:
+                    time.sleep(.01)
         except (BrokenPipeError, OSError) as exc:
             raise MCPError("MCP server 提前關閉輸入管線") from exc
 
@@ -314,6 +344,8 @@ class MCPSession:
 
     def _next_message(self, deadline: float) -> dict:
         while True:
+            if self._overflow.is_set():
+                raise MCPError("MCP server 輸出超過有界接收佇列")
             newline = self.buffer.find(b"\n")
             if newline >= 0:
                 raw = bytes(self.buffer[:newline]).rstrip(b"\r")
@@ -323,30 +355,23 @@ class MCPSession:
                 return self._decode_line(raw)
             if len(self.buffer) > MAX_MESSAGE_BYTES:
                 raise MCPError("MCP server 回覆沒有換行且超過大小上限")
-            if self.should_stop():
+            if self._stopped():
                 raise MCPError("已由使用者停止")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise MCPError("MCP server 回覆逾時")
-            if self.proc is None or self.selector is None:
+            if self.proc is None:
                 raise MCPError("MCP server 尚未啟動")
-            events = self.selector.select(min(remaining, 0.1))
-            if not events:
-                if self.proc.poll() is not None:
-                    raise MCPError(f"MCP server 提前退出（code={self.proc.returncode}）")
-                continue
             try:
-                chunk = os.read(self.proc.stdout.fileno(), 65_536)  # type: ignore[union-attr]
-            except BlockingIOError:
+                chunk = self._incoming.get(timeout=min(remaining, .05))
+            except queue.Empty:
+                if self._scope._eof["stdout"]:
+                    if self.buffer:
+                        raw = bytes(self.buffer)
+                        self.buffer.clear()
+                        return self._decode_line(raw)
+                    raise MCPError("MCP server 關閉輸出管線")
                 continue
-            except OSError as exc:
-                raise MCPError("讀取 MCP server 回覆失敗") from exc
-            if not chunk:
-                if self.buffer:
-                    raw = bytes(self.buffer)
-                    self.buffer.clear()
-                    return self._decode_line(raw)
-                raise MCPError("MCP server 關閉輸出管線")
             self.buffer.extend(chunk)
 
     def _answer_server_request(self, message: dict) -> None:
@@ -360,11 +385,41 @@ class MCPSession:
             })
 
     def request(self, method: str, params: dict, timeout: float) -> dict:
+        from ..jobs.manager import child_job, ResourceLease
+        from ..jobs.records import CleanupReport
+        # A call owns only the protocol request. The service is a sibling owned
+        # by the turn, and is closed at turn disposal or on a broken connection.
+        with child_job("mcp-call") as handle:
+            returned = threading.Event()
+            if handle is not None:
+                handle.attach(ResourceLease("mcp-request", lambda: CleanupReport(
+                    "mcp-request", scope="stdio-call-lease", acquired=True,
+                    handles_released=returned.is_set())))
+            acquired = False
+            try:
+                deadline = time.monotonic() + max(.1, float(timeout))
+                while not self._request_lock.acquire(timeout=.025):
+                    if self._closed.is_set() or self.should_stop() or (handle and handle.cancelled):
+                        raise MCPError("已由使用者停止")
+                    if time.monotonic() >= deadline:
+                        raise MCPError("等待 MCP request lease 逾時")
+                acquired = True
+                self._call = handle
+                return self._request(method, params, timeout)
+            finally:
+                if acquired:
+                    self._call = None
+                    self._request_lock.release()
+                    if self._closed.is_set() and self.cleanup_report().released:
+                        self.proc = None
+                returned.set()
+
+    def _request(self, method: str, params: dict, timeout: float) -> dict:
         request_id = self.next_id
         self.next_id += 1
-        self._send({"jsonrpc": "2.0", "id": request_id,
-                    "method": method, "params": params})
         deadline = time.monotonic() + max(0.1, float(timeout))
+        self._send({"jsonrpc": "2.0", "id": request_id,
+                    "method": method, "params": params}, deadline=deadline)
         while True:
             message = self._next_message(deadline)
             if "method" in message and "id" in message:
@@ -414,44 +469,17 @@ class MCPSession:
     def call_tool(self, name: str, arguments: dict, timeout: float) -> dict:
         return self.request("tools/call", {"name": name, "arguments": arguments}, timeout)
 
-    def close(self) -> None:
-        proc, self.proc = self.proc, None
-        selector, self.selector = self.selector, None
-        if selector is not None:
-            try:
-                selector.close()
-            except OSError:
-                pass
-        if proc is None:
-            return
-        for stream in (proc.stdin, proc.stdout):
-            try:
-                if stream is not None:
-                    stream.close()
-            except OSError:
-                pass
-        if proc.poll() is None:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except (OSError, ProcessLookupError):
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-            try:
-                proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except (OSError, ProcessLookupError):
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
-                try:
-                    proc.wait(timeout=0.5)
-                except subprocess.TimeoutExpired:
-                    pass
+    def cleanup_report(self):
+        return self._scope.cleanup_report()
+
+    def close(self, *, error=None) -> None:
+        self._closed.set()
+        report = self._scope.close_interactive()
+        # Compatibility facade clears its live handle only after release.
+        if report.released and not self._request_lock.locked():
+            self.proc = None
+        if self._job is not None:
+            self._job.finish(error=error)
 
     def __enter__(self):
         return self
@@ -963,10 +991,14 @@ class MCPRuntime:
     def __init__(self, discovery: MCPDiscovery, *,
                  should_stop: Callable[[], bool] | None = None,
                  emit_activity: Callable[[str], None] | None = None):
+        from ..jobs.manager import current_job
+        self._parent = current_job()
         self.discovery = discovery
         self.should_stop = should_stop or (lambda: False)
         self.tools = {tool.exposed_name: tool for tool in discovery.tools}
         self.sessions: dict[str, MCPSession] = {}
+        self._retiring: dict[str, MCPSession] = {}
+        self._closed = False
         self.approved: set[str] = set()
         self.emit_activity = emit_activity
 
@@ -1006,15 +1038,28 @@ class MCPRuntime:
         self.approved.add(tool.exposed_name)
 
     def _session(self, config: MCPServerConfig) -> MCPSession:
+        if self._closed:
+            raise MCPError("MCP 回合已關閉")
+        retiring = self._retiring.get(config.server_id)
+        if retiring is not None:
+            if not retiring.cleanup_report().released:
+                raise MCPError("上一個 MCP session 清理尚未確認；不會重啟 server")
+            self._retiring.pop(config.server_id)
         session = self.sessions.get(config.server_id)
         if session is not None:
             return session
-        session = MCPSession(config, should_stop=self.should_stop)
-        session.start(config.timeout)
+        session = MCPSession(config, should_stop=self.should_stop, parent_job=self._parent)
+        try:
+            session.start(config.timeout)
+        except Exception:
+            self._retiring[config.server_id] = session
+            raise
         self.sessions[config.server_id] = session
         return session
 
     def call(self, ctx, exposed_name: str, arguments: dict) -> str:
+        if self._closed:
+            raise ToolError("MCP 回合已關閉")
         tool = self.tools.get(exposed_name)
         if tool is None:
             raise ToolError(f"MCP 工具 {exposed_name} 不在本回合的 discovery snapshot")
@@ -1055,18 +1100,23 @@ class MCPRuntime:
         except MCPError as exc:
             stale = self.sessions.pop(tool.server_id, None)
             if stale is not None:
+                self._retiring[tool.server_id] = stale
                 stale.close()
-                self._emit(f"MCP 異常連線已清理：{tool.server_id}")
+                self._emit(f"MCP 異常連線已要求關閉：{tool.server_id}")
             self._emit(f"MCP 呼叫失敗：{tool.exposed_name}（{exc}）")
             raise ToolError(f"MCP {tool.server_id}/{tool.remote_name}：{exc}") from exc
 
     def close(self) -> None:
+        self._closed = True
         count = len(self.sessions)
-        for session in list(self.sessions.values()):
-            session.close()
+        self._retiring.update(self.sessions)
         self.sessions.clear()
+        for name, session in list(self._retiring.items()):
+            session.close()
+            if session.cleanup_report().released:
+                self._retiring.pop(name, None)
         if count:
-            self._emit(f"MCP 本回合連線已清理（{count} 個 server）")
+            self._emit(f"MCP 本回合連線已要求關閉（{count} 個 server）")
 
 
 def build_tool_specs(runtime: MCPRuntime, tools: list[MCPTool]):

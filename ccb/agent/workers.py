@@ -15,6 +15,7 @@ main checkout.
 from __future__ import annotations
 
 import concurrent.futures
+from contextlib import nullcontext
 import dataclasses
 import hashlib
 import json
@@ -1028,23 +1029,20 @@ class DetachedWorktree:
         with self._lock:
             if self._cleaned:
                 return
+            if (not self.temp_root.name.startswith("ccb-qwen-worker-")
+                    or self.path.parent != self.temp_root):
+                raise WorkerCoreError("worker cleanup scope 不合法")
+            # Remove only this acquired worktree. A global prune could affect
+            # another owner's stale checkout, and is not needed for this lease.
+            self.owner.run(["worktree", "remove", "--force", str(self.path)],
+                           ok_codes=(0, 128))
+            if self.temp_root.exists():
+                shutil.rmtree(self.temp_root)
+            listing = self.owner.run(["worktree", "list", "--porcelain", "-z"]).stdout
+            if (self.temp_root.exists() or self.path.exists()
+                    or b"worktree " + os.fsencode(self.path) + b"\0" in listing):
+                raise WorkerCoreError("worker worktree cleanup 尚未完成")
             self._cleaned = True
-        safe_parent = self.temp_root.parent
-        expected_prefix = "ccb-qwen-worker-"
-        if self.temp_root.name.startswith(expected_prefix) and self.path.parent == self.temp_root:
-            try:
-                self.owner.run(["worktree", "remove", "--force", str(self.path)],
-                               ok_codes=(0, 128))
-            except WorkerCoreError:
-                pass
-            try:
-                self.owner.run(["worktree", "prune", "--expire", "now"])
-            except WorkerCoreError:
-                pass
-            # tempfile generated the exact parent; never accept a caller-provided
-            # broad target here.  ``rmtree`` also refuses a symlink root.
-            if self.temp_root.parent == safe_parent:
-                shutil.rmtree(self.temp_root, ignore_errors=True)
 
     def __enter__(self) -> "DetachedWorktree":
         return self
@@ -1186,72 +1184,92 @@ class WorkerCoordinator:
         if should_stop():
             raise WorkerCoreError("writable worker launch 已停止。")
 
+        from ..jobs.manager import current_job
+        from ..jobs.adapters.workers import WorkerScope
+        parent = current_job()
+        scopes = []
         leases: list[DetachedWorktree] = []
         try:
-            for _assignment in assignments:
-                leases.append(self.git.create_detached_worktree(snapshot.commit))
+            for assignment in assignments:
+                scope = (WorkerScope(parent, assignment.assignment_id)
+                         if parent is not None and parent.manager.mode != "legacy" else None)
+                scopes.append(scope)
+                if should_stop() or (scope is not None and scope.handle.cancelled):
+                    raise WorkerCoreError("writable worker launch 已停止。")
+                lease = self.git.create_detached_worktree(snapshot.commit)
+                leases.append(lease)
+                if scope is not None:
+                    scope.worktree = lease
 
             def run_one(index: int) -> WorkerResult:
                 assignment = assignments[index]
-                lease = leases[index]
+                lease, scope = leases[index], scopes[index]
                 started = time.monotonic()
                 current = threading.current_thread()
                 registered = False
+                result = None
+                stopped = lambda: should_stop() or bool(scope and scope.handle.cancelled)
                 try:
-                    try:
-                        if worker_started is not None:
-                            worker_started(current, lease.cleanup)
-                            registered = True
-                        if should_stop():
-                            outcome = WorkerRunOutcome(status="stopped", error="已停止")
-                        else:
-                            outcome = runner(assignment, lease.path, snapshot)
-                        if not isinstance(outcome, WorkerRunOutcome):
-                            raise WorkerCoreError("runner 必須回傳 WorkerRunOutcome。")
-                        if not isinstance(outcome.metrics, WorkerMetrics) or any(
-                                not isinstance(item, WorkerEvidence)
-                                for item in outcome.evidence):
-                            raise WorkerCoreError(
-                                "runner metrics/evidence 必須使用 worker structured types。")
-                    except Exception as exc:  # noqa: BLE001 - worker failure is data
-                        outcome = WorkerRunOutcome(
-                            status=("stopped" if should_stop() else "failed"),
-                            error=("已停止" if should_stop()
-                                   else f"{type(exc).__name__}: {exc}"),
-                        )
-                    if should_stop() and outcome.status != "stopped":
-                        outcome = dataclasses.replace(outcome, status="stopped",
-                                                      error="已停止")
-                    elapsed = max(0.0, time.monotonic() - started)
-                    metrics = dataclasses.replace(outcome.metrics,
-                                                  elapsed_seconds=elapsed)
-                    outcome = dataclasses.replace(outcome, metrics=metrics)
-                    # Patch/result collection must finish before deregistration.  A
-                    # stop registry is allowed to invoke the supplied cleanup callback
-                    # from worker_finished(), which would otherwise delete this
-                    # checkout before Git can generate its canonical patch.
-                    return self._collect_result(assignment, lease.adapter,
-                                                snapshot, outcome)
-                finally:
-                    if worker_finished is not None and registered:
+                    with scope.execute(stopped) if scope else nullcontext():
                         try:
-                            worker_finished(current)
-                        except Exception:
-                            # Runtime bookkeeping must not discard a completed patch.
-                            pass
+                            if worker_started is not None:
+                                # The scope, not stop's timeout, decides when the
+                                # worktree can be reclaimed after child release.
+                                worker_started(current, scope.cleanup if scope else lease.cleanup)
+                                registered = True
+                            outcome = (WorkerRunOutcome(status="stopped", error="已停止")
+                                       if stopped() else runner(assignment, lease.path, snapshot))
+                            if not isinstance(outcome, WorkerRunOutcome):
+                                raise WorkerCoreError("runner 必須回傳 WorkerRunOutcome。")
+                            if not isinstance(outcome.metrics, WorkerMetrics) or any(
+                                    not isinstance(item, WorkerEvidence) for item in outcome.evidence):
+                                raise WorkerCoreError("runner metrics/evidence 必須使用 worker structured types。")
+                        except Exception as exc:
+                            outcome = WorkerRunOutcome(
+                                status="stopped" if stopped() else "failed",
+                                error="已停止" if stopped() else f"{type(exc).__name__}: {exc}")
+                        if scope is not None:
+                            scope.wait_children()
+                        if stopped() and outcome.status != "stopped":
+                            outcome = dataclasses.replace(outcome, status="stopped", error="已停止")
+                        outcome = dataclasses.replace(outcome, metrics=dataclasses.replace(
+                            outcome.metrics, elapsed_seconds=max(0.0, time.monotonic() - started)))
+                        result = self._collect_result(assignment, lease.adapter, snapshot, outcome)
+                        return result
+                finally:
+                    # After collection the assignment will never touch its checkout
+                    # again. Failed cleanup keeps the Job and global gate occupied.
+                    if scope is not None:
+                        scope.finish(error=(None if result and result.status == "ready"
+                                            else WorkerCoreError("worker did not complete")))
+                    if worker_finished is not None and registered:
+                        worker_finished(current)
 
             if len(assignments) == 1:
                 results = (run_one(0),)
             else:
                 with concurrent.futures.ThreadPoolExecutor(
-                        max_workers=len(assignments),
-                        thread_name_prefix="ccb-qwen-writable") as pool:
-                    futures = [pool.submit(run_one, index)
-                               for index in range(len(assignments))]
+                        max_workers=len(assignments), thread_name_prefix="ccb-qwen-writable") as pool:
+                    futures = [pool.submit(run_one, index) for index in range(len(assignments))]
                     results = tuple(future.result() for future in futures)
         finally:
-            for lease in reversed(leases):
-                lease.cleanup()
+            failures = []
+            for index in reversed(range(len(scopes))):
+                scope = scopes[index]
+                if scope is not None:
+                    if not scope.finished:
+                        scope.finish(error=WorkerCoreError("worker launch did not complete"))
+                    if not scope.report().released:
+                        failures.append("worker cleanup 尚未完成")
+                    else:
+                        from ..jobs.records import TERMINAL
+                        receipt = scope.handle.wait(2)
+                        if receipt is None or receipt.state not in TERMINAL or receipt.diagnostics_error:
+                            failures.append("worker 完成紀錄尚未確認")
+                elif index < len(leases):
+                    leases[index].cleanup()
+            if failures:
+                raise WorkerCoreError("；".join(failures) + "；不會交付可合併 bundle")
 
         bundle = WorkerBundle(
             bundle_id=secrets.token_urlsafe(24),

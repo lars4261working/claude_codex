@@ -107,6 +107,8 @@ class ProcessScope:
         self._finalized = after_cleanup is None
         self._finalize_attempted = False
         self._finalizer_failed = False
+        self._interactive_lock = threading.Lock()
+        self._close_started = False
 
     def cancel(self) -> None:
         self.cancel_event.set()
@@ -172,7 +174,8 @@ class ProcessScope:
         return CleanupReport(
             producer=self.request.producer,
             scope="process-group" if os.name == "posix" else "direct-child",
-            handles_released=direct_done and group_done,
+            handles_released=(direct_done and group_done and (
+                proc is None or proc.stdin is None or proc.stdin.closed)),
             pipes_drained=not acquired or all(self._eof.values()),
             threads_quiescent=all(not t.is_alive() for t in self._readers),
             worktree_released=self._finalized,
@@ -207,6 +210,68 @@ class ProcessScope:
             # block on a buffered read held by an escaped descendant.
             time.sleep(.015)
 
+    def _spawn(self, *, stdin, on_chunk=None) -> None:
+        self.proc = subprocess.Popen(
+            self.request.argv, cwd=str(self.request.cwd), env=self.request.env,
+            stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            close_fds=True, bufsize=0, start_new_session=(os.name == "posix"))
+        self.pgid = self.proc.pid if os.name == "posix" else None
+        for label in self._eof:
+            thread = threading.Thread(
+                target=self._drain,
+                args=(label, getattr(self.proc, label), on_chunk),
+                name="ccb-process-" + label, daemon=True)
+            self._readers.append(thread)
+            thread.start()
+
+    def _cleanup(self) -> None:
+        self._cleanup_started = time.monotonic()
+        # End the acquired scope even when the root already exited normally.
+        self._signal(signal.SIGTERM)
+        self._close_input()
+        if not self._wait_cleanup(time.monotonic() + self.request.terminate_grace):
+            self._signal(signal.SIGKILL)
+            if not self._wait_cleanup(time.monotonic() + self.request.cleanup_timeout):
+                threading.Thread(
+                    target=self._wait_cleanup, args=(None,),
+                    name="ccb-process-cleanup", daemon=True).start()
+
+    def _close_input(self):
+        if self.proc is not None and self.proc.stdin is not None:
+            try:
+                self.proc.stdin.close()
+            except (OSError, ValueError):
+                if "stdin_close_failed" not in self._issues:
+                    self._issues.append("stdin_close_failed")
+
+    def start_interactive(self, *, on_chunk=None) -> subprocess.Popen:
+        """Acquire a stdio service; this scope remains the sole pipe reader.
+
+        A protocol adapter consumes bounded callback messages and owns stdin.
+        It must call close_interactive at disposal, including initialization
+        failure. Cancellation of a call does not transfer service ownership.
+        """
+        with self._interactive_lock:
+            if self._begun or self._close_started:
+                raise RuntimeError("a process scope is single-use")
+            self._begun = True
+            self._started = time.monotonic()
+            if self.cancel_event.is_set():
+                raise RuntimeError("service cancelled before spawn")
+            self._spawn(stdin=subprocess.PIPE, on_chunk=on_chunk)
+            return self.proc
+
+    def close_interactive(self) -> CleanupReport:
+        self.cancel()
+        with self._interactive_lock:
+            if not self._close_started:
+                self._close_started = True
+                self._cleanup()
+            elif not self.done.is_set():
+                self._close_input()
+                self._signal(signal.SIGKILL)
+        return self.cleanup_report()
+
     def run(self, *, should_stop: Callable[[], bool] | None = None,
             on_chunk: Callable[[str, bytes], None] | None = None,
             on_tick: Callable[[float], None] | None = None) -> ProcessResult:
@@ -222,19 +287,7 @@ class ProcessScope:
         try:
             stopped = stopping()
             if not stopped:
-                self.proc = subprocess.Popen(
-                    self.request.argv, cwd=str(self.request.cwd),
-                    env=self.request.env, stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    close_fds=True, start_new_session=(os.name == "posix"))
-                self.pgid = self.proc.pid if os.name == "posix" else None
-                for label in self._eof:
-                    thread = threading.Thread(
-                        target=self._drain,
-                        args=(label, getattr(self.proc, label), on_chunk),
-                        name="ccb-process-" + label, daemon=True)
-                    self._readers.append(thread)
-                    thread.start()
+                self._spawn(stdin=subprocess.DEVNULL, on_chunk=on_chunk)
                 while self.proc.poll() is None:
                     elapsed = time.monotonic() - self._started
                     stopped = stopping()
@@ -246,16 +299,7 @@ class ProcessScope:
                     time.sleep(.02)
                 stopped = stopping()
         finally:
-            self._cleanup_started = time.monotonic()
-            # Normal root exit also ends this command's scope, never leaves a
-            # background descendant owning a pipe or continuing side effects.
-            self._signal(signal.SIGTERM)
-            if not self._wait_cleanup(time.monotonic() + self.request.terminate_grace):
-                self._signal(signal.SIGKILL)
-                if not self._wait_cleanup(time.monotonic() + self.request.cleanup_timeout):
-                    threading.Thread(
-                        target=self._wait_cleanup, args=(None,),
-                        name="ccb-process-cleanup", daemon=True).start()
+            self._cleanup()
         captures = {label: cap.snapshot() for label, cap in self._captures.items()}
         return ProcessResult(
             returncode=self.proc.returncode if self.proc else None,

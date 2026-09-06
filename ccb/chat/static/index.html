@@ -934,8 +934,9 @@ function renderRuntimeJobs(rows, reset = false, heartbeat = null) {
   const labels = {queued: "排隊", running: "執行中", stopping: "停止並清理中",
     cleanup_failed: "清理未確認，仍保留容量", succeeded: "完成", failed: "失敗",
     cancelled: "已取消且資源已釋放", interrupted: "上次執行中斷，資源狀態未知"};
-  const kinds = {turn: "回合", shell: "指令", tests: "測試", qwen: "模型請求",
-    worker: "工作代理", mcp_call: "MCP 工具", mcp_session: "MCP 連線"};
+  const kinds = {turn: "回合", shell: "指令", tests: "測試", tool: "工具",
+    "qwen-request": "模型請求", explore: "探索", "native-cli": "CLI 行程",
+    worker: "工作代理", "mcp-call": "MCP 工具", "mcp-session": "MCP 連線"};
   const visible = sorted.filter(j => !["image", "image_process"].includes(j.kind)).slice(0, 6);
   visible.forEach(job => {
     const card = document.createElement("div");

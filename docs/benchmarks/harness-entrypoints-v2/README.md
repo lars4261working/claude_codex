@@ -31,3 +31,31 @@ timings and token usage remain null. Policy differs deliberately between the
 legacy baseline and enforced candidate; these are migration checks, not paired
 model-quality trials. Later stages append new reports rather than replacing
 these receipts. See [Job runtime](../../JOB_RUNTIME.md) for operation and limits.
+
+## J3 service ownership and completed J validation
+
+[j3-enforce.json](j3-enforce.json) passes all twelve entrypoints against the same
+fixture/oracle digests as the v2 baseline. SHA-256:
+`dd356e389ca649006c511f53ac0053dcbc662f8a21a53862e307fba96580db86`.
+Its manifest records the exact candidate runtime source digest on top of the J2
+checkpoint. It is still scripted evidence with zero live model trials.
+
+The final suite ran 1233 tests in 174.068 seconds: 1229 passed and 4 environment
+skips. Log SHA-256:
+`ebf0ed83f974ec0a012a8b9dddad94b36a343026dce3234de64694a94f233081`.
+The 38 focused service/concurrency checks passed. The new fixtures exercise real
+HTTP sockets for simultaneous owners, cancellation and shared unload protection;
+MCP reuse, timeout, failed teardown and blocked replacement; held worker gates
+and worktrees; cleanup retries without reexecution; and native CLI descendants
+with bounded output. They do not claim to measure external model execution.
+
+[j3-rollback.json](j3-rollback.json) records a separate drill: launch the current
+enforced frontend, deliver and persist a fixture image, drain and exit, then
+launch the independently restored baseline's actual `bin/ccb`. The baseline
+reads the same conversation/images and exits cleanly, leaving every new Job
+sidecar hash unchanged. SHA-256:
+`88692c0f03de57edce2b8291d093558e01449c65ac7cf85061279db8f0296b2f`.
+
+This completes J's implementation gate. Tool registry, OS shell sandbox, model
+profiles and the remaining E integration/live gates are separate OpenSpec work.
+The default remains legacy; enabling enforce is an explicit startup choice.

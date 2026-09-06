@@ -10,6 +10,7 @@ parent loop's completion journal.
 from __future__ import annotations
 
 import dataclasses
+from contextlib import nullcontext
 import json
 import threading
 import time
@@ -104,14 +105,17 @@ class QwenWorkerRuntime:
 
     def merge(self, opaque_bundle: object) -> str:
         """ToolContext-compatible single-use publication callback."""
+        from ..jobs.manager import current_job
+        job = current_job()
+        stopped = lambda: self.clients.stopped or bool(job and job.cancelled)
         if not isinstance(opaque_bundle, WorkerBundle):
             raise ToolError("worker bundle 型別錯誤或不屬於這個 parent 回合")
-        if self.clients.stopped:
+        if stopped():
             # A stopped merge still consumes its capability, preventing replay.
             self.coordinator.registry.consume(opaque_bundle.bundle_id)
             raise ToolError("worker merge 已由使用者停止；主工作樹未發布")
         result = self.coordinator.merge(
-            opaque_bundle.bundle_id, stop_check=lambda: self.clients.stopped)
+            opaque_bundle.bundle_id, stop_check=stopped)
         if not result.ok:
             raise ToolError(result.error or "worker bundle 驗證/合併失敗")
         paths = "、".join(result.changed_paths)
@@ -129,8 +133,12 @@ class QwenWorkerRuntime:
 
     def _run_assignment(self, assignment: WorkerAssignment, checkout: Path,
                         snapshot: BaseSnapshot) -> WorkerRunOutcome:
+        from ..jobs.manager import current_job
+        from ..jobs.adapters.workers import assignment_gate_held
+        job = current_job()
+        stopped = lambda: self.clients.stopped or bool(job and job.cancelled)
         started = time.monotonic()
-        if self.clients.stopped:
+        if stopped():
             return WorkerRunOutcome(status="stopped", error="已由使用者停止")
 
         scopes = [scope.display for scope in assignment.scopes]
@@ -206,8 +214,8 @@ class QwenWorkerRuntime:
             if remaining <= 0:
                 return WorkerRunOutcome(
                     status="failed", error="等待 worker request slot 已逾時")
-            with worker_request_gate().slot(
-                    stop_event=self.clients.stop_event, timeout=remaining):
+            with (nullcontext() if assignment_gate_held() else worker_request_gate().slot(
+                    stop_event=self.clients.stop_event, timeout=remaining)):
                 elapsed = time.monotonic() - started
                 remaining = self.worker_timeout - elapsed
                 if remaining <= 0:
@@ -234,12 +242,20 @@ class QwenWorkerRuntime:
                         client.timeout = remaining
                 deadline_timer = threading.Timer(remaining, expire_request)
                 deadline_timer.daemon = True
+                if job is not None:
+                    from ..jobs.manager import ResourceLease
+                    from ..jobs.records import CleanupReport
+                    job.attach(ResourceLease(
+                        "worker-deadline",
+                        lambda: CleanupReport("worker-deadline", acquired=True,
+                                              threads_quiescent=not deadline_timer.is_alive()),
+                        deadline_timer.cancel))
                 deadline_timer.start()
                 try:
                     try:
                         outcome = run_agent_loop(
                             client, workspace, messages, specs, nested, sub_emit,
-                            lambda: self.clients.stopped or expired.is_set())
+                            lambda: stopped() or expired.is_set())
                     except Exception:
                         if expired.is_set():
                             return WorkerRunOutcome(
@@ -262,7 +278,7 @@ class QwenWorkerRuntime:
             self.clients.unregister_client(token)
 
         status = "ready" if outcome.ok else (
-            "stopped" if self.clients.stopped else "failed")
+            "stopped" if stopped() else "failed")
         evidence = tuple(self._evidence(event)
                          for event in getattr(outcome, "events", ()))
         metrics = WorkerMetrics(

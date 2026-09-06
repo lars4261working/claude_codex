@@ -359,7 +359,10 @@ class ChatServer:
             if cfg.get("image_unload_qwen", True):
                 from .backends import qwen_status, unload_qwen
                 if qwen_status()["running"]:
-                    freed = unload_qwen()["rss"] / 1024 ** 3
+                    unloaded = unload_qwen()
+                    if unloaded.get("unload_blocked"):
+                        raise RuntimeError("模型仍有執行中的請求，請在請求結束後生圖")
+                    freed = unloaded["rss"] / 1024 ** 3
                     say(f"已卸載本機 LLM，釋放約 {freed:.1f} GB")
             return imagegen.generate(
                 cfg, prompt, on_activity=say, on_progress=progress,
