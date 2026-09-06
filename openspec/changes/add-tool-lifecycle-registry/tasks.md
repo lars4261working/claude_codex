@@ -1,9 +1,9 @@
 ## 1. T1 前置與相容基線
 
-- [ ] 1.1 確認 J 的 owner/cancellation/CleanupReport 契約已落地與 E schema gate 可用，盤點現有 ToolSpec public imports、工具順序與 dynamic MCP 來源。（T1/T7）
-- [ ] 1.2 保存目前 parent/worker tool schema、Qwen string schema/parser、allowlist 與 execute 回傳語意的固定 fixtures。（T2/T4/T7）
-- [ ] 1.3 新增 ToolRegistry、Registration、immutable Snapshot 與 source generation；名稱碰撞明確失敗，registration identity 可追溯。（T1）
-- [ ] 1.4 維持 tools.py 作相容 facade，先搬 shell/tests family 到內部工具模組；驗證 imports/schema digest/結果不變。（T7）
+- [x] 1.1 確認 J 的 owner/cancellation/CleanupReport 契約已落地與 E schema gate 可用，盤點現有 ToolSpec public imports、工具順序與 dynamic MCP 來源。（T1/T7）
+- [x] 1.2 保存目前 parent/worker tool schema、Qwen string schema/parser、allowlist 與 execute 回傳語意的固定 fixtures。（T2/T4/T7）
+- [x] 1.3 新增 ToolRegistry、Registration、immutable Snapshot 與 source generation；名稱碰撞明確失敗，registration identity 可追溯。（T1）
+- [x] 1.4 維持 tools.py 作相容 facade，先搬 shell/tests family 到內部工具模組；驗證 imports/schema digest/結果不變。（T7）
 - [ ] 1.5 依 family 搬移 image 及其餘靜態 handlers，逐 family 回歸，避免一次改動主迴圈與所有工具。（T7）
 
 ## 2. 權限與生命周期管線
