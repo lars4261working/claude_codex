@@ -1,0 +1,881 @@
+{
+  "schema_version": 1,
+  "source_commit": "d1d08ea",
+  "native_versions": {
+    "claude": "2.1.263",
+    "codex": "0.153.4"
+  },
+  "native": [
+    {
+      "backend": "claude",
+      "requested": "",
+      "effective": "",
+      "session": null,
+      "argv": [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        "fixture-model",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "claude",
+      "requested": "",
+      "effective": "",
+      "session": "fixture-session",
+      "argv": [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        "fixture-model",
+        "--resume",
+        "fixture-session",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "claude",
+      "requested": "low",
+      "effective": "low",
+      "session": null,
+      "argv": [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        "fixture-model",
+        "--effort",
+        "low",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "claude",
+      "requested": "low",
+      "effective": "low",
+      "session": "fixture-session",
+      "argv": [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        "fixture-model",
+        "--effort",
+        "low",
+        "--resume",
+        "fixture-session",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "claude",
+      "requested": "medium",
+      "effective": "medium",
+      "session": null,
+      "argv": [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        "fixture-model",
+        "--effort",
+        "medium",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "claude",
+      "requested": "medium",
+      "effective": "medium",
+      "session": "fixture-session",
+      "argv": [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        "fixture-model",
+        "--effort",
+        "medium",
+        "--resume",
+        "fixture-session",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "claude",
+      "requested": "high",
+      "effective": "high",
+      "session": null,
+      "argv": [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        "fixture-model",
+        "--effort",
+        "high",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "claude",
+      "requested": "high",
+      "effective": "high",
+      "session": "fixture-session",
+      "argv": [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        "fixture-model",
+        "--effort",
+        "high",
+        "--resume",
+        "fixture-session",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "claude",
+      "requested": "xhigh",
+      "effective": "xhigh",
+      "session": null,
+      "argv": [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        "fixture-model",
+        "--effort",
+        "xhigh",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "claude",
+      "requested": "xhigh",
+      "effective": "xhigh",
+      "session": "fixture-session",
+      "argv": [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        "fixture-model",
+        "--effort",
+        "xhigh",
+        "--resume",
+        "fixture-session",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "claude",
+      "requested": "max",
+      "effective": "max",
+      "session": null,
+      "argv": [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        "fixture-model",
+        "--effort",
+        "max",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "claude",
+      "requested": "max",
+      "effective": "max",
+      "session": "fixture-session",
+      "argv": [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        "fixture-model",
+        "--effort",
+        "max",
+        "--resume",
+        "fixture-session",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "claude",
+      "requested": "unsupported",
+      "effective": "",
+      "session": null,
+      "argv": [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        "fixture-model",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "claude",
+      "requested": "unsupported",
+      "effective": "",
+      "session": "fixture-session",
+      "argv": [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--model",
+        "fixture-model",
+        "--resume",
+        "fixture-session",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "codex",
+      "requested": "",
+      "effective": "",
+      "session": null,
+      "argv": [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "-C",
+        ".",
+        "-s",
+        "read-only",
+        "-m",
+        "fixture-model",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "codex",
+      "requested": "",
+      "effective": "",
+      "session": "fixture-session",
+      "argv": [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "-C",
+        ".",
+        "-s",
+        "read-only",
+        "-m",
+        "fixture-model",
+        "resume",
+        "fixture-session",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "codex",
+      "requested": "minimal",
+      "effective": "minimal",
+      "session": null,
+      "argv": [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "-C",
+        ".",
+        "-s",
+        "read-only",
+        "-m",
+        "fixture-model",
+        "-c",
+        "model_reasoning_effort=\"minimal\"",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "codex",
+      "requested": "minimal",
+      "effective": "minimal",
+      "session": "fixture-session",
+      "argv": [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "-C",
+        ".",
+        "-s",
+        "read-only",
+        "-m",
+        "fixture-model",
+        "-c",
+        "model_reasoning_effort=\"minimal\"",
+        "resume",
+        "fixture-session",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "codex",
+      "requested": "low",
+      "effective": "low",
+      "session": null,
+      "argv": [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "-C",
+        ".",
+        "-s",
+        "read-only",
+        "-m",
+        "fixture-model",
+        "-c",
+        "model_reasoning_effort=\"low\"",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "codex",
+      "requested": "low",
+      "effective": "low",
+      "session": "fixture-session",
+      "argv": [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "-C",
+        ".",
+        "-s",
+        "read-only",
+        "-m",
+        "fixture-model",
+        "-c",
+        "model_reasoning_effort=\"low\"",
+        "resume",
+        "fixture-session",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "codex",
+      "requested": "medium",
+      "effective": "medium",
+      "session": null,
+      "argv": [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "-C",
+        ".",
+        "-s",
+        "read-only",
+        "-m",
+        "fixture-model",
+        "-c",
+        "model_reasoning_effort=\"medium\"",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "codex",
+      "requested": "medium",
+      "effective": "medium",
+      "session": "fixture-session",
+      "argv": [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "-C",
+        ".",
+        "-s",
+        "read-only",
+        "-m",
+        "fixture-model",
+        "-c",
+        "model_reasoning_effort=\"medium\"",
+        "resume",
+        "fixture-session",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "codex",
+      "requested": "high",
+      "effective": "high",
+      "session": null,
+      "argv": [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "-C",
+        ".",
+        "-s",
+        "read-only",
+        "-m",
+        "fixture-model",
+        "-c",
+        "model_reasoning_effort=\"high\"",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "codex",
+      "requested": "high",
+      "effective": "high",
+      "session": "fixture-session",
+      "argv": [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "-C",
+        ".",
+        "-s",
+        "read-only",
+        "-m",
+        "fixture-model",
+        "-c",
+        "model_reasoning_effort=\"high\"",
+        "resume",
+        "fixture-session",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "codex",
+      "requested": "xhigh",
+      "effective": "xhigh",
+      "session": null,
+      "argv": [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "-C",
+        ".",
+        "-s",
+        "read-only",
+        "-m",
+        "fixture-model",
+        "-c",
+        "model_reasoning_effort=\"xhigh\"",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "codex",
+      "requested": "xhigh",
+      "effective": "xhigh",
+      "session": "fixture-session",
+      "argv": [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "-C",
+        ".",
+        "-s",
+        "read-only",
+        "-m",
+        "fixture-model",
+        "-c",
+        "model_reasoning_effort=\"xhigh\"",
+        "resume",
+        "fixture-session",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "codex",
+      "requested": "unsupported",
+      "effective": "",
+      "session": null,
+      "argv": [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "-C",
+        ".",
+        "-s",
+        "read-only",
+        "-m",
+        "fixture-model",
+        "--",
+        "fixture prompt"
+      ]
+    },
+    {
+      "backend": "codex",
+      "requested": "unsupported",
+      "effective": "",
+      "session": "fixture-session",
+      "argv": [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "-C",
+        ".",
+        "-s",
+        "read-only",
+        "-m",
+        "fixture-model",
+        "resume",
+        "fixture-session",
+        "--",
+        "fixture prompt"
+      ]
+    }
+  ],
+  "qwen": [
+    {
+      "flavor": "mlx_lm",
+      "thinking": false,
+      "requested": "low",
+      "kwargs": {
+        "enable_thinking": false
+      },
+      "wire": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      }
+    },
+    {
+      "flavor": "mlx_lm",
+      "thinking": false,
+      "requested": "medium",
+      "kwargs": {
+        "enable_thinking": false
+      },
+      "wire": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      }
+    },
+    {
+      "flavor": "mlx_lm",
+      "thinking": false,
+      "requested": "xhigh",
+      "kwargs": {
+        "enable_thinking": false
+      },
+      "wire": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      }
+    },
+    {
+      "flavor": "mlx_lm",
+      "thinking": false,
+      "requested": "unsupported",
+      "kwargs": {
+        "enable_thinking": false
+      },
+      "wire": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      }
+    },
+    {
+      "flavor": "mlx_lm",
+      "thinking": true,
+      "requested": "low",
+      "kwargs": {
+        "enable_thinking": true,
+        "reasoning_effort": "low"
+      },
+      "wire": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "reasoning_effort": "low"
+        }
+      }
+    },
+    {
+      "flavor": "mlx_lm",
+      "thinking": true,
+      "requested": "medium",
+      "kwargs": {
+        "enable_thinking": true,
+        "reasoning_effort": "medium"
+      },
+      "wire": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "reasoning_effort": "medium"
+        }
+      }
+    },
+    {
+      "flavor": "mlx_lm",
+      "thinking": true,
+      "requested": "xhigh",
+      "kwargs": {
+        "enable_thinking": true,
+        "reasoning_effort": "xhigh"
+      },
+      "wire": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "reasoning_effort": "xhigh"
+        }
+      }
+    },
+    {
+      "flavor": "mlx_lm",
+      "thinking": true,
+      "requested": "unsupported",
+      "kwargs": {
+        "enable_thinking": true,
+        "reasoning_effort": "low"
+      },
+      "wire": {
+        "chat_template_kwargs": {
+          "enable_thinking": true,
+          "reasoning_effort": "low"
+        }
+      }
+    },
+    {
+      "flavor": "mlx_vlm",
+      "thinking": false,
+      "requested": "low",
+      "kwargs": {
+        "enable_thinking": false
+      },
+      "wire": {
+        "enable_thinking": false
+      }
+    },
+    {
+      "flavor": "mlx_vlm",
+      "thinking": false,
+      "requested": "medium",
+      "kwargs": {
+        "enable_thinking": false
+      },
+      "wire": {
+        "enable_thinking": false
+      }
+    },
+    {
+      "flavor": "mlx_vlm",
+      "thinking": false,
+      "requested": "xhigh",
+      "kwargs": {
+        "enable_thinking": false
+      },
+      "wire": {
+        "enable_thinking": false
+      }
+    },
+    {
+      "flavor": "mlx_vlm",
+      "thinking": false,
+      "requested": "unsupported",
+      "kwargs": {
+        "enable_thinking": false
+      },
+      "wire": {
+        "enable_thinking": false
+      }
+    },
+    {
+      "flavor": "mlx_vlm",
+      "thinking": true,
+      "requested": "low",
+      "kwargs": {
+        "enable_thinking": true,
+        "reasoning_effort": "low"
+      },
+      "wire": {
+        "enable_thinking": true,
+        "reasoning_effort": "low"
+      }
+    },
+    {
+      "flavor": "mlx_vlm",
+      "thinking": true,
+      "requested": "medium",
+      "kwargs": {
+        "enable_thinking": true,
+        "reasoning_effort": "medium"
+      },
+      "wire": {
+        "enable_thinking": true,
+        "reasoning_effort": "medium"
+      }
+    },
+    {
+      "flavor": "mlx_vlm",
+      "thinking": true,
+      "requested": "xhigh",
+      "kwargs": {
+        "enable_thinking": true,
+        "reasoning_effort": "xhigh"
+      },
+      "wire": {
+        "enable_thinking": true,
+        "reasoning_effort": "xhigh"
+      }
+    },
+    {
+      "flavor": "mlx_vlm",
+      "thinking": true,
+      "requested": "unsupported",
+      "kwargs": {
+        "enable_thinking": true,
+        "reasoning_effort": "low"
+      },
+      "wire": {
+        "enable_thinking": true,
+        "reasoning_effort": "low"
+      }
+    }
+  ],
+  "variants": {
+    "original": {
+      "key": "qwen_model_path",
+      "settings": {
+        "context_window_tokens": 120000,
+        "qwen_context_chars": 80000,
+        "qwen_final_max_tokens": 8192,
+        "qwen_max_iterations": 20,
+        "qwen_max_tokens": 2048,
+        "qwen_tool_budget_chars": 120000,
+        "qwen_tool_output_chars": 20000,
+        "qwen_tools": true,
+        "qwen_writable_workers": true
+      },
+      "resources": {},
+      "display": [
+        "Qwen3.8-27B BF16",
+        "約 52 GB"
+      ]
+    },
+    "mlx_8bit": {
+      "key": "qwen_mlx_8bit_path",
+      "settings": {
+        "context_window_tokens": 120000,
+        "qwen_context_chars": 80000,
+        "qwen_final_max_tokens": 8192,
+        "qwen_max_iterations": 20,
+        "qwen_max_tokens": 2048,
+        "qwen_tool_budget_chars": 120000,
+        "qwen_tool_output_chars": 20000,
+        "qwen_tools": true,
+        "qwen_writable_workers": true
+      },
+      "resources": {},
+      "display": [
+        "Qwen3.8-27B MLX 8-bit",
+        "約 28 GB"
+      ]
+    },
+    "mlx_6bit": {
+      "key": "qwen_mlx_6bit_path",
+      "settings": {
+        "context_window_tokens": 120000,
+        "qwen_context_chars": 80000,
+        "qwen_final_max_tokens": 8192,
+        "qwen_max_iterations": 20,
+        "qwen_max_tokens": 2048,
+        "qwen_tool_budget_chars": 120000,
+        "qwen_tool_output_chars": 20000,
+        "qwen_tools": true,
+        "qwen_writable_workers": true
+      },
+      "resources": {},
+      "display": [
+        "Qwen3.8-27B MLX 6-bit",
+        "約 21 GB"
+      ]
+    },
+    "flash_next": {
+      "key": "qwen_flash_next_path",
+      "settings": {
+        "context_window_tokens": 6000,
+        "qwen_context_chars": 8000,
+        "qwen_final_max_tokens": 2048,
+        "qwen_max_iterations": 6,
+        "qwen_max_tokens": 1024,
+        "qwen_tool_budget_chars": 24000,
+        "qwen_tool_output_chars": 4000,
+        "qwen_tools": false,
+        "qwen_writable_workers": false
+      },
+      "resources": {
+        "resident_gib": 96.2,
+        "safe_request_tokens": 8048
+      },
+      "display": [
+        "Qwen3.8-Flash-Next MLX 4-bit",
+        "約 98 GB"
+      ]
+    },
+    "flash_next_reap": {
+      "key": "qwen_flash_next_reap_path",
+      "settings": {
+        "context_window_tokens": 16000,
+        "qwen_context_chars": 16000,
+        "qwen_final_max_tokens": 4096,
+        "qwen_max_iterations": 16,
+        "qwen_max_tokens": 4096,
+        "qwen_tool_budget_chars": 80000,
+        "qwen_tool_output_chars": 12000,
+        "qwen_tools": true,
+        "qwen_writable_workers": true
+      },
+      "resources": {
+        "resident_gib": 68.5,
+        "safe_request_tokens": 20096
+      },
+      "display": [
+        "Flash-Next REAP-288 MLX 4-bit",
+        "約 74 GB"
+      ]
+    }
+  }
+}

@@ -437,6 +437,24 @@ VARIANT_PROFILES = {
     "flash_next_reap": {"resident_gib": 68.5, "safe_request_tokens": 20_096},
 }
 
+# Shared identity/catalog data. Backend imports remain compatibility aliases.
+MODEL_VARIANTS = {
+    "original": "qwen_model_path", "mlx_8bit": "qwen_mlx_8bit_path",
+    "mlx_6bit": "qwen_mlx_6bit_path", "flash_next": "qwen_flash_next_path",
+    "flash_next_reap": "qwen_flash_next_reap_path",
+}
+VARIANT_DISPLAY = {
+    "original": ("Qwen3.8-27B BF16", "約 52 GB"),
+    "mlx_8bit": ("Qwen3.8-27B MLX 8-bit", "約 28 GB"),
+    "mlx_6bit": ("Qwen3.8-27B MLX 6-bit", "約 21 GB"),
+    "flash_next": ("Qwen3.8-Flash-Next MLX 4-bit", "約 98 GB"),
+    "flash_next_reap": ("Flash-Next REAP-288 MLX 4-bit", "約 74 GB"),
+}
+NATIVE_MODEL_CHOICES = {
+    "claude": ("opus", "sonnet", "haiku"),
+    "codex": ("gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.6-codex", "gpt-5", "gpt-5-codex"),
+}
+
 # 任何版本宣告過的預算鍵的聯集。切換版本時要重設的就是這一組，理由見
 # variant_settings()。
 VARIANT_LIMIT_KEYS = tuple(sorted(

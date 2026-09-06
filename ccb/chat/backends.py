@@ -528,26 +528,7 @@ _VLM_LAUNCHER = Path(__file__).with_name("vlm_launcher.py")
 
 # 權重版本 → 存放路徑的設定 key。前三個是 Qwen3.8-27B 的量化，flash_next 是
 # 另一顆模型（Qwen3.8-Flash-Next MoE）；順序就是設定面板的顯示順序。
-MODEL_VARIANTS = {
-    "original": "qwen_model_path",
-    "mlx_8bit": "qwen_mlx_8bit_path",
-    "mlx_6bit": "qwen_mlx_6bit_path",
-    "flash_next": "qwen_flash_next_path",
-    "flash_next_reap": "qwen_flash_next_reap_path",
-}
-
-
-# 每個權重版本的顯示名稱與磁碟量（實測值）。**UI 要顯示模型名稱時一律從這裡
-# 取**——以前狀態列、Ctrl+P 模型選單與載入提示各自寫死 "Qwen3.8-27B"，切到別的
-# 版本之後畫面完全沒變，看起來像切換沒生效；flash_next 甚至會被顯示成 27B 的
-# 6-bit，但它根本是另一顆模型。
-VARIANT_DISPLAY = {
-    "original": ("Qwen3.8-27B BF16", "約 52 GB"),
-    "mlx_8bit": ("Qwen3.8-27B MLX 8-bit", "約 28 GB"),
-    "mlx_6bit": ("Qwen3.8-27B MLX 6-bit", "約 21 GB"),
-    "flash_next": ("Qwen3.8-Flash-Next MLX 4-bit", "約 98 GB"),
-    "flash_next_reap": ("Flash-Next REAP-288 MLX 4-bit", "約 74 GB"),
-}
+from ..config import MODEL_VARIANTS, VARIANT_DISPLAY
 
 
 def _model_variant(cfg: dict) -> str:

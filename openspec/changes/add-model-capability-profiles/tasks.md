@@ -1,10 +1,10 @@
 ## 1. M1 資料來源與相容 profile
 
-- [ ] 1.1 確認 E wire/identity oracle 可用；盤點 EFFORT_SETTINGS、VARIANT_LIMIT_KEYS、MODEL_VARIANTS/PROFILES 與目前 native CLI/runtime 版本。（M1/M4）
-- [ ] 1.2 建立 ModelCapability、RuntimeCapability、ResourceProfile、ResolvedModelProfile 及來源/精度/version schema。（M1）
-- [ ] 1.3 以現有 tables 建立等價初始 profiles，逐欄記錄 declared/verified/unknown；不補造未查核的雲端模型上限。（M1）
-- [ ] 1.4 定義安全的自訂 metadata 讀取與版本失效，不接受任意 import/argv；runtime 不支持的功能不可由 metadata 擴張。（M1）
-- [ ] 1.5 實作完整 budget 聯集解析及同單位 effective caps，保留 baseline defaults、Flash-Next 禁用條件與 REAP 安全上限。（M4）
+- [x] 1.1 確認 E wire/identity oracle 可用；盤點 EFFORT_SETTINGS、VARIANT_LIMIT_KEYS、MODEL_VARIANTS/PROFILES 與目前 native CLI/runtime 版本。（M1/M4）
+- [x] 1.2 建立 ModelCapability、RuntimeCapability、ResourceProfile、ResolvedModelProfile 及來源/精度/version schema。（M1）
+- [x] 1.3 以現有 tables 建立等價初始 profiles，逐欄記錄 declared/verified/unknown；不補造未查核的雲端模型上限。（M1）
+- [x] 1.4 定義安全的自訂 metadata 讀取與版本失效，不接受任意 import/argv；runtime 不支持的功能不可由 metadata 擴張。（M1）
+- [x] 1.5 實作完整 budget 聯集解析及同單位 effective caps，保留 baseline defaults、Flash-Next 禁用條件與 REAP 安全上限。（M4）
 
 ## 2. M2 真正派送與 observer
 
