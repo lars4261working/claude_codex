@@ -28,6 +28,7 @@ from ..config import Project
 from .backends import BACKEND_CLASSES, MODEL_VARIANTS, variant_model_name
 from .conversation import Conversation
 from .router import classify
+from ..model_profiles import bind_dispatch, project_config, ProjectSnapshot
 
 
 _PREVIEW_MAX_BYTES = 32 * 1024 * 1024
@@ -48,6 +49,7 @@ class TurnControl:
         self.jobs = jobs
         self.job = None
         self.backend_finished = True
+        self.model_profile = None
 
     def bind_job(self, handle) -> None:
         from ..jobs.manager import ResourceLease
@@ -361,12 +363,18 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
         emit({"type": "route", "backend": backend_name, "model": model,
               "reason": route["reason"]})
 
+    cfg = project_config(project)
+    if backend_name != "qwen":
+        for key in ("claude_effort", "codex_effort"):
+            if key in options:
+                cfg[key] = options[key]
+    cfg, profile = bind_dispatch(cfg, backend_name, model or None)
+    control.model_profile = profile
+    profile_diagnostics = []
     # 組 prompt 之前先看要不要壓縮——壓完才有意義，不然這回合照樣送整份。
     from .compact import maybe_auto_compact
-    maybe_auto_compact(project, conv,
+    maybe_auto_compact(ProjectSnapshot(project, cfg) if profile is not None else project, conv,
                        lambda text: emit({"type": "activity", "payload": text}))
-
-    cfg = project.config
     # Qwen 走本機 stateless HTTP API，沒有 Claude/Codex 那種原生 session；
     # 因此每回合重帶近期完整對話。其他後端仍只補 seen 水位線之後的缺口。
     qwen_history: list[dict] = []
@@ -408,6 +416,9 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
 
     def on_ev(kind, payload):
         nonlocal preview_store_warned
+        if kind == "profile_observation" and isinstance(payload, dict):
+            if len(profile_diagnostics) < 32:
+                profile_diagnostics.append(dict(payload))
         if kind in {"image", "image_preview"} and (control.stop_requested or
                 (control.job is not None and control.job.cancelled)):
             return
@@ -454,6 +465,11 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
     if control.stop_requested:      # 停止指令比後端建立更早到
         backend.stop()
     backend_options = dict(options)
+    if profile is not None:
+        backend_options["_model_profile"] = profile
+        backend_options["model_capabilities_mode"] = profile.mode
+        if backend_name != "qwen":
+            backend_options[backend_name + "_effort"] = cfg.get(backend_name + "_effort")
     if backend_name == "qwen":
         backend_options["qwen"] = {
             key: cfg.get(key) for key in (
@@ -461,6 +477,8 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
                 # qwen_model_variant 的話後端只會看到 original，於是不管在
                 # UI 上選了什麼，載入的永遠是原檔。
                 "qwen_model_variant", *MODEL_VARIANTS.values(),
+                "model_capabilities_mode", "model_capability_metadata", "_model_profile",
+                "context_window_tokens", "qwen_exact_tokens", "qwen_tokenizer_timeout",
                 "qwen_python", "qwen_base_url",
                 "qwen_server", "qwen_vlm_python",
                 "qwen_auto_start", "qwen_start_timeout",
@@ -528,11 +546,11 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
         # 提示詞設定檔（.ai-shared/prompts/）併進系統提示詞的自訂區。
         # Qwen 每回合重組系統提示詞，所以 /prompt 切換是立刻生效的。
         from ..prompts import active_text
-        profile = active_text(project)
-        if profile:
+        prompt_profile = active_text(project)
+        if prompt_profile:
             inline = str(backend_options["qwen"].get("qwen_system_prompt") or "").strip()
             backend_options["qwen"]["qwen_system_prompt"] = (
-                profile + ("\n\n" + inline if inline else ""))
+                prompt_profile + ("\n\n" + inline if inline else ""))
         # 讓 `<對話 id>/<檔名>.png`（ccb 自己印給使用者的那種路徑）解得回實體檔案
         backend_options["qwen"]["images_dir"] = str(images_dir)
         backend_options["qwen"]["ask"] = control.ask
@@ -558,6 +576,9 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
         )
     finally:
         control.backend_finished = True
+    if profile is not None:
+        result["model_profile"] = profile.reference()
+        result["profile_diagnostics"] = list(profile_diagnostics)
     if before_finalize is not None:
         result = before_finalize(result)
     if image_store_failures:
@@ -639,5 +660,7 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
           "durable_progress": result.get("durable_progress") or "",
           "prompt_reference": result.get("prompt_reference") or {},
           "enforcement_reports": result.get("enforcement_reports") or [],
-          "hook_diagnostics": result.get("hook_diagnostics") or []})
+          "hook_diagnostics": result.get("hook_diagnostics") or [],
+          "model_profile": result.get("model_profile") or {},
+          "profile_diagnostics": result.get("profile_diagnostics") or []})
     return result

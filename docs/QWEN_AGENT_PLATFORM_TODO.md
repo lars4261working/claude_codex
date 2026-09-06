@@ -1,8 +1,8 @@
 # Qwen Agent 平台擴充待辦
 
-> 狀態：規劃完成，尚未開始實作
+> 狀態：平台 backlog；Job／工具 registry 基礎已由 Harness OpenSpec 實作，其餘仍依各里程碑驗收
 >
-> 更新日期：2026-08-27
+> 更新日期：2026-09-06
 >
 > 範圍：Qwen Agent 的工作生命週期、Skills、動態工具、LSP、hooks、通用多 agent、
 > session 安全、進階 MCP、開發工具、plugins、記憶與遠端控制
@@ -10,7 +10,7 @@
 > 不包含：Web／TUI 遮罩繪製與自動分割；該項目已有
 > [獨立實作代辦](MASK_EDITOR_AUTO_SEGMENTATION_TODO.md)
 
-這份文件是後續產品 backlog，不是已完成能力，也不是已核准的 OpenSpec change。
+這份文件是後續產品 backlog。2026-09-06 的[Harness 交付紀錄](plans/harness-evolution-20260906/implementation.md)提供 Job、工具 lifecycle 與模型能力基礎；Skills、LSP、遠端 MCP 等不因基礎已完成而自動勾選。
 開始任何里程碑前，必須先建立獨立 change、確認範圍與驗收條件；只有程式、測試及
 實機驗證都完成後，才能在本文件勾選完成並更新
 [現況功能總覽](QWEN38_CCB_FEATURES.md)。

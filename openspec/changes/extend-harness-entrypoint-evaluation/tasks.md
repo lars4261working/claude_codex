@@ -9,10 +9,10 @@
 
 - [x] 2.1 建立經 bin/ccb 啟動的 CLI scripted runner；使用測試 PATH/建構器替換昂貴 backend，不加入 production bypass。（E2）
 - [x] 2.2 接 ChatHub HTTP/SSE 與 Controller 命令入口，記錄實際 backend argv/HTTP payload；用故意漏傳 option 的負控制確認 oracle 有效。（E2/E6）
-- [ ] 2.3 接現有 PTY 與 Web DOM 測試，驗證 TUI 命令、Web 設定到相同控制鏈及輸入保留。（E6）
+- [x] 2.3 接現有 PTY 與 Web DOM 測試，驗證 TUI 命令、Web 設定到相同控制鏈及輸入保留。（E6）
 - [x] 2.4 加入查檔、單檔修正、跨檔修正、測試回修四類 fixture，以獨立讀檔與 command exit 驗證結果。（E3/E6）
 - [x] 2.5 加入文件讀取、MCP、本機副作用取消、圖片交付四類 fixture；生圖以可解碼小 fixture 替換模型，明示非 live。（E2/E3/E6）
-- [ ] 2.6 加入權限、實際模型/effort、歷史 RunRecord/對話、基準版回讀的橫向情境，將未支援案例明確分類。（E1/E6）
+- [x] 2.6 加入權限、實際模型/effort、歷史 RunRecord/對話、基準版回讀的橫向情境，將未支援案例明確分類。（E1/E6）
 - [x] 2.7 跑出不可變的 ccb scripted baseline；記錄 known-gap/unsupported/not-run，不把未實作 J/S 的行為硬寫成通過。（E5/E6）
 
 ## 3. 指標與後續 change 的整合 gate
@@ -20,7 +20,7 @@
 - [x] 3.1 實作 TTFT、total time、cancel ACK、cleanup 的獨立起訖與 unknown 語意；少於二十個有效同模式樣本不報 p95 結論。（E5）
 - [x] 3.2 把外部效果、程序殘留、越權、錯誤模型派送接到現有 veto；加入「自述成功但 oracle 失敗」的負控制。（E3/E5）
 - [x] 3.3 加入固定 schema normalization/digest 比較；不自動改 golden 以掩蓋 T 的非預期變化。（E6）
-- [ ] 3.4 讓 J/T/S/M fixtures 共用封套與既有 aggregator；區分 baseline 已知缺口、candidate 必須修正項及平台未執行項。（E1/E6）
+- [x] 3.4 讓 J/T/S/M fixtures 共用封套與既有 aggregator；區分 baseline 已知缺口、candidate 必須修正項及平台未執行項。（E1/E6）
 - [x] 3.5 建立結果匯出，報樣本數、未配對因素、缺值、失敗案例與 raw evidence hash，不產生無依據排名。（E4/E5）
 
 ## 4. 外部 adapter 與 live 比較；不阻塞以上基礎

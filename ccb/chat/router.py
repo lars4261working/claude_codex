@@ -102,7 +102,14 @@ def _classify_by_claude(project: Project, routes: dict, message: str) -> str | N
     binary = find_claude()
     if not binary:
         return None
-    model = project.config.get("router_model") or "haiku"
+    from ..model_profiles import project_config, bind_dispatch, mode_for
+    cfg = project_config(project)
+    model = cfg.get("router_model") or "haiku"
+    if mode_for(cfg) != "legacy":
+        _, profile = bind_dispatch({"model_capabilities_mode":mode_for(cfg),
+            "model_capability_metadata":cfg.get("model_capability_metadata")},
+            "claude", model, purpose="classifier")
+        model = profile.wire_model
     try:
         proc = subprocess.run(
             [binary, "-p", "--model", model, "--", build_prompt(routes, message)],
@@ -119,7 +126,8 @@ def _classify_by_qwen(project: Project, routes: dict, message: str) -> str | Non
     """用本機模型分類。**只在服務已經載入時才用**——為了分類去載 52 GB 權重
     是本末倒置，那種情況直接退回關鍵字比對。"""
     from .backends import QwenBackend, _qwen_health
-    cfg = project.config
+    from ..model_profiles import project_config
+    cfg = project_config(project)
     base_url = str(cfg.get("qwen_base_url") or "http://127.0.0.1:8766")
     if not _qwen_health(base_url):
         return None
@@ -127,6 +135,7 @@ def _classify_by_qwen(project: Project, routes: dict, message: str) -> str | Non
         key: cfg.get(key) for key in (
             # 權重版本與路徑要一起帶，否則分類器會去載原檔而不是選用的版本
             "qwen_model_variant", *MODEL_VARIANTS.values(),
+            "model_capabilities_mode", "model_capability_metadata",
             "qwen_python", "qwen_vlm_python",
             "qwen_base_url", "qwen_server", "qwen_worker_request_concurrency",
             "qwen_enable_thinking", "qwen_temperature", "qwen_top_p", "qwen_top_k",
@@ -135,6 +144,9 @@ def _classify_by_qwen(project: Project, routes: dict, message: str) -> str | Non
     options["qwen"].update({"qwen_auto_start": False, "qwen_tools": False,
                             "qwen_project_memory": False, "qwen_max_tokens": 16,
                             "qwen_system_prompt": "", "qwen_max_iterations": 1})
+    options["_model_purpose"] = "classifier"
+    if cfg.get("model_capabilities_mode") == "enforce":
+        options["qwen"]["qwen_enable_thinking"] = False
     try:
         result = QwenBackend().run(build_prompt(routes, message), None, None,
                                    project.root, options, lambda *_: None)

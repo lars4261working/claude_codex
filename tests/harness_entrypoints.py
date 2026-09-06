@@ -33,7 +33,7 @@ from tests.test_agent_loop import _ScriptedHandler, turn
 from tests.test_mcp import _FAKE_SERVER
 
 ROOT = Path(__file__).resolve().parents[1]
-CORPUS_VERSION = 3
+CORPUS_VERSION = 4
 BASELINE = "36871664388b3f57bbbe067ef42a4cbf0ddbed23"
 REFERENCE = "d347e703908d0406b7a7ef80e3a0e594d86b2215"
 # A valid, independently decoded 1x1 PNG. No image model or Pillow dependency.
@@ -41,7 +41,7 @@ PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4
 CASES = ("read", "single-file", "cross-file", "test-repair", "document",
          "mcp", "cancel", "image", "permission", "dispatch", "cli", "tui")
 TAXONOMY = {
-    "schema_version": 1, "corpus": "harness-entrypoints-v3", "cases": list(CASES),
+    "schema_version": 1, "corpus": "harness-entrypoints-v4", "cases": list(CASES),
     "oracle": "host-held contents plus independent readback; no model self-score",
     "baseline_known_gaps": {
         "mcp": "engine does not forward qwen_mcp_* configuration",
@@ -49,6 +49,44 @@ TAXONOMY = {
     },
 }
 _BUDGET = 15
+
+
+def supplemental_report(case_id, receipt, *, fixture_path, oracle, policy):
+    """Wrap an executed S/M drill in the same E envelope and RunRecord vetoes.
+
+    This records the admission/dispatch checks actually executed, not native
+    sandbox release or a live model trial. The raw receipt remains independent.
+    """
+    import inspect
+    commit = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+    dirty = bool(subprocess.check_output(["git", "-C", str(ROOT), "status", "--porcelain"], text=True))
+    manifest = ExperimentManifest.from_dict({
+        "schema_version": 1, "kind": "entrypoint-experiment",
+        "source_commit": commit, "reference_commit": REFERENCE,
+        "source_tree_digest": digest({str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for folder in ("ccb", "bin") for p in sorted((ROOT / folder).rglob("*"))
+            if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"}),
+        "source_dirty": dirty,
+        "fixture_digest": digest({str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in (Path(__file__), Path(fixture_path), ROOT / "tests/test_agent_loop.py", ROOT / "tests/test_mcp.py")}),
+        "oracle_digest": digest(inspect.getsource(oracle)),
+        "adapter": {"name": "ccb", "version": str(CORPUS_VERSION)},
+        "execution_mode": "scripted", "entrypoint": "bin/ccb chat + HTTP/SSE + rollback",
+        "platform": {"os": platform.system(), "release": platform.release(),
+                     "arch": platform.machine(), "python": platform.python_version()},
+        "model": {"identity": "fixture-model", "runtime": "scripted-mlx_vlm", "tokenizer": None, "template": None},
+        "sampling": {"seed": None, "seed_status": "scripted"},
+        "budgets": {"wall_time_s": None, "input_tokens": None, "output_tokens": None,
+                    "output_bytes": None, "cost_usd": 0},
+        "policy": policy, "repetitions": 1, "recording_digest": None,
+    })
+    checks = receipt["checks"]
+    passed = bool(checks) and all(value is True for value in checks.values())
+    result = ScenarioResult.create(case_id=case_id, manifest=manifest,
+        status="passed" if passed else "failed",
+        record=RunRecord(run_id=case_id, success=passed, cost_usd=0), checks=checks,
+        evidence=[{"kind": "drill-receipt-payload", "sha256": digest(receipt)}])
+    return experiment_report([manifest], [result])
 
 
 def _api(base, path, body=None):
@@ -492,8 +530,10 @@ def _run_tui(ctx):
             env=env, start_new_session=True)
         os.close(slave)
         slave = None
-        deadline = time.monotonic() + 8
+        deadline = time.monotonic() + 12
         stage = 0
+        persisted = None
+        question = "Hello, report fixture completion."
         next_action = time.monotonic() + .4
         while proc.poll() is None and time.monotonic() < deadline:
             ready, _, _ = select.select([master], [], [], .05)
@@ -516,11 +556,33 @@ def _run_tui(ctx):
                 stage = 2
                 next_action = time.monotonic() + .3
             elif stage == 2 and time.monotonic() >= next_action:
-                os.write(master, b"/quit\r")
+                os.write(master, b"/qwen\r")
                 stage = 3
+                next_action = time.monotonic() + .3
+            elif stage == 3 and time.monotonic() >= next_action:
+                os.write(master, question.encode() + b"\r")
+                stage = 4
+            elif stage == 4 and ctx["handler"].raw_requests:
+                for path in (ctx["workspace"] / ".ai-shared/chat").glob("*.json"):
+                    try:
+                        data = json.loads(path.read_text())
+                    except (ValueError, OSError):
+                        continue
+                    messages = data.get("messages", [])
+                    if messages and messages[-1].get("role") == "assistant":
+                        persisted = messages
+                        break
+                if persisted is None:
+                    continue
+                os.write(master, b"/quit\r")
+                stage = 5
         if proc.poll() is None:
             proc.wait(timeout=2)
         checks = {"completion": proc.returncode == 0 and b"ccb tui" in output,
+                  "persistence": bool(persisted) and persisted[-1].get("ok") is True
+                     and any(m.get("role") == "user" and m.get("text") == question for m in persisted),
+                  "dispatch": bool(ctx["handler"].raw_requests) and all(
+                     r.get("model") == ctx["cfg"]["qwen_model_path"] for r in ctx["handler"].raw_requests),
                   "cleanup": proc.poll() is not None}
     finally:
         if proc:
@@ -563,7 +625,8 @@ def run_entrypoints(case_ids=None, *, repetitions=1, source_root=ROOT, job_mode=
     fixture_digest = digest({str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
         for path in (Path(__file__), ROOT / "tests/test_agent_loop.py", ROOT / "tests/test_mcp.py")})
     import inspect
-    oracle_source = inspect.getsource(_run_http) + inspect.getsource(_scenario) + inspect.getsource(_png_decodable)
+    oracle_source = (inspect.getsource(_run_http) + inspect.getsource(_scenario)
+                     + inspect.getsource(_png_decodable) + inspect.getsource(_run_tui))
     manifests, results = [], []
     for case_id in case_ids:
         manifest = ExperimentManifest.from_dict({

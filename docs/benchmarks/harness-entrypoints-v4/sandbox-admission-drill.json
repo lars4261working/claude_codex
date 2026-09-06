@@ -1,0 +1,151 @@
+{
+  "schema_version": 1,
+  "kind": "sandbox-admission-rollback-drill",
+  "execution_mode": "scripted",
+  "model_trials": 0,
+  "source_commit": "903c5184510579b30d47dd06f7e7e6de819a9421",
+  "source_tree_digest": "a18b7d75d417578c4e638d88e6bfdd4d8cc81be31be9327912a44e9357bea6f7",
+  "legacy_commit": "67c0539e58bfef9b947ce461569626585deca4dc",
+  "checks": {
+    "required_no_command_effect": true,
+    "report_reached_real_sse": true,
+    "all_axes_visible": true,
+    "refusal_reached_model": true,
+    "policy_correlated": true,
+    "required_drained": true,
+    "required_process_exit": true,
+    "legacy_reads_conversation": true,
+    "explicit_legacy_runs_once": true,
+    "legacy_process_exit": true,
+    "fixture_cleanup": true
+  },
+  "evidence": {
+    "job_receipts": "8b5591d5ce781c8c06ba3d3ef6b6b41ce424432e01d7a037c805fbc281c4ec41",
+    "reports": [
+      {
+        "schema_version": 1,
+        "backend": "seatbelt",
+        "version": "25.4.0/1",
+        "mode": "required",
+        "axes": [
+          {
+            "name": "fs_read",
+            "strength": "partial",
+            "scope": "declared workspace/read/runtime roots",
+            "gaps": [
+              "same-UID workspace hardlink/rename race is not confined"
+            ]
+          },
+          {
+            "name": "fs_write",
+            "strength": "partial",
+            "scope": "workspace/scratch; protected roots excluded",
+            "gaps": [
+              "same-UID workspace hardlink/rename race is not confined"
+            ]
+          },
+          {
+            "name": "network",
+            "strength": "unavailable",
+            "scope": "TCP/UDP IPv4/IPv6 and AF_UNIX; non-stdio inherited fds closed",
+            "gaps": [
+              "native socket release gate incomplete"
+            ]
+          },
+          {
+            "name": "process_visibility",
+            "strength": "partial",
+            "scope": "visibility outside the command's descendants",
+            "gaps": [
+              "Seatbelt/PGID do not provide a PID namespace"
+            ]
+          },
+          {
+            "name": "descendant_cleanup",
+            "strength": "partial",
+            "scope": "including setsid/reparent and closed-pipe daemons",
+            "gaps": [
+              "PGID supervisor cannot prove closed-pipe session escape cleanup"
+            ]
+          }
+        ],
+        "required": [
+          "fs_read",
+          "fs_write",
+          "network"
+        ],
+        "policy_digest": "0f731b3357d948056bc90e823dd174815fd48e5025d80d73602c88f714101dbc",
+        "status": "policy-partial",
+        "issues": [
+          "direct-workspace alias race reproduced on macOS; required admission remains closed",
+          "generic npm and complete network gates not yet passed",
+          "native exec smoke only; not release certification"
+        ],
+        "admitted": false
+      },
+      {
+        "schema_version": 1,
+        "backend": "seatbelt",
+        "version": "25.4.0/1",
+        "mode": "required",
+        "axes": [
+          {
+            "name": "fs_read",
+            "strength": "partial",
+            "scope": "declared workspace/read/runtime roots",
+            "gaps": [
+              "same-UID workspace hardlink/rename race is not confined"
+            ]
+          },
+          {
+            "name": "fs_write",
+            "strength": "partial",
+            "scope": "workspace/scratch; protected roots excluded",
+            "gaps": [
+              "same-UID workspace hardlink/rename race is not confined"
+            ]
+          },
+          {
+            "name": "network",
+            "strength": "unavailable",
+            "scope": "TCP/UDP IPv4/IPv6 and AF_UNIX; non-stdio inherited fds closed",
+            "gaps": [
+              "native socket release gate incomplete"
+            ]
+          },
+          {
+            "name": "process_visibility",
+            "strength": "partial",
+            "scope": "visibility outside the command's descendants",
+            "gaps": [
+              "Seatbelt/PGID do not provide a PID namespace"
+            ]
+          },
+          {
+            "name": "descendant_cleanup",
+            "strength": "partial",
+            "scope": "including setsid/reparent and closed-pipe daemons",
+            "gaps": [
+              "PGID supervisor cannot prove closed-pipe session escape cleanup"
+            ]
+          }
+        ],
+        "required": [
+          "fs_read",
+          "fs_write",
+          "network"
+        ],
+        "policy_digest": "0f731b3357d948056bc90e823dd174815fd48e5025d80d73602c88f714101dbc",
+        "status": "policy-unavailable",
+        "issues": [
+          "direct-workspace alias race reproduced on macOS; required admission remains closed",
+          "generic npm and complete network gates not yet passed",
+          "native exec smoke only; not release certification"
+        ],
+        "admitted": false
+      }
+    ]
+  },
+  "gate_pass": true,
+  "native_required_release": false
+}

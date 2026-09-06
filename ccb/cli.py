@@ -56,6 +56,8 @@ def main(argv: list[str] | None = None) -> int:
         project._tool_registry_override = args.tool_registry
     if args.command in {"chat", "tui"} and args.process_sandbox is not None:
         project._process_sandbox_override = args.process_sandbox
+    if args.command in {"chat", "tui"} and args.model_capabilities is not None:
+        project._model_capabilities_override = args.model_capabilities
     # status 唯讀，不自動建立；其餘使用指令會自動建立 .ai-shared/（像 claude/codex 一樣即開即用）
     if args.command not in ("init", "status", "tools", "route"):
         _auto_init(project)
@@ -158,10 +160,24 @@ def _cmd_watch(project: Project, args) -> None:
         info("停止監看。")
 
 
+def _print_capabilities(project):
+    from .model_profiles import capability_catalog, project_config
+    catalog = capability_catalog(project_config(project))
+    print(f"模型能力模式      {catalog['mode']}（{catalog['revision'][:12]}）")
+    for backend, entry in catalog["backends"].items():
+        effort = entry["effort"]
+        print(f"{backend} effort     {effort.get('dispatch', '能力設定無效')}")
+        if effort.get("status") == "unverified-passthrough":
+            print("                  此模型支援未驗證，CLI 拒絕時直接回報")
+        for reason in entry["reasons"]:
+            print("                  " + reason)
+
+
 def _cmd_status(project: Project) -> None:
     cfg = project.config
     state = project.load_state()
     handoff = Handoff(project)
+    _print_capabilities(project)
 
     print(f"ccb v{__version__}")
     print(f"專案根目錄        {project.root}")
@@ -225,6 +241,7 @@ def _cmd_tools(project: Project) -> None:
     from .agent.sandbox import PERMISSION_LEVELS, Workspace
     from .agent.tools import PARENT_TOOLS, TOOL_SPECS, available_tools
 
+    _print_capabilities(project)
     cfg = project.config
     enabled = bool(cfg.get("qwen_tools", True))
     permission = str(cfg.get("qwen_permission") or "workspace-write")
@@ -455,6 +472,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("chat", help="統一對話介面（網頁）：隨時切換後端與模型，免複製上下文")
     p.add_argument("-p", "--port", type=int, default=8765, help="埠號（預設 8765）")
     p.add_argument("--no-browser", action="store_true", help="不自動開瀏覽器")
+    p.add_argument("--model-capabilities", choices=("legacy", "observe", "enforce"),
+                   help="本次啟動的模型能力模式；不改原生設定或載入模型探測")
     p.add_argument("--process-sandbox", choices=("legacy", "required"),
                    help="程序隔離要求；原生限制未通過時 required 拒絕執行")
     p.add_argument("--tool-registry", choices=("legacy", "observe", "enforce"),
@@ -463,6 +482,8 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="本次啟動的工作管理模式；不修改專案設定")
 
     p = sub.add_parser("tui", help="統一對話介面（終端）：同 chat 但留在命令列，不開瀏覽器")
+    p.add_argument("--model-capabilities", choices=("legacy", "observe", "enforce"),
+                   help="本次啟動的模型能力模式；不改原生設定或載入模型探測")
     p.add_argument("--process-sandbox", choices=("legacy", "required"),
                    help="程序隔離要求；原生限制未通過時 required 拒絕執行")
     p.add_argument("--tool-registry", choices=("legacy", "observe", "enforce"),

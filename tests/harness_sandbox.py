@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 from tests.harness_entrypoints import (ROOT, Events, _api, _process, _stop_process,
-                                       _wait, fixture, turn)
+                                       _wait, fixture, turn, supplemental_report)
 from ccb.agent.experiments import digest
 
 
@@ -76,10 +76,20 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--legacy-source", type=Path, default=ROOT)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--experiment-output", type=Path)
     args = parser.parse_args()
     if args.output.exists():
         parser.error("output already exists; choose a new immutable report path")
+    if args.experiment_output and (args.experiment_output.exists() or args.experiment_output==args.output):
+        parser.error("experiment output must be a new independent path")
     result = run_admission_drill(legacy_source_root=args.legacy_source)
+    if args.experiment_output:
+        report = supplemental_report("sandbox-admission-refusal-and-rollback", result,
+            fixture_path=Path(__file__), oracle=run_admission_drill,
+            policy={"job_runtime_mode":"enforce","qwen_tool_registry_mode":"enforce",
+                    "sandbox":"required","native_release_ready":False})
+        with args.experiment_output.open("x") as stream:
+            stream.write(json.dumps(report,ensure_ascii=False,indent=2)+"\n")
     with args.output.open("x") as stream:
         json.dump(result, stream, ensure_ascii=False, indent=2)
         stream.write("\n")

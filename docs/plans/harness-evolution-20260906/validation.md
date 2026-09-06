@@ -1,6 +1,6 @@
 # 驗收矩陣與實驗規則
 
-本文件定義未來實作的 gate；除「本輪已執行」表以外，所有新版情境均尚未執行。需求代號對應五份 change 中 spec.md 的 J1–J9、T1–T7、S1–S6、M1–M6、E1–E6，不代表 tasks 已完成。
+本文件保存規劃時定義的 gate。後續執行結果見[實作交付紀錄](implementation.md)與各 benchmark receipt；下方「本輪已執行」表為初始規劃的歷史紀錄。需求代號對應五份 change 中 spec.md 的 J1–J9、T1–T7、S1–S6、M1–M6、E1–E6。
 
 ## 本輪已執行的基準
 

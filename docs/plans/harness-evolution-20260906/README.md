@@ -1,6 +1,6 @@
 # ccb Harness 演進計畫
 
-狀態：研究與規劃完成，可供後續實作審閱；本批只提交文件，未實作新功能、未啟用新設定。
+狀態（2026-09-06 更新）：J 統一工作、T 工具生命週期及 M 模型能力已實作並驗收；E 的本機真入口已接通。S 已有拒絕不完整隔離的介面，原生 release gate 尚未通過。完整現況、啟用方式與版本見[實作交付紀錄](implementation.md)。下方保留原始研究與分階段設計。
 日期：2026-09-06。ccb 基準：36871664388b3f57bbbe067ef42a4cbf0ddbed23。
 參考：deepseek-harness d347e703908d0406b7a7ef80e3a0e594d86b2215（2026-09-04）。
 
@@ -8,8 +8,7 @@
 
 保留 Python 標準庫核心、Claude/Codex 原生 session 交接、既有 MLX 與圖片整合。逐步抽出共用工作與工具介面，將 OS sandbox 與模型能力表接到真正執行入口，所有進步都以同一組效果驗證比較。沒有採用 Cordis／TypeScript 全面重寫，也沒有推論哪個模型較強。
 
-本輪交付五份 OpenSpec change；其 tasks 都是尚未執行的實作工作。OpenSpec 的 artifact done 只代表規格檔齊備，不表示功能完成。後續 Skills／LSP 的範圍與啟動條件在本文件，另開 change 實作。
-五案共有 35 項需求、100 個驗收 scenario、130 個未勾選的實作 task；每案都有 proposal、design、specs、tasks。五案均通過 openspec validate --strict，文件內部連結與任務／scenario 結構亦已檢查。
+初始規劃交付五份 OpenSpec change，共 35 項需求、100 個驗收 scenario、130 個 task。後续實作進度以各 tasks.md 勾選與驗收紀錄為準；artifact done 只代表規格檔齊備。後續 Skills／LSP 仍另開 change 實作。
 
 ## 閱讀順序
 
@@ -52,7 +51,7 @@ M 的資料模型研究可獨立進行；實作時 engine/config/backends/loop �
 | M1/M2 | profile observer → 實際派送與 UI | request/tokenizer/模型 identity 一致，版本預算完整重設 |
 | E 結案 | 持續套用固定 fixtures、可選兩套框架 live 比較 | 程式實測與真模型實驗分清楚；無資料的格子保持未執行 |
 
-每個切片獨立 commit；切片回歸後才建立階段 checkpoint tag。這些階段 tag 尚未建立，不預先把未驗收程式標成 stable。
+每個切片獨立 commit；切片回歸後建立階段 checkpoint tag。已保存 E foundation、J2/J complete、T1/T complete、S foundation、M1/M2；S foundation 的 tag 不代表原生隔離已可啟用。
 
 ## 與既有 OpenSpec 的關係
 
@@ -63,7 +62,7 @@ M 的資料模型研究可獨立進行；實作時 engine/config/backends/loop �
 - add-backend-effort-control、fix-stale-variant-budgets、add-artifact-import 等已完成 change 保持原狀，本輪不代為 archive。
 - 現有 [平台待辦](../../QWEN_AGENT_PLATFORM_TODO.md) 的 M1 對應 J；M2 的 registry 部分對應 T；M4 留給 LSP；M5 只吸收受信任內部 lifecycle 介面，外部 shell hooks／marketplace 仍未開放。
 
-舊 openspec/project.md 的 Non-goals 仍寫「不做多代理／不讓 Qwen 生圖／不做 OS sandbox」，與目前 worker／生圖程式和較新的架構文件不一致。實作前須有單獨的文件校正 task；本計畫以具體原始碼和新規格為準，沒有將這些舊句子當作現況或授權障礙。
+初始研究發現 openspec/project.md 的舊 Non-goals 與既有 worker／生圖程式不一致；已在實作前以獨立文件 commit 校正。
 
 ## 第二階段：Qwen Skills 與 LSP
 
@@ -87,7 +86,7 @@ M 的資料模型研究可獨立進行；實作時 engine/config/backends/loop �
 - 驗收：真實小型 Python/TypeScript fixture、重新讀檔確認版本、取消後 server/query ownership 正確、query 結束不誤殺共用 server。
 - 建議下一份 change：add-workspace-lsp；效能與正確性通過後才考慮寫入能力。
 
-## 本輪完成的研究驗證
+## 規劃階段的歷史驗證
 
 - 已在隔離 worktree 執行原始碼基線：1174 tests，1170 passed，4 skipped，151.700 秒。
 - 四個 skip 是 image_root 的 Pillow／Qwen-mflux 外部環境缺席；沒有宣稱真生圖／真模型已驗證。

@@ -24,6 +24,9 @@ API：
 
 from __future__ import annotations
 
+from ..model_profiles import capability_catalog, project_config, mode_for
+from ..config import EFFORT_SETTINGS
+
 import json
 import queue
 import threading
@@ -94,6 +97,9 @@ class ChatServer:
             "conversations": Conversation.list_all(self.chat_dir),
             "current": self.conv.to_dict(),
             "busy": self.busy,
+            "capabilities": self.capabilities(),
+            "model_profile": (self.control.model_profile.reference()
+                              if self.busy and self.control.model_profile is not None else None),
             "default_models": {
                 "claude": cfg.get("claude_model") or "",
                 "codex": cfg.get("codex_model") or "",
@@ -152,7 +158,14 @@ class ChatServer:
               "qwen_enable_thinking", "qwen_show_thinking", "auto_compact",
               "image_preview_enabled")
 
-    def settings(self) -> dict:
+    def capabilities(self, selections=None) -> dict:
+        if selections is None:
+            ui = self.conv.ui or {}
+            selections = ({ui["mode"]:ui.get("model") or None}
+                          if ui.get("mode") in EFFORT_SETTINGS else {})
+        return capability_catalog(project_config(self.project), selections)
+
+    def settings(self, selections=None) -> dict:
         """給設定面板的完整狀態。"""
         from .. import prompts
         cfg = self.project.config
@@ -176,6 +189,7 @@ class ChatServer:
                 "context_window_tokens": cfg.get("context_window_tokens", 120000)}
         for key in list(self._ENUMS) + list(self._BOOLS):
             data[key] = cfg.get(key)
+        data["capabilities"] = self.capabilities(selections)
         data["qwen_model_variants"] = {}
         for variant, key in backends.MODEL_VARIANTS.items():
             path = Path(str(cfg.get(key) or "")).expanduser()
@@ -185,7 +199,7 @@ class ChatServer:
             }
         return data
 
-    def update_settings(self, patch: dict) -> tuple[bool, str]:
+    def update_settings(self, patch: dict, selections=None) -> tuple[bool, str]:
         """套用設定變更。回傳 (成功, 訊息)。"""
         from .. import prompts
         from ..initproj import apply_prompt_profile
@@ -240,6 +254,15 @@ class ChatServer:
         if "qwen_model_variant" in clean:
             clean.update(variant_settings(clean["qwen_model_variant"]))
 
+        candidate = {**project_config(self.project), **clean}
+        if mode_for(candidate) == "enforce":
+            catalog = capability_catalog(candidate, selections)
+            for backend, (key, _, _) in EFFORT_SETTINGS.items():
+                if key in clean:
+                    entry = catalog["backends"][backend]
+                    allowed = [item["value"] for item in entry["effort"]["options"]]
+                    if clean[key] not in allowed:
+                        return False, f"{backend} 所選模型不支援此 effort；請從能力選單選擇"
         try:
             self.project.update_config(clean)
         except OSError as exc:
@@ -600,8 +623,10 @@ def serve(project: Project, port: int = 8765, open_browser: bool = True) -> None
                 self.wfile.write(body)
             elif self.path == "/api/state":
                 self._json(hub.state())
-            elif self.path == "/api/settings":
-                self._json(hub.settings())
+            elif urlsplit(self.path).path == "/api/settings":
+                self._json(hub.settings(self._model_selection()))
+            elif urlsplit(self.path).path == "/api/capabilities":
+                self._json(hub.capabilities(self._model_selection()))
             elif urlsplit(self.path).path == "/api/jobs":
                 raw = (parse_qs(urlsplit(self.path).query).get("cursor") or [""])[0]
                 if len(raw) > 2048:
@@ -746,7 +771,7 @@ def serve(project: Project, port: int = 8765, open_browser: bool = True) -> None
                 done, error = hub.cancel_image(job_id)
                 self._json({"ok": done, **({"error": error} if error else {})},
                            202 if done else 404)
-            elif self.path == "/api/settings":
+            elif urlsplit(self.path).path == "/api/settings":
                 self._handle_settings(body)
             elif self.path == "/api/stop":
                 hub.stop_current()
@@ -780,12 +805,19 @@ def serve(project: Project, port: int = 8765, open_browser: bool = True) -> None
             hub.broadcast({"type": "conv_changed"})   # 其他分頁重新同步
             self._json(hub.state())
 
+        def _model_selection(self):
+            query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            backend = (query.get("backend") or [""])[0]
+            model = (query.get("model") or [""])[0]
+            return {backend:model or None} if backend in EFFORT_SETTINGS and len(model) <= 1024 else None
+
         def _handle_settings(self, body: dict) -> None:
-            done, message = hub.update_settings(body)
+            selections = self._model_selection()
+            done, message = hub.update_settings(body, selections)
             if not done:
                 return self._json({"error": message}, 400)
             hub.broadcast({"type": "settings_changed"})
-            self._json({"ok": True, "message": message, "settings": hub.settings()})
+            self._json({"ok": True, "message": message, "settings": hub.settings(selections)})
 
         def _handle_send(self, body: dict) -> None:
             text = str(body.get("text", "")).strip()

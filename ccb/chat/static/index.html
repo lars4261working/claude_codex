@@ -178,7 +178,8 @@
     border-radius: 8px; padding: 6px 8px; font-size: 13px;
   }
   #modelInput { width: 150px; }
-  #status { margin-left: auto; font-size: 13px; color: var(--dim); display: flex; gap: 8px; align-items: center; }
+  #status { margin-left: auto; width: 100%; font-size: 13px; color: var(--dim); display: flex; flex-wrap: wrap; gap: 4px 8px; justify-content: flex-end; align-items: center; }
+  #capabilityNote { flex-basis: 100%; font-size: 12px; line-height: 1.5; text-align: right; overflow-wrap: anywhere; }
   #stopBtn { background: var(--err); color: #fff; border: 0; border-radius: 8px; padding: 6px 12px; cursor: pointer; display: none; }
   #inputRow { display: flex; gap: 8px; align-items: flex-end; }
   #imageJobs, #runtimeJobs { display: none; gap: 6px; margin: 0 0 8px; flex-direction: column; }
@@ -211,6 +212,23 @@
              border-top-color: transparent; border-radius: 50%;
              animation: spin .8s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
+  #controls select { max-width: 100%; }
+  @media (max-width: 640px) {
+    body { flex-direction: column; }
+    #sidebar { width: 100%; min-width: 0; flex-shrink: 0; display: grid;
+               grid-template-columns: 1fr auto auto; border-bottom: 1px solid var(--border); }
+    #sidebar h1 { margin: 10px; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    #newBtn, #settingsBtn { margin: 6px 5px; white-space: nowrap; padding: 6px; }
+    #convList { grid-column: 1 / -1; display: flex; max-height: 42px; overflow-x: auto; }
+    .convItem { flex-shrink: 0; max-width: 180px; }
+    #main { min-height: 0; }
+    #messages { padding: 14px 12px; }
+    #composer { padding: 10px 12px; }
+    #capabilityNote { text-align: left; }
+    .modal { padding: 12px; }
+    .modal select { min-width: 0; max-width: 100%; }
+    .row .note { margin-left: 0; }
+  }
 </style>
 </head>
 <body>
@@ -249,7 +267,7 @@
       <!-- 思考強度沒有「單次覆寫」：改它就是改設定（和 TUI 的 /effort 同一份），
            放在這裡是為了讓「現在想多深」永遠看得到，不必開設定面板 -->
       <select id="effortSelect" title="思考強度"></select>
-      <div id="status"><span id="statusText"></span><button id="stopBtn">停止</button></div>
+      <div id="status"><span id="statusText"></span><span id="capabilityNote" class="note" aria-live="polite"></span><button id="stopBtn">停止</button></div>
     </div>
     <div id="inputRow">
       <textarea id="textInput" placeholder="輸入訊息…（Enter 送出，Shift+Enter 換行）"></textarea>
@@ -301,13 +319,7 @@
       <legend>本機 Qwen 的工具層</legend>
       <div class="row">
         <label for="setQwenVariant">模型權重</label>
-        <select id="setQwenVariant">
-          <option value="original">原始 BF16（MLX-VLM）</option>
-          <option value="mlx_8bit">MLX 8-bit</option>
-          <option value="mlx_6bit">MLX 6-bit（建議）</option>
-          <option value="flash_next">Flash-Next MoE 4-bit（96 GiB）</option>
-          <option value="flash_next_reap">Flash-Next REAP-288（68 GiB）</option>
-        </select>
+        <select id="setQwenVariant"></select>
       </div>
       <div class="row"><div class="note" id="qwenVariantNote"></div></div>
       <div class="row">
@@ -370,11 +382,7 @@
       </div>
       <div class="row">
         <label for="setEffort">Qwen 思考強度</label>
-        <select id="setEffort">
-          <option value="low">low → reasoning_effort=low（簡短，本機建議）</option>
-          <option value="medium">medium → reasoning_effort=medium</option>
-          <option value="xhigh">xhigh → reasoning_effort=xhigh（很慢，本機不建議）</option>
-        </select>
+        <select id="setEffort"></select>
       </div>
       <div class="row">
         <label for="setShowThink">顯示思考</label>
@@ -449,25 +457,11 @@
       <legend>Claude / Codex 的思考強度</legend>
       <div class="row">
         <label for="setClaudeEffort">Claude</label>
-        <select id="setClaudeEffort">
-          <option value="">預設 → 不帶 --effort（用 claude 自己的）</option>
-          <option value="low">low → --effort low（最快、最省額度）</option>
-          <option value="medium">medium → --effort medium</option>
-          <option value="high">high → --effort high（難題建議）</option>
-          <option value="xhigh">xhigh → --effort xhigh</option>
-          <option value="max">max → --effort max（最慢、最耗額度）</option>
-        </select>
+        <select id="setClaudeEffort"></select>
       </div>
       <div class="row">
         <label for="setCodexEffort">Codex</label>
-        <select id="setCodexEffort">
-          <option value="">預設 → 不帶 -c（用 ~/.codex/config.toml）</option>
-          <option value="minimal">minimal → -c model_reasoning_effort=minimal</option>
-          <option value="low">low → -c model_reasoning_effort=low</option>
-          <option value="medium">medium → -c model_reasoning_effort=medium</option>
-          <option value="high">high → -c model_reasoning_effort=high（難題建議）</option>
-          <option value="xhigh">xhigh → -c model_reasoning_effort=xhigh（不支援會 400）</option>
-        </select>
+        <select id="setCodexEffort"></select>
       </div>
       <div class="row"><div class="note">越高越慢也越貴。「預設」就完全不帶參數，
         跟你在終端機直接跑 claude / codex 的行為一樣。這一組設定和輸入列的
@@ -484,15 +478,14 @@
 <script>
 "use strict";
 // ---------------- 狀態 ----------------
-const MODELS = {
-  claude: ["opus", "sonnet", "haiku"],
-  codex:  ["gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.6-codex", "gpt-5", "gpt-5-codex"],
-  qwen:   ["Qwen3.8-27B"],
-};
+let MODELS = {};
+let capabilityCatalog = null;
+let activeModelProfile = null;
+let capabilityRequest = 0;
 let backend = "auto";   // 預設自動路由（找檔案→Sonnet、生圖→Codex…）
 let busy = false;
 let currentId = null;
-let defaultModels = { claude: "", codex: "", qwen: "Qwen3.8-27B" };
+let defaultModels = { claude: "", codex: "", qwen: "" };
 let modelChoice = { claude: "", codex: "", qwen: "" }; // 使用者手動選過的模型（每後端記住）
 let pendingBubble = null;                       // 進行中的 assistant 泡泡
 let streamMeta = { backend: "claude", model: "" }; // 進行中串流的真實後端（勿用 UI 選取值）
@@ -827,15 +820,18 @@ function setBackend(b) {
   $("permSelect").style.display = b === "claude" ? "" : "none";
   $("sandboxSelect").style.display = b === "codex" ? "" : "none";
   $("modelInput").style.display = isAuto ? "none" : "";
+  $("modelInput").readOnly = b === "qwen";
   renderEffortSelect(b);
   if (isAuto) return;
   const list = $("modelList");
-  list.innerHTML = MODELS[b].map(m => `<option value="${m}">`).join("");
+  list.innerHTML = (MODELS[b] || []).map(m => `<option value="${esc(m)}">`).join("");
   $("modelInput").value = modelChoice[b] || defaultModels[b] || "";
+  refreshCapabilities();
 }
 
 function setBusy(on, label) {
   busy = on;
+  renderCapabilityNote();
   // 圖片 manager 可以安全地 serial queue 多張；一般模型回覆仍維持一次一則。
   $("sendBtn").disabled = on && !hasActiveImageJobs();
   $("stopBtn").style.display = on ? "" : "none";
@@ -1017,6 +1013,8 @@ function renderState(st) {
     appliedDefaults = true;
   }
   if (st.default_effort) effortNow = st.default_effort;
+  applyCapabilities(st.capabilities);
+  activeModelProfile = st.model_profile || null;
   qwenThinking = !!st.qwen_thinking;
   renderEffortSelect(backend);
   currentId = st.current.id;
@@ -1026,7 +1024,8 @@ function renderState(st) {
   const savedUi = st.current.ui || {};
   if (savedUi.mode) {
     backend = savedUi.mode;
-    if (savedUi.model) modelChoice[backend] = savedUi.model;
+    if (savedUi.model && backend !== "qwen") modelChoice[backend] = savedUi.model;
+    if (backend === "qwen") modelChoice.qwen = "";
   }
   renderSidebar(st);
   // 訊息
@@ -1104,7 +1103,7 @@ function connectSSE() {
     if (ev.type === "settings_changed") {
       // 別的分頁改了設定：面板開著就同步，關著的話下次開會重抓
       if ($("settingsMask").classList.contains("on"))
-        api("/api/settings").then(renderSettings);
+        api("/api/settings" + modelQuery()).then(renderSettings);
       return;
     }
     if (ev.type === "image_job") {
@@ -1141,6 +1140,9 @@ function connectSSE() {
       streamMeta = { backend: ev.backend, model: ev.model };
       startPending(ev.backend, ev.model);
       setBusy(true, `${backendLabel(ev.backend)} 回覆中…`);
+    } else if (ev.type === "model_profile") {
+      activeModelProfile = ev.payload;
+      renderCapabilityNote();
     } else if (ev.type === "delta") {
       pendingDelta(ev.payload);
     } else if (ev.type === "activity") {
@@ -1165,6 +1167,8 @@ function connectSSE() {
     } else if (ev.type === "image_preview") {
       pendingPreview(ev.payload);
     } else if (ev.type === "assistant_done") {
+      activeModelProfile = null;
+      renderCapabilityNote();
       finishPending(ev);
       setBusy(false);
       api("/api/state").then(renderSidebar);   // 更新側欄標題/排序，不重畫訊息區
@@ -1178,6 +1182,7 @@ document.querySelectorAll("#backendSeg button").forEach(btn =>
   btn.onclick = () => { setBackend(btn.dataset.b); });
 $("modelInput").addEventListener("change", () => {
   modelChoice[backend] = $("modelInput").value.trim();
+  refreshCapabilities();
 });
 $("sendBtn").onclick = send;
 $("stopBtn").onclick = () => api("/api/stop", {});
@@ -1212,18 +1217,66 @@ const BIAS_NOTE = {
 };
 
 // 思考強度：值 → 顯示文字（含「會送出什麼」，只寫 high 看不出有沒有生效）
-const EFFORTS = {
-  claude: [["", "🧠 預設（不帶 --effort）"], ["low", "🧠 low"],
-           ["medium", "🧠 medium"], ["high", "🧠 high"],
-           ["xhigh", "🧠 xhigh"], ["max", "🧠 max"]],
-  codex: [["", "🧠 預設（不帶 -c）"], ["minimal", "🧠 minimal"],
-          ["low", "🧠 low"], ["medium", "🧠 medium"], ["high", "🧠 high"],
-          ["xhigh", "🧠 xhigh"]],
-  qwen: [["low", "🧠 low"], ["medium", "🧠 medium"], ["xhigh", "🧠 xhigh"]],
-};
-const EFFORT_KEYS = { claude: "claude_effort", codex: "codex_effort",
-                      qwen: "qwen_reasoning_effort" };
-let effortNow = { claude: "", codex: "", qwen: "low" };
+let EFFORTS = {};
+let EFFORT_KEYS = {};
+let effortNow = {};
+
+function modelQuery() {
+  if (!capabilityCatalog?.backends?.[backend]) return "";
+  return "?" + new URLSearchParams({backend, model: modelChoice[backend] || defaultModels[backend] || ""});
+}
+
+function applyCapabilities(catalog) {
+  if (!catalog || catalog.schema_version !== 1) return;
+  capabilityCatalog = catalog;
+  MODELS = {...catalog.models, qwen: [defaultModels.qwen].filter(Boolean)};
+  EFFORTS = {};
+  EFFORT_KEYS = {};
+  const ids = {claude:"setClaudeEffort", codex:"setCodexEffort", qwen:"setEffort"};
+  for (const [name, entry] of Object.entries(catalog.backends || {})) {
+    const effort = entry.effort;
+    EFFORTS[name] = effort.options.map(item => [item.value, item.label]);
+    EFFORT_KEYS[name] = effort.key;
+    effortNow[name] = effort.selected;
+    const select = $(ids[name]);
+    select.innerHTML = effort.options.map(item =>
+      `<option value="${esc(item.value)}">${esc(item.label)}</option>`).join("");
+    select.value = effort.selected;
+    select.title = entry.reasons.join("；");
+  }
+  $("setQwenVariant").innerHTML = Object.entries(catalog.variants || {}).map(([value, item]) =>
+    `<option value="${esc(value)}">${esc(item.name)}（${esc(item.size)}${item.available ? "" : "，尚未下載"}）</option>`).join("");
+  $("setQwenVariant").value = catalog.backends.qwen?.profile?.model.variant || "";
+  renderCapabilityNote();
+}
+
+function renderCapabilityNote() {
+  const entry = capabilityCatalog?.backends?.[backend];
+  const note = $("capabilityNote");
+  if (activeModelProfile && busy) {
+    note.textContent = `本回合 ${activeModelProfile.backend} · effort 偏好 ${activeModelProfile.wire_effort || "未指定"}（設定變更於下一回合生效）`;
+    note.title = activeModelProfile.revision;
+  } else if (entry) {
+    const unknown = entry.effort.status === "unverified-passthrough" ? "；此模型支援未驗證" : "";
+    note.textContent = (entry.effort.dispatch || entry.error || "") + unknown +
+      (entry.reasons.length ? "；" + entry.reasons.join("；") : "");
+    note.title = entry.revision || "";
+  } else {
+    note.textContent = "";
+  }
+}
+
+async function refreshCapabilities() {
+  const request = ++capabilityRequest;
+  if (!capabilityCatalog) return;
+  $("effortSelect").disabled = true;
+  const catalog = await api("/api/capabilities" + modelQuery());
+  if (request !== capabilityRequest) return;
+  applyCapabilities(catalog);
+  renderEffortSelect(backend);
+  $("effortSelect").disabled = false;
+}
+
 let qwenThinking = false;
 
 function renderEffortSelect(b) {
@@ -1234,6 +1287,7 @@ function renderEffortSelect(b) {
   sel.innerHTML = EFFORTS[b].map(([v, label]) =>
     `<option value="${v}">${esc(label)}</option>`).join("");
   sel.value = effortNow[b] || "";
+  renderCapabilityNote();
   // Qwen 關著思考時那個值不會送出去，標出來才不會以為調了有生效
   const off = b === "qwen" && !qwenThinking;
   sel.title = off ? "思考強度（Qwen 未開思考模式，不會送出）" : "思考強度";
@@ -1241,6 +1295,7 @@ function renderEffortSelect(b) {
 }
 
 function renderSettings(s) {
+  applyCapabilities(s.capabilities);
   // 取向
   const sel = $("setProfile");
   sel.innerHTML = '<option value="">（不套用，各後端維持預設取向）</option>' +
@@ -1267,6 +1322,13 @@ function renderSettings(s) {
 
   // Qwen 工具層
   const variant = s.qwen_model_variant || "original";
+  const variantName = capabilityCatalog?.variants?.[variant]?.name;
+  if (variantName) {
+    defaultModels.qwen = variantName;
+    MODELS.qwen = [variantName];
+    modelChoice.qwen = "";
+    if (backend === "qwen") $("modelInput").value = variantName;
+  }
   $("setQwenVariant").value = variant;
   const variantInfo = (s.qwen_model_variants || {})[variant] || {};
   $("qwenVariantNote").textContent = variantInfo.available
@@ -1280,7 +1342,7 @@ function renderSettings(s) {
   $("setNet").value = s.qwen_allow_network ? "on" : "off";
   $("setMemory").value = s.qwen_project_memory ? "on" : "off";
   $("setThink").value = s.qwen_enable_thinking ? "on" : "off";
-  $("setEffort").value = s.qwen_reasoning_effort || "low";
+  $("setEffort").value = effortNow.qwen || "";
   $("setShowThink").value = s.qwen_show_thinking ? "on" : "off";
   $("setImagePreview").value = s.image_preview_enabled ? "on" : "off";
   $("setEffort").disabled = !s.qwen_enable_thinking;
@@ -1291,6 +1353,12 @@ function renderSettings(s) {
   $("setWindow").disabled = !s.auto_compact;
   $("ctxNote").textContent =
     "純文字與工具 schema 使用 Qwen tokenizer/chat template 精確計數；圖片請求由 MLX input-token 端點計數。不可用時會明確標成估算。";
+  const profile = capabilityCatalog?.backends?.qwen?.profile;
+  if (profile) {
+    $("ctxNote").textContent += ` 模型宣告上限：${profile.model.context.value ?? "未知"} tokens；目前輸入預算 ${profile.context_tokens ?? "未知"} tokens。字元限制另計。`;
+    if (profile.resources.resident.value != null)
+      $("ctxNote").textContent += ` 既有本機記憶體紀錄：${profile.resources.resident.value} GiB（非本次量測）。`;
+  }
   const qwarn = [];
   if (variantInfo.available === false)
     qwarn.push("⚠ 選定的 Qwen MLX 模型目錄尚不存在；第一次使用時會拒絕啟動並顯示缺少的路徑。");
@@ -1308,11 +1376,10 @@ function renderSettings(s) {
   // Claude / Codex 預設權限（同步到下方輸入列的選單）
   $("setClaudePerm").value = s.claude_permission || "acceptEdits";
   $("setSandbox").value = s.codex_sandbox || "workspace-write";
-  $("setClaudeEffort").value = s.claude_effort || "";
-  $("setCodexEffort").value = s.codex_effort || "";
+  $("setClaudeEffort").value = effortNow.claude || "";
+  $("setCodexEffort").value = effortNow.codex || "";
   // 設定面板與輸入列的 🧠 是同一份設定，改完要立刻對上
-  effortNow = { claude: s.claude_effort || "", codex: s.codex_effort || "",
-                qwen: s.qwen_reasoning_effort || "low" };
+
   qwenThinking = !!s.qwen_enable_thinking;
   renderEffortSelect(backend);
   $("permSelect").value = s.claude_permission || "acceptEdits";
@@ -1322,7 +1389,7 @@ function renderSettings(s) {
 async function applySetting(patch) {
   const msg = $("settingsMsg");
   msg.textContent = "套用中…";
-  const res = await api("/api/settings", patch);
+  const res = await api("/api/settings" + modelQuery(), patch);
   if (res.error) { msg.textContent = "✕ " + res.error; return; }
   msg.textContent = "✓ " + (res.message || "已套用");
   if (res.settings) renderSettings(res.settings);
@@ -1330,7 +1397,7 @@ async function applySetting(patch) {
 
 async function openSettings() {
   $("settingsMsg").textContent = "";
-  renderSettings(await api("/api/settings"));
+  renderSettings(await api("/api/settings" + modelQuery()));
   $("settingsMask").classList.add("on");
 }
 function closeSettings() { $("settingsMask").classList.remove("on"); }

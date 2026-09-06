@@ -304,6 +304,50 @@ class MlxClient:
         self._response = None
         self._closed = False
         self._scope = None
+        self.model_profile = None
+        self.profile_observer = None
+        self.profile_token_counter = None
+
+    def _profile_payload(self, payload, sampling, *, counting=False):
+        profile = self.model_profile
+        if profile is None or profile.mode == "legacy":
+            return payload
+        from ..model_profiles import expected_sampling, observation, validate_local_identity, ProfileError
+        try:
+            validate_local_identity(profile)
+        except ProfileError as exc:
+            raise ClientError(str(exc)) from exc
+        expected = expected_sampling(profile, sampling)
+        translated = to_vlm_sampling(expected) if self.flavor == "mlx_vlm" else expected
+        chosen = dict(payload)
+        if profile.mode == "enforce":
+            if self.flavor != profile.runtime.flavor:
+                raise ClientError("模型 profile 與實際 runtime 不一致")
+            chosen["model"] = profile.wire_model
+            if self.flavor == "mlx_vlm":
+                chosen.pop("reasoning_effort", None)
+                for key in ("enable_thinking", "reasoning_effort"):
+                    if key in translated:
+                        chosen[key] = translated[key]
+            else:
+                chosen["chat_template_kwargs"] = translated["chat_template_kwargs"]
+            if not counting and "max_tokens" in translated:
+                chosen["max_tokens"] = translated["max_tokens"]
+            if chosen.get("tools") and profile.tools is False:
+                raise ClientError("所選模型能力或本機資源策略不支援工具")
+        def fields(data):
+            kwargs = data if self.flavor == "mlx_vlm" else data.get("chat_template_kwargs", {})
+            out = {"model":data.get("model"), "thinking":kwargs.get("enable_thinking"),
+                   "effort":kwargs.get("reasoning_effort"), "runtime":self.flavor}
+            if not counting:
+                out["max_tokens"] = data.get("max_tokens")
+            return out
+        expected_fields = fields({"model":profile.wire_model, **translated})
+        expected_fields["runtime"] = profile.runtime.flavor
+        if callable(self.profile_observer):
+            self.profile_observer(observation(profile, "input-tokens" if counting else "chat-http",
+                                               fields(chosen), expected_fields))
+        return chosen
 
     def close(self) -> None:
         """Cancel this client's request without unloading the shared service."""
@@ -350,6 +394,12 @@ class MlxClient:
                        if self.flavor == "mlx_vlm" else (sampling or {}))
         if tools:
             payload["tools"] = tools
+        payload = self._profile_payload(payload, sampling)
+        if callable(self.profile_token_counter):
+            count = self.profile_token_counter(messages, tools, sampling)
+            cap = self.model_profile.context_tokens
+            if count.exact and cap and count.tokens > cap:
+                raise ClientError(f"請求模板 {count.tokens:,} tokens 超過有效輸入上限 {cap:,}")
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
         connection = http.client.HTTPConnection(
@@ -485,6 +535,7 @@ class MlxClient:
                 payload[key] = translated[key]
         if tools:
             payload["tools"] = tools
+        payload = self._profile_payload(payload, sampling, counting=True)
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         connection = http.client.HTTPConnection(
             self.host, self.port, timeout=min(self.timeout, self.idle_timeout))

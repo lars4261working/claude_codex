@@ -454,6 +454,10 @@ class FrontendSettingsTest(unittest.TestCase):
 
     def _prelude(self) -> str:
         """共用的 DOM／api stub：兩個前端回歸測試都跑同一份設定 renderer。"""
+        from ccb.config import DEFAULTS
+        from ccb.model_profiles import capability_catalog
+        catalog = capability_catalog({**DEFAULTS, "claude_effort":"high",
+                                      "codex_effort":"", "qwen_reasoning_effort":"medium"})
         return f"""
 class Element {{
   constructor(id) {{
@@ -477,6 +481,9 @@ function esc(value) {{
     .replaceAll("&", "&amp;").replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }}
+let capabilityCatalog = null, activeModelProfile = null, busy = false, MODELS = {{}};
+let modelChoice = {{}}, defaultModels = {{qwen:"Qwen fixture"}}, capabilityRequest = 0;
+const catalogFixture = {json.dumps(catalog, ensure_ascii=False)};
 let backend = "claude";   // renderSettings 會回頭同步輸入列的 🧠 下拉
 const apiCalls = [];
 async function api(path, body) {{
@@ -490,7 +497,7 @@ async function api(path, body) {{
         prelude = self._prelude()
         exercise = r"""
 (async () => {
-  renderSettings({ profiles: [], routes: {}, claude_effort: "high",
+  renderSettings({ capabilities: catalogFixture, profiles: [], routes: {}, claude_effort: "high",
                    codex_effort: "", qwen_reasoning_effort: "medium",
                    qwen_enable_thinking: false });
   const sel = $("effortSelect");
@@ -528,7 +535,7 @@ async function api(path, body) {{
         exercise = r"""
 (async () => {
   const settings = {
-    profiles: [], routes: {}, route_bias: "balanced",
+    capabilities: catalogFixture, profiles: [], routes: {}, route_bias: "balanced",
     qwen_model_variant: "mlx_8bit",
     qwen_model_variants: {
       mlx_8bit: { available: true, path: "/models/MLX-8bit" },
@@ -573,11 +580,11 @@ async function api(path, body) {{
         self.assertEqual(output["variantInitial"], "mlx_8bit")
         self.assertIn("MLX-8bit", output["variantNote"])
         self.assertEqual(output["apiCalls"], [
-            {"path": "/api/settings", "body": {"qwen_writable_workers": True}},
-            {"path": "/api/settings", "body": {"qwen_writable_workers": False}},
-            {"path": "/api/settings", "body": {"image_preview_enabled": True}},
-            {"path": "/api/settings", "body": {"image_preview_enabled": False}},
-            {"path": "/api/settings", "body": {"qwen_model_variant": "mlx_6bit"}},
+            {"path": "/api/settings?backend=claude&model=", "body": {"qwen_writable_workers": True}},
+            {"path": "/api/settings?backend=claude&model=", "body": {"qwen_writable_workers": False}},
+            {"path": "/api/settings?backend=claude&model=", "body": {"image_preview_enabled": True}},
+            {"path": "/api/settings?backend=claude&model=", "body": {"image_preview_enabled": False}},
+            {"path": "/api/settings?backend=claude&model=", "body": {"qwen_model_variant": "mlx_6bit"}},
         ])
 
 

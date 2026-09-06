@@ -20,6 +20,7 @@ from ..config import (
     CLAUDE_EFFORTS,
     CODEX_EFFORTS,
     EFFORT_SETTINGS,
+    NATIVE_MODEL_CHOICES,
     QWEN_EFFORTS,
     Project,
     effort_dispatch,
@@ -35,6 +36,7 @@ from . import skills as skills_mod
 from .conversation import BACKENDS, Conversation
 from .engine import TurnControl, run_turn, store_image, store_preview_image
 from ..jobs.runtime import runtime_for
+from ..model_profiles import capability_catalog, project_config
 
 _MODES = ("auto", *BACKENDS)   # auto / claude / codex / qwen
 
@@ -42,10 +44,8 @@ _MODES = ("auto", *BACKENDS)   # auto / claude / codex / qwen
 # 只有雲端後端在這裡列模型。Qwen 刻意不列：本機載入哪顆完全由
 # qwen_model_variant 決定，寫死一個名字只會讓切了版本的人以為沒生效。
 # 選單那一項改由 backends.variant_display() 動態產生，見 model_choices()。
-_MODELS = {
-    "claude": ["opus", "sonnet", "haiku"],
-    "codex": ["gpt-5.6-sol", "gpt-5.6-luna", "gpt-5.6-codex", "gpt-5", "gpt-5-codex"],
-}
+_MODELS = NATIVE_MODEL_CHOICES
+
 _PERMISSIONS = ["default", "acceptEdits", "bypassPermissions"]   # Claude
 _SANDBOXES = ["read-only", "workspace-write", "danger-full-access"]  # Codex
 
@@ -478,15 +478,43 @@ class TuiController:
             return prompts.active_name(self.project)
         return self.project.config.get(key)
 
+    def capabilities(self) -> dict:
+        cfg = project_config(self.project)
+        selections = {self.mode:self.model or None} if self.mode in EFFORT_SETTINGS else {}
+        key = (repr(cfg), repr(selections))
+        cached = getattr(self, "_capabilities_cached", None)
+        now = time.monotonic()
+        if cached is None or cached[0] != key or now - cached[1] > 1:
+            cached = (key, now, capability_catalog(cfg, selections))
+            self._capabilities_cached = cached
+        return cached[2]
+
+    def _effort_entry(self, backend):
+        return self.capabilities()["backends"][backend]
+
+    def _setting_options(self, key, values):
+        backend = next((b for b, spec in EFFORT_SETTINGS.items() if spec[0] == key), None)
+        if backend:
+            return [item["value"] for item in self._effort_entry(backend)["effort"]["options"]]
+        return list(values) if values else self._profile_choices()
+
     def settings_items(self) -> list[dict]:
         """設定浮層的每一列：名稱、目前值、以及可切換的值。"""
         items = []
         for key, label, values in self._SETTINGS:
-            options = list(values) if values else self._profile_choices()
+            options = self._setting_options(key, values)
             current = self._setting_value(key)
             shown = self._VALUE_LABEL.get((key, current))
             if shown is None:
                 shown = "（無）" if current in ("", None) else str(current)
+            effort_backend = next((name for name,spec in EFFORT_SETTINGS.items() if spec[0] == key), None)
+            if effort_backend and self.capabilities()["mode"] == "enforce":
+                entry = self._effort_entry(effort_backend)
+                selected = entry["effort"]["selected"]
+                if selected != current:
+                    shown += f" → 實際 {selected or '不指定'}（已存偏好不相容）"
+                elif entry["effort"].get("status") == "unverified-passthrough":
+                    shown += "（此模型支援未驗證）"
             if key == "qwen_model_variant" and current != "original":
                 path_key = backends.MODEL_VARIANTS.get(str(current), "")
                 path = Path(str(self.project.config.get(path_key) or "")).expanduser()
@@ -501,7 +529,7 @@ class TuiController:
         spec = next((s for s in self._SETTINGS if s[0] == key), None)
         if spec is None:
             return
-        options = list(spec[2]) if spec[2] else self._profile_choices()
+        options = self._setting_options(key, spec[2])
         if not options:
             return
         current = self._setting_value(key)
@@ -676,15 +704,18 @@ class TuiController:
                              for name in EFFORT_SETTINGS)
         if self.mode not in EFFORT_SETTINGS:
             return ""
-        value = effort_value(cfg, self.mode) or "預設"
-        if self.mode == "qwen" and not cfg.get("qwen_enable_thinking"):
+        active = getattr(self.control, "model_profile", None) if self.busy else None
+        entry = self._effort_entry(self.mode)["effort"]
+        value = (active.effective_effort if active is not None else entry["selected"]) or "預設"
+        thinking = active.thinking if active is not None else cfg.get("qwen_enable_thinking")
+        if self.mode == "qwen" and not thinking:
             return f"{value}·未開思考"
         return value
 
     def effort_label(self, backend: str) -> str:
         """啟動畫面用：值 ＋ 它實際會變成什麼參數。"""
-        value = effort_value(self.project.config, backend)
-        return f"{value or '預設'}（{effort_dispatch(self.project.config, backend)}）"
+        entry = self._effort_entry(backend)["effort"]
+        return f"{entry['selected'] or '預設'}（{entry.get('dispatch', '能力設定無效')}）"
 
     def effort_lines(self) -> list[str]:
         """`/effort` 的完整說明（走 info 浮層，不是單行提示）。
@@ -698,13 +729,19 @@ class TuiController:
                  "●＝目前這個後端（狀態列的 🧠 顯示的就是它）", ""]
         for backend, (_, allowed, _) in EFFORT_SETTINGS.items():
             mark = "●" if backend == self.mode else " "
-            current = effort_value(cfg, backend) or "預設（不指定）"
+            entry = self._effort_entry(backend)
+            effort = entry["effort"]
+            allowed = [item["value"] for item in effort["options"]]
+            current = effort["selected"] or "預設（不指定）"
             note = ("　⚠ 思考模式關閉，這一檔不會送出"
                     if backend == "qwen" and not thinking else "")
             lines.append(f"{mark} {backend:<7}目前：{current}{note}")
-            lines.append(f"  {'':<7}送出：{effort_dispatch(cfg, backend)}")
+            lines.append(f"  {'':<7}送出：{effort.get('dispatch', '能力設定無效')}")
             lines.append(f"  {'':<7}可填：" + " / ".join(x or "default"
                                                         for x in allowed))
+            if effort.get("status") == "unverified-passthrough":
+                lines.append("         此模型的 effort 支援未驗證；CLI 拒絕時直接回報錯誤")
+            lines.extend("         " + reason for reason in entry["reasons"])
             lines.append("")
         lines += ["改法：/effort <強度>　　　　改目前這個後端",
                   "　　　/effort <後端> <強度>　指定後端（claude／codex／qwen）",
@@ -725,7 +762,8 @@ class TuiController:
             # auto 模式沒有「目前這個後端」可以改，猜錯的代價是改到別人的設定
             self.notify("自動模式要指定後端：/effort claude|codex|qwen <強度>")
             return
-        key, allowed, _ = EFFORT_SETTINGS[backend]
+        key, _, _ = EFFORT_SETTINGS[backend]
+        allowed = [item["value"] for item in self._effort_entry(backend)["effort"]["options"]]
         value = parts[0].strip().lower()
         if value in ("default", "off", "預設", "不指定", "-"):
             value = ""
@@ -1259,6 +1297,20 @@ class TuiController:
             self.qwen_memory_line(),
             f"交接檔：{self.project.handoff_file}",
         ]
+        catalog = self.capabilities()
+        lines.append(f"模型能力模式：{catalog['mode']}（revision {catalog['revision'][:12]}）")
+        active = self.control.model_profile if self.busy else None
+        if active is not None:
+            lines.append(f"本回合模型：{active.model.backend} · {active.model.identity or 'CLI 預設'} · {active.revision[:12]}")
+        for entry in catalog["backends"].values():
+            lines.extend("能力：" + reason for reason in entry["reasons"])
+        local_profile = catalog["backends"]["qwen"].get("profile")
+        if local_profile:
+            theoretical = local_profile["model"]["context"]["value"]
+            memory = local_profile["resources"]["resident"]["value"]
+            lines.append(f"Qwen 模型宣告上限：{theoretical if theoretical is not None else '未知'} tokens；"
+                         f"有效輸入預算 {local_profile['context_tokens']} tokens，字元限制另計")
+            lines.append(f"既有本機常駐記憶體紀錄：{memory if memory is not None else '未知'} GiB（非本次量測）")
         from ..agent.checkpoint import public_summary
         pending = public_summary(self.conv.qwen_checkpoint)
         if pending:
@@ -1857,7 +1909,7 @@ class TuiController:
                 continue
             out.append({"mode": backend, "model": "",
                         "label": f"{label_b} · 預設"})
-            for m in _MODELS.get(backend, []):
+            for m in self.capabilities()["models"].get(backend, []):
                 out.append({"mode": backend, "model": m,
                             "label": f"{label_b} · {m}"})
         return out
@@ -1991,6 +2043,9 @@ class TuiController:
             "permission": self.permission,
             "sandbox": self.sandbox,
             "effort": self.status_effort(),
+            "model_profile": (self.control.model_profile.reference()
+                              if self.busy and self.control.model_profile is not None else None),
+            "capabilities_revision": self.capabilities()["revision"],
             "busy": self.busy,
             "status": (f"{cleanup_pending.kind} 清理未確認，仍保留容量"
                        if cleanup_pending else self.status),

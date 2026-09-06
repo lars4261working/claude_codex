@@ -13,13 +13,15 @@ import math
 import os
 import shutil
 import stat
+import copy
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 
-from .config import (DEFAULTS, EFFORT_SETTINGS, MODEL_VARIANTS, NATIVE_MODEL_CHOICES,
+from .config import (DEFAULTS, EFFORT_SETTINGS, EFFORT_DISPATCH, EFFORT_UNSET,
+                     MODEL_VARIANTS, NATIVE_MODEL_CHOICES,
                      VARIANT_DISPLAY, VARIANT_LIMIT_KEYS, effort_value,
                      variant_limits, variant_profile, variant_settings)
 
@@ -237,8 +239,15 @@ def _small_json(path, maximum=65536):
 
 @lru_cache(maxsize=128)
 def _read_json(path, maximum, expected_stamp):
+    raw = _read_bytes(path, maximum, expected_stamp)
+    value = json.loads(raw, parse_constant=lambda _value: (_ for _ in ()).throw(ProfileError("nonfinite metadata")))
+    return value, hashlib.sha256(raw).hexdigest()
+
+
+@lru_cache(maxsize=128)
+def _read_bytes(path, maximum, expected_stamp):
     # Data files only: bounded regular-file reads, no executable/provider import.
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
@@ -253,8 +262,7 @@ def _read_json(path, maximum, expected_stamp):
         raw = b"".join(chunks)
         if len(raw) > maximum:
             raise ProfileError("model metadata is too large")
-        value = json.loads(raw, parse_constant=lambda _value: (_ for _ in ()).throw(ProfileError("nonfinite metadata")))
-        return value, hashlib.sha256(raw).hexdigest()
+        return raw
     finally:
         os.close(fd)
 
@@ -319,7 +327,7 @@ def _weight_facts(model):
                 if name == "tokenizer_config.json" and isinstance(data, dict):
                     template["embedded"] = digest(data.get("chat_template"))
             elif stamp[2] <= 131072:
-                fingerprint = hashlib.sha256(path.read_bytes()).hexdigest()
+                fingerprint = hashlib.sha256(_read_bytes(str(path), 131072, tuple(stamp))).hexdigest()
         except (OSError, ValueError, TypeError, RecursionError):
             pass
         parts[name] = {"stamp": stamp, "sha256": fingerprint}
@@ -430,6 +438,8 @@ def resolve_profile(config, backend, model=_UNSET, runtime_facts=None, *, purpos
     if requested != effective:
         reasons.append("effort 偏好不相容；實際採用 " + (effective or "omit"))
     thinking = _bool(cfg.get("qwen_enable_thinking")) if local else bool(effective)
+    if local and purpose in {"summary", "classifier"}:
+        thinking = False
     wire_effort = effective or None
     status = "declared" if declaration or known_local else "unverified-passthrough"
     if not wire_effort:
@@ -488,3 +498,125 @@ def resolve_profile(config, backend, model=_UNSET, runtime_facts=None, *, purpos
     return ResolvedModelProfile(SCHEMA_VERSION, mode, model_cap, runtime, resource,
         requested, effective, wire_effort, status, thinking, image_input, tools, bool(workers),
         context_tokens, normal, final, chars, _json(settings), tuple(dict.fromkeys(reasons)), purpose)
+
+
+def project_config(project):
+    """Snapshot user data once; startup overrides do not write config files."""
+    cfg = copy.deepcopy(project.config)
+    override = getattr(project, "_model_capabilities_override", None)
+    if override is not None:
+        cfg["model_capabilities_mode"] = override
+    return cfg
+
+
+class ProjectSnapshot:
+    """Read-only config view for internal compact/router subrequests."""
+    def __init__(self, project, config):
+        self._project = project
+        self.config = config
+
+    def __getattr__(self, name):
+        return getattr(self._project, name)
+
+
+def bind_dispatch(config, backend, model=_UNSET, *, purpose="turn"):
+    """Only host code can carry the frozen object across dispatch boundaries."""
+    cfg = dict(config)
+    profile = cfg.get("_model_profile")
+    if profile is not None:
+        if not isinstance(profile, ResolvedModelProfile) or profile.model.backend != backend:
+            raise ProfileError("invalid frozen model profile")
+    elif mode_for(cfg) != "legacy":
+        profile = resolve_profile(cfg, backend, model, purpose=purpose)
+    if profile is not None:
+        cfg["model_capabilities_mode"] = profile.mode
+        if profile.mode == "enforce":
+            cfg.update(profile.settings)
+        cfg["_model_profile"] = profile
+    return cfg, profile
+
+
+def validate_local_identity(profile):
+    if profile.model.backend != "qwen" or profile.mode != "enforce":
+        return
+    weights, tokenizer, template, _ = _weight_facts(Path(profile.model.identity))
+    if (weights, tokenizer, template) != (profile.model.weights_fingerprint,
+            profile.model.tokenizer_fingerprint, profile.model.template_fingerprint):
+        raise ProfileError("回合開始後模型／tokenizer／template 檔案已變更，請重新送出")
+
+
+def expected_sampling(profile, sampling):
+    """Preserve sanctioned per-request thinking-off and smaller output budgets.
+
+    Action, final, rescue and classifier calls may turn thinking off. They may
+    never turn it on when the turn profile is off or exceed its output reserve.
+    """
+    out = dict(sampling or {})
+    kwargs = dict(out.get("chat_template_kwargs") or {})
+    thinking = profile.thinking and kwargs.get("enable_thinking", True) is not False
+    kwargs["enable_thinking"] = thinking
+    kwargs.pop("reasoning_effort", None)
+    if thinking and profile.wire_effort is not None:
+        kwargs["reasoning_effort"] = profile.wire_effort
+    out["chat_template_kwargs"] = kwargs
+    cap = max(profile.output_tokens or 0, profile.final_output_tokens or 0)
+    if cap:
+        out["max_tokens"] = min(_bounded_int(out.get("max_tokens"), profile.output_tokens or cap), cap)
+    return out
+
+
+def observation(profile, phase, actual, expected):
+    # Inputs are host-selected wire identity fields, never payloads or argv.
+    allowed = {"model", "effort", "max_tokens", "thinking", "runtime", "tokenizer", "template"}
+    actual = {key:value for key,value in actual.items() if key in allowed}
+    expected = {key:value for key,value in expected.items() if key in allowed}
+    return {"schema_version": SCHEMA_VERSION, "revision": profile.revision,
+            "mode": profile.mode, "phase": phase,
+            "differences": sorted(key for key in actual.keys() | expected.keys()
+                                  if actual.get(key) != expected.get(key)),
+            "actual_digest": digest(actual), "expected_digest": digest(expected)}
+
+
+def effort_catalog(profile, config):
+    backend = profile.model.backend
+    key, baseline, fallback = EFFORT_SETTINGS[backend]
+    selected = profile.effective_effort if profile.mode == "enforce" else effort_value(config, backend)
+    values = [choice.value for choice in profile.model.efforts] if profile.mode == "enforce" else baseline
+    options = []
+    for value in values:
+        dispatch = (EFFORT_DISPATCH[backend].format(value=value) if value
+                    else EFFORT_UNSET.get(backend, "不指定"))
+        options.append({"value":value, "label":f"{value or '預設（不指定）'} · {dispatch}",
+                        "wire_value":value or None})
+    wire = selected or None
+    status = profile.effort_status
+    if backend == "qwen" and not profile.thinking:
+        wire, status = None, "inactive"
+    elif not selected:
+        status = "omitted"
+    dispatch = (EFFORT_DISPATCH[backend].format(value=wire) if wire else
+                "不送 reasoning_effort（未開思考）" if backend == "qwen" else EFFORT_UNSET[backend])
+    return {"key": key, "default":fallback, "selected":selected, "wire_value":wire,
+            "status":status, "dispatch":dispatch, "options":options}
+
+
+def capability_catalog(config, selections=None):
+    """One JSON catalog for CLI, controller and Web; no runtime/model probes."""
+    cfg = dict(config)
+    selected = selections or {}
+    entries = {}
+    for backend in EFFORT_SETTINGS:
+        try:
+            p = resolve_profile(cfg, backend, selected.get(backend, _UNSET))
+            entries[backend] = {"revision":p.revision, "profile":p.as_dict(),
+                "effort":effort_catalog(p, cfg), "reasons":list(p.reasons)}
+        except ProfileError as exc:
+            entries[backend] = {"error":str(exc), "reasons":[str(exc)],
+                               "effort":{"options":[], "selected":""}}
+    variants = {name:{"name":display[0], "size":display[1], "path_key":MODEL_VARIANTS[name],
+                      "available":qwen_model_path({**cfg,"qwen_model_variant":name}).is_dir()}
+                for name,display in VARIANT_DISPLAY.items()}
+    data = {"schema_version":SCHEMA_VERSION, "mode":mode_for(cfg), "backends":entries,
+            "models":{name:list(values) for name,values in NATIVE_MODEL_CHOICES.items()},
+            "variants":variants}
+    return {**data,"revision":digest(data)}

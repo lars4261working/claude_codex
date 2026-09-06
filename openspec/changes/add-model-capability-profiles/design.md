@@ -33,6 +33,8 @@ reasoning choices 的 label、config value、wire value 分欄；預設/omit 不
 
 新 explicit profile 可以縮小已知能力，不能憑空擴大 runtime 並沒有的圖片／tool 能力；不支援圖片在載大模型前返回可理解的原因。
 
+實作查核修正（2026-09-06）：基準 compact 的摘要請求可能繼承 `qwen_enable_thinking=true`，並非一律 thinking-off。M2 保留 legacy/observe 的真實原行為，enforce 的 summary/classifier 另解析 purpose profile 並強制 thinking-off、省略 reasoning_effort。這是明列的派送差異；fake HTTP capture 覆蓋它，不以更新基線掩蓋變更。final-answer 的既有 no-thinking 規則仍保留。
+
 ### M4：保留預算聯集與不同單位
 
 切權重版本仍以完整 VARIANT_LIMIT_KEYS 解析，未宣告值回目前 baseline DEFAULTS，不能只 merge 差異。曾修過的 flash_next → flash_next_reap → original 連續切換是必測案例。

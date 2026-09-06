@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "production_tree_digest": "2e08b9a8074a6d61c5d000718c052f1abe25f9e81fe0d86f06caa70699ed4f73",
+  "platform": {
+    "system": "Darwin",
+    "release": "25.4.0",
+    "arch": "arm64",
+    "python": "3.14.6"
+  },
+  "validation": [
+    {
+      "command": "python3 -B -m unittest discover -s tests -q",
+      "tests": 1285,
+      "passed": 1281,
+      "skipped": 4,
+      "seconds": 216.187,
+      "log": "implementation-m2-suite-20260906.log",
+      "log_sha256": "d5ff4018225efb123bbf8b61a2d2c25e9af73fbe50a993009b7f02e1f157b13f"
+    },
+    {
+      "command": "python3 -B -m unittest tests.test_experiments tests.test_harness_entrypoints -q",
+      "tests": 17,
+      "passed": 17,
+      "skipped": 0,
+      "seconds": 15.623,
+      "log": "implementation-e-final-20260906.log",
+      "log_sha256": "ccfe371c541cf8f9d0e703dd7bb5d47b9880bd3c319fc73e7299ce9b1e998acd"
+    }
+  ],
+  "modes_default": "legacy",
+  "model_trials": 0,
+  "native_sandbox_release": false,
+  "checkpoints": [
+    "checkpoint/harness-m1-20260906",
+    "checkpoint/harness-m2-20260906"
+  ]
+}

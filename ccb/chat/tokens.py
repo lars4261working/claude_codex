@@ -79,6 +79,7 @@ class _TokenizerWorker:
         self.process: subprocess.Popen | None = None
         self.lock = threading.Lock()
         self.next_id = 1
+        self.profile_identity = None
 
     def close(self) -> None:
         process = self.process
@@ -129,8 +130,11 @@ class _TokenizerWorker:
         self.process = process
         return process
 
-    def count(self, payload: dict, timeout: float) -> int:
+    def count(self, payload: dict, timeout: float, *, profile_identity=None) -> int:
         with self.lock:
+            if profile_identity != self.profile_identity:
+                self.close()
+                self.profile_identity = profile_identity
             last_error: Exception | None = None
             for _attempt in range(2):
                 process = self._start()
@@ -198,6 +202,12 @@ def _configured_paths(config: dict) -> tuple[Path, Path]:
     # 延遲 import：backends 會 import 這個模組，頂層 import 會循環。
     from .backends import _qwen_model_path
     model = _qwen_model_path(config).resolve()
+    profile = config.get("_model_profile")
+    if profile is not None and profile.mode == "enforce" and profile.model.backend == "qwen":
+        from ..model_profiles import validate_local_identity
+        validate_local_identity(profile)
+        python = Path(profile.runtime.executable)
+        model = Path(profile.model.tokenizer)
     if not python.is_file():
         raise RuntimeError(f"找不到 tokenizer Python：{python}")
     if not model.is_dir():
@@ -235,7 +245,25 @@ def count_chat_tokens(config: dict, messages: list[dict], *,
             "add_generation_prompt": bool(add_generation_prompt),
             "chat_template_kwargs": dict(chat_template_kwargs or {}),
         }
+        profile = config.get("_model_profile")
+        profile_identity = None
+        if profile is not None and profile.model.backend == "qwen":
+            from ..model_profiles import expected_sampling, observation, digest
+            expected = expected_sampling(profile, {"chat_template_kwargs":payload["chat_template_kwargs"]})
+            if profile.mode == "enforce":
+                payload["chat_template_kwargs"] = expected["chat_template_kwargs"]
+                profile_identity = digest([profile.runtime.fingerprint,
+                    profile.model.tokenizer_fingerprint, profile.model.template_fingerprint])
+            observer = config.get("_profile_observer")
+            if callable(observer):
+                observer(observation(profile, "tokenizer",
+                    {"tokenizer":str(model), "runtime":str(python),
+                     "template":payload["chat_template_kwargs"]},
+                    {"tokenizer":profile.model.tokenizer, "runtime":profile.runtime.executable,
+                     "template":expected["chat_template_kwargs"]}))
         cache_key = _payload_digest(python, model, payload)
+        if profile_identity:
+            cache_key += ":" + profile_identity
         with _CACHE_LOCK:
             cached = _CACHE.get(cache_key)
             if cached is not None:
@@ -247,6 +275,10 @@ def count_chat_tokens(config: dict, messages: list[dict], *,
             if worker is None:
                 worker = _TokenizerWorker(python, model)
                 _WORKERS[identity] = worker
+        def count_once(timeout):
+            if profile_identity is not None:
+                return worker.count(payload, timeout, profile_identity=profile_identity)
+            return worker.count(payload, timeout)
         try:
             timeout = max(0.5, min(30.0, float(
                 config.get("qwen_tokenizer_timeout") or 5.0)))
@@ -282,7 +314,7 @@ def count_chat_tokens(config: dict, messages: list[dict], *,
             if launch:
                 def warm() -> None:
                     try:
-                        value = worker.count(payload, timeout)
+                        value = count_once(timeout)
                         with _CACHE_LOCK:
                             _CACHE[cache_key] = value
                             _CACHE.move_to_end(cache_key)
@@ -309,7 +341,7 @@ def count_chat_tokens(config: dict, messages: list[dict], *,
                               "conversation-text", "character-estimate",
                               (f"精確 token 背景計數失敗，稍後重試：{retry_error}"
                                if retry_error else "精確 token 計數正在背景準備"))
-        value = worker.count(payload, timeout)
+        value = count_once(timeout)
         with _CACHE_LOCK:
             _CACHE[cache_key] = value
             _CACHE.move_to_end(cache_key)

@@ -1,0 +1,154 @@
+{
+  "schema_version": 1,
+  "execution": "scripted",
+  "mode": "observe",
+  "checks": {
+    "five_variants": true,
+    "frozen_revisions": true,
+    "observed_wire": true,
+    "released": true,
+    "known_choice_removed": true,
+    "rollback_read": true,
+    "rollback_dispatch": true
+  },
+  "variants": [
+    {
+      "variant": "flash_next",
+      "requests": 1,
+      "revision": "74a2755ce9751e8bd408b6bd475405a68092494279458c1ac932fada8ba0fa71",
+      "ok": true,
+      "wire_identity": true,
+      "effort": true,
+      "budgets": true
+    },
+    {
+      "variant": "flash_next_reap",
+      "requests": 1,
+      "revision": "fb8bf28094fe5ae9a2c2973048dc80c96cb9fe14b454213c22172a018ccb34aa",
+      "ok": true,
+      "wire_identity": true,
+      "effort": true,
+      "budgets": true
+    },
+    {
+      "variant": "original",
+      "requests": 1,
+      "revision": "e5f0e58feda250fc80e7a34f774eaa09f5a2e26aed0245c4cdc7d63e8a92e37b",
+      "ok": true,
+      "wire_identity": true,
+      "effort": true,
+      "budgets": true
+    },
+    {
+      "variant": "mlx_6bit",
+      "requests": 1,
+      "revision": "59056418a171b6d63087820e4b98c8af93a28094a9085b2b5b0500e5bd410181",
+      "ok": true,
+      "wire_identity": true,
+      "effort": true,
+      "budgets": true
+    },
+    {
+      "variant": "mlx_8bit",
+      "requests": 1,
+      "revision": "c572e03d0a9debe0f724b7886c3dbaa1fda030b7558fb626c8a976aeccca715f",
+      "ok": true,
+      "wire_identity": true,
+      "effort": true,
+      "budgets": true
+    }
+  ],
+  "observations": [
+    {
+      "schema_version": 1,
+      "revision": "74a2755ce9751e8bd408b6bd475405a68092494279458c1ac932fada8ba0fa71",
+      "mode": "observe",
+      "phase": "chat-http",
+      "differences": [],
+      "actual_digest": "f2e8d8e5fdeacf639b7b5cd9aaed4eabba760b41cb3d6fddbacdb0047052bb46",
+      "expected_digest": "f2e8d8e5fdeacf639b7b5cd9aaed4eabba760b41cb3d6fddbacdb0047052bb46"
+    },
+    {
+      "schema_version": 1,
+      "revision": "fb8bf28094fe5ae9a2c2973048dc80c96cb9fe14b454213c22172a018ccb34aa",
+      "mode": "observe",
+      "phase": "chat-http",
+      "differences": [],
+      "actual_digest": "7239f32bd23678baae58b4b40eb76eaf1350262744b611d77c8f7d883d95f973",
+      "expected_digest": "7239f32bd23678baae58b4b40eb76eaf1350262744b611d77c8f7d883d95f973"
+    },
+    {
+      "schema_version": 1,
+      "revision": "e5f0e58feda250fc80e7a34f774eaa09f5a2e26aed0245c4cdc7d63e8a92e37b",
+      "mode": "observe",
+      "phase": "chat-http",
+      "differences": [],
+      "actual_digest": "de6cdd72daa43201e04f88860ab26e44014ef1e4ecfedba96c3e069a10cbc9ea",
+      "expected_digest": "de6cdd72daa43201e04f88860ab26e44014ef1e4ecfedba96c3e069a10cbc9ea"
+    },
+    {
+      "schema_version": 1,
+      "revision": "59056418a171b6d63087820e4b98c8af93a28094a9085b2b5b0500e5bd410181",
+      "mode": "observe",
+      "phase": "chat-http",
+      "differences": [],
+      "actual_digest": "deaaacafaa43ff5defd63b90da609444ee841b8da00e1111b7d511085a424e3b",
+      "expected_digest": "deaaacafaa43ff5defd63b90da609444ee841b8da00e1111b7d511085a424e3b"
+    },
+    {
+      "schema_version": 1,
+      "revision": "c572e03d0a9debe0f724b7886c3dbaa1fda030b7558fb626c8a976aeccca715f",
+      "mode": "observe",
+      "phase": "chat-http",
+      "differences": [],
+      "actual_digest": "2534e0832a9b9804dd33bddc8102db33f714a0ad59e41a27532ccd2af866c0ec",
+      "expected_digest": "2534e0832a9b9804dd33bddc8102db33f714a0ad59e41a27532ccd2af866c0ec"
+    }
+  ],
+  "wire": [
+    {
+      "model": "weights-flash_next",
+      "thinking": true,
+      "effort": "medium",
+      "max_tokens": 1024,
+      "digest": "91c3d6448a0b2f2fcb5b81fb60592f2fdfb576f727ab2258b224e2a206bf599b"
+    },
+    {
+      "model": "weights-flash_next_reap",
+      "thinking": true,
+      "effort": "medium",
+      "max_tokens": 4096,
+      "digest": "9ec5a5fd30eaf62efdfc74f21788ef3d1bf14ff57956e712612d8e1382e4957e"
+    },
+    {
+      "model": "weights-original",
+      "thinking": true,
+      "effort": "medium",
+      "max_tokens": 2048,
+      "digest": "8d06a0433f382159f344528af58fbb0db0682f0175a2ea36c5c72a4b3ae94637"
+    },
+    {
+      "model": "weights-mlx_6bit",
+      "thinking": true,
+      "effort": "medium",
+      "max_tokens": 2048,
+      "digest": "04d51349088fee46e13ea0e638e89fd04f4a13733f21462b0c8af21148cfcdd7"
+    },
+    {
+      "model": "weights-mlx_8bit",
+      "thinking": true,
+      "effort": "medium",
+      "max_tokens": 2048,
+      "digest": "9aab75a2601c84ea16db142934a0c6820385b4d2724e9bab419207d2433dfe3c"
+    },
+    {
+      "model": "weights-mlx_8bit",
+      "thinking": true,
+      "effort": "medium",
+      "max_tokens": 2048,
+      "digest": "42948385552b040199b76ca1ce51942d33ac3ace1dfd6b956d1827b35468f3d5"
+    }
+  ],
+  "legacy_source": "/private/tmp/ccb-s-restore-20260906",
+  "models_loaded": false
+}

@@ -78,6 +78,8 @@ from ..config import (
     effort_value,
 )
 from ..launcher import find_claude, find_codex
+from ..model_profiles import (ProfileError, bind_dispatch, observation,
+                              validate_local_identity)
 
 # stop() 送出 SIGTERM 後，等這麼久還沒結束就升級 SIGKILL
 _KILL_GRACE_SEC = 3
@@ -94,6 +96,21 @@ def _effort(options: dict, backend: str) -> str:
     """
     key = {"claude": "claude_effort", "codex": "codex_effort"}[backend]
     return effort_value({key: options.get(key)}, backend)
+
+
+def _native_dispatch(options, backend, model, on_event):
+    bound, profile = bind_dispatch(options, backend, model)
+    if profile is None:
+        return bound, model
+    expected = {"model":profile.wire_model, "effort":profile.wire_effort}
+    if profile.mode == "enforce":
+        model = profile.wire_model
+    actual = {"model":model, "effort":_effort(bound, backend) or None}
+    on_event("model_profile", profile.reference())
+    on_event("profile_observation", observation(profile, "native-argv", actual, expected))
+    for reason in profile.reasons:
+        on_event("activity", "模型能力：" + reason)
+    return bound, model
 
 
 def _scan_generated_images(since: float) -> list[str]:
@@ -246,6 +263,10 @@ class ClaudeBackend(_CLIBackend):
 
     def run(self, prompt: str, model: str | None, session_id: str | None,
             cwd, options: dict, on_event) -> dict:
+        try:
+            options, model = _native_dispatch(options, self.name, model, on_event)
+        except ProfileError as exc:
+            return _fail(str(exc))
         binary = find_claude()
         if not binary:
             return _fail("找不到 claude 執行檔")
@@ -321,6 +342,10 @@ class CodexBackend(_CLIBackend):
 
     def run(self, prompt: str, model: str | None, session_id: str | None,
             cwd, options: dict, on_event) -> dict:
+        try:
+            options, model = _native_dispatch(options, self.name, model, on_event)
+        except ProfileError as exc:
+            return _fail(str(exc))
         binary = find_codex()
         if not binary:
             return _fail("找不到 codex 執行檔")
@@ -1031,6 +1056,13 @@ class QwenBackend:
     def run(self, prompt: str, model: str | None, session_id: str | None,
             cwd, options: dict, on_event) -> dict:
         cfg = dict(options.get("qwen") or {})
+        for key in ("model_capabilities_mode", "model_capability_metadata", "_model_profile"):
+            if key in options:
+                cfg[key] = options[key]
+        try:
+            cfg, profile = bind_dispatch(cfg, "qwen", purpose=options.get("_model_purpose", "turn"))
+        except ProfileError as exc:
+            return _fail(str(exc))
         options = {**options, "qwen": cfg}
         for key in ("qwen_tool_registry_mode", "qwen_process_sandbox"):
             if cfg.get(key) is None:
@@ -1081,6 +1113,13 @@ class QwenBackend:
             activities.append(note)
             emit("activity", note)
 
+        profile = cfg.get("_model_profile")
+        if profile is not None:
+            cfg["_profile_observer"] = lambda row: emit("profile_observation", row)
+            emit("model_profile", profile.reference())
+            for reason in profile.reasons:
+                activity("模型能力：" + reason)
+
         rollout = control_plane["rollout"]
         if rollout["rollback"]:
             activity("Qwen control plane 已切到 rollback；保留本機軌跡 sidecar，"
@@ -1112,6 +1151,9 @@ class QwenBackend:
 
         images_dir = cfg.get("images_dir")
         images = find_message_images(prompt, images_dir=images_dir)
+        if images and profile is not None and profile.mode == "enforce" and profile.image_input is False:
+            return _fail("所選模型／推論後端明確不支援圖片輸入；請切換支援看圖的版本與 mlx_vlm",
+                         activities=activities)
         has_image_context = bool(images)
         if resume_state and not has_image_context:
             for item in reversed(cfg.get("history") or []):
@@ -1433,11 +1475,20 @@ class QwenBackend:
             "chat_template_kwargs": _chat_template_kwargs(cfg),
         }
         request_schema = openai_schema(specs) if specs else None
+        if profile is not None:
+            try:
+                validate_local_identity(profile)
+            except ProfileError as exc:
+                return _fail(str(exc), activities=activities)
         token_preflight = token_mod.count_chat_tokens(
             cfg, messages, tools=request_schema, add_generation_prompt=True,
             chat_template_kwargs=sampling["chat_template_kwargs"])
         preflight_tokens = token_preflight.tokens
         preflight_scope = token_preflight.scope
+        if (profile is not None and profile.mode == "enforce" and token_preflight.exact
+                and profile.context_tokens and preflight_tokens > profile.context_tokens):
+            return _fail(f"請求文字／工具模板 {preflight_tokens:,} tokens 超過有效輸入上限 "
+                         f"{profile.context_tokens:,}；請先壓縮對話或縮小輸入", activities=activities)
         request_has_images = any(
             isinstance(message.get("content"), list)
             and any(isinstance(part, dict)
@@ -1538,9 +1589,11 @@ class QwenBackend:
         if self._clients.stopped:
             return _fail("已由使用者停止", activities=activities)
         try:
+            if profile is not None:
+                validate_local_identity(profile)
             base_url, started = _QWEN_MANAGER.ensure(
                 cfg, stop_event=self._clients.stop_event)
-        except BackendError as exc:
+        except (BackendError, ProfileError) as exc:
             if self._clients.stopped:
                 return _fail("已由使用者停止", activities=activities)
             return _fail(f"Qwen {exc}", activities=activities)
@@ -1561,11 +1614,18 @@ class QwenBackend:
                        else "default_model")
 
         def make_client() -> MlxClient:
-            return MlxClient(
+            client = MlxClient(
                 base_url, flavor=flavor,
                 # mlx_vlm 是拿 model 欄位去載模型的，要送真正的權重路徑
                 model=model_field,
                 idle_timeout=control_plane["qwen_stream_idle_timeout"])
+            client.model_profile = profile
+            client.profile_observer = lambda row: emit("profile_observation", row)
+            if profile is not None and profile.mode == "enforce":
+                client.profile_token_counter = lambda messages, tools, sampling: token_mod.count_chat_tokens(
+                    cfg, messages, tools=tools, add_generation_prompt=True,
+                    chat_template_kwargs=(sampling or {}).get("chat_template_kwargs"))
+            return client
 
         worker_runtime = None
         if writable_workers_on:
@@ -1599,6 +1659,10 @@ class QwenBackend:
                 preflight_tokens = client.count_input_tokens(
                     messages, tools=request_schema, sampling=sampling)
                 preflight_scope = "complete-request-with-images"
+                if (profile is not None and profile.mode == "enforce" and profile.context_tokens
+                        and preflight_tokens > profile.context_tokens):
+                    return _fail(f"含圖片的請求 {preflight_tokens:,} tokens 超過有效輸入上限 "
+                                 f"{profile.context_tokens:,}", activities=activities)
                 activity(f"Qwen 完整請求 token 預檢：{preflight_tokens:,}（精確；"
                          "包含圖片前處理）")
             except ClientError as exc:

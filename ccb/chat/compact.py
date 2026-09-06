@@ -131,14 +131,18 @@ def summarize(project, messages: list[dict], *, backend: str, model: str = "",
     if backend not in BACKEND_CLASSES:
         return "", f"未知的摘要後端：{backend}"
 
+    from ..model_profiles import project_config, bind_dispatch, mode_for
+    cfg = project_config(project)
+    # A summary is a separate request; never inherit a routed parent model.
+    cfg.pop("_model_profile", None)
     prompt = build_prompt(usable, instruction)
     options: dict = {}
     if backend == "qwen":
-        cfg = project.config
         options["qwen"] = {
             key: cfg.get(key) for key in (
                 # 權重版本與路徑要一起帶，否則摘要會去載原檔而不是選用的版本
                 "qwen_model_variant", *MODEL_VARIANTS.values(),
+                "model_capabilities_mode", "model_capability_metadata",
                 "qwen_python", "qwen_base_url",
                 "qwen_server", "qwen_vlm_python",
                 "qwen_auto_start", "qwen_start_timeout", "qwen_enable_thinking",
@@ -149,6 +153,19 @@ def summarize(project, messages: list[dict], *, backend: str, model: str = "",
         options["qwen"].update({"qwen_tools": False, "qwen_project_memory": False,
                                 "qwen_max_tokens": 2048, "qwen_system_prompt": ""})
 
+    if mode_for(cfg) != "legacy":
+        if backend == "qwen":
+            if mode_for(cfg) == "enforce":
+                # Summary has no tool/action phase: explicitly disable thinking.
+                options["qwen"]["qwen_enable_thinking"] = False
+            bound, profile = bind_dispatch(options["qwen"], backend, purpose="summary")
+            options["qwen"] = bound
+        else:
+            profile_cfg = {"model_capabilities_mode":mode_for(cfg),
+                           "model_capability_metadata":cfg.get("model_capability_metadata")}
+            _, profile = bind_dispatch(profile_cfg, backend, model or None, purpose="summary")
+        options["_model_profile"] = profile
+        options["_model_purpose"] = "summary"
     instance = BACKEND_CLASSES[backend]()
     if stopped is not None and stopped():
         return "", "已由使用者停止"

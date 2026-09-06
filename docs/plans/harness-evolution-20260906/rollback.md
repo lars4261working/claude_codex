@@ -1,6 +1,6 @@
 # 版本保留與回退手冊
 
-日期：2026-09-06。本輪只新增研究／OpenSpec 文件；下述新模式均為待實作設計，現在的 ccb 尚不接受這些新設定。
+日期：2026-09-06。下述退出開關已實作，全部預設 legacy。S required 目前會拒絕未通過原生 gate 的隔離策略。原始基準紀錄保持不變；最新交付及 checkpoint 見[實作紀錄](implementation.md)。
 
 ## 已完成的保留
 
@@ -14,7 +14,7 @@
 | bundle SHA-256 | cc851ee345521c1f694629e87d278269aa1ef1cf254c50a67d055fa3dddc55ed |
 | 規劃分支 | plan/harness-evolution-20260906 |
 | 規劃 worktree | /Users/lars/Desktop/LLM類/claude_codex-worktrees/harness-evolution-plan-20260906 |
-| 原工作目錄 | /Users/lars/Desktop/LLM類/claude_codex；main 保持基準 |
+| 原工作目錄 | /Users/lars/Desktop/LLM類/claude_codex；規劃時 main 為基準，後續整合見實作紀錄 |
 | 已還原驗證的 clone | /private/tmp/ccb-baseline-restore-20260906 |
 
 已執行 git bundle verify 並確認可獨立取得完整 history。另從 bundle 實際 clone，確認 HEAD 與 tree 都等於上表；annotated tag 的物件與其指向 commit 是不同值，不能把 tag object 當成 tree。
@@ -51,11 +51,11 @@ git bundle verify 需要在任一有效 Git repository 執行；若原 repo 已�
 
 實際演練使用上述同一 bundle 與 tag，目標為 /private/tmp/ccb-baseline-restore-20260906，結果已核對。/private/tmp 的演練副本可被系統清除；長期保留點是 backups 目錄內的 bundle 和原 repo tag，不依賴暫存 clone。
 
-## 未來新功能的退出開關
+## 新功能的退出開關
 
-這些是 design 中的預定 keys，尚未實作，不能現在把它們當成可用命令。
+設定 keys 與對應啟動參數已實作：`--job-runtime`、`--tool-registry`、`--process-sandbox`、`--model-capabilities`。啟動參數只影響該服務，不改使用者的設定檔。
 
-| Change | 預定模式；初始值 | 停用前必要條件 | 資料相容方式 |
+| Change | 模式；初始值 | 停用前必要條件 | 資料相容方式 |
 |---|---|---|---|
 | E | scripted/replay/live 實驗明確選擇 | runner 回收自己啟動的 fixture | 新封套獨立存放，原 evaluator 仍可讀舊 RunRecord |
 | J | job_runtime_mode=legacy/observe/enforce；legacy | 停止新 admission、取消或等待既有 job、確認持有資源已釋放 | jobs-v1 是獨立診斷 sidecar；不遷移舊 conversation |
@@ -85,8 +85,8 @@ Observe 只能比較計算／事件，不得同時執行新舊 handler 或發送
 
 ## 實作期間的版本節點
 
-每個可驗收切片維持獨立 commit；完成對應 gate 後才建立 checkpoint tag，名稱可採 checkpoint/harness-j1-YYYYMMDD、checkpoint/harness-t1-YYYYMMDD 等。這些未來 tag 現在並不存在。
+每個可驗收切片維持獨立 commit；完成對應 gate 後建立 checkpoint tag。實際清單見[實作紀錄](implementation.md)；S 只標 foundation，沒有 native release tag。
 
-本輪規劃文件在獨立分支提交，完成後另外保存包含規劃分支與基準 tag 的 plan bundle。規劃 commit／bundle hash 由提交後的備份 receipt 記錄，避免在同一 commit 內宣稱包含自己的 hash。除非另有後續指示，不合併回 main、不推送遠端。
+規劃文件已在獨立分支提交並另存 plan bundle。使用者後續已授權實作；實作在 `impl/harness-evolution-20260906` 隔離分支完成驗收後整合本機主專案。每階段 bundle hash 由提交後 receipt 記錄，避免在同一 commit 內宣稱包含自己的 hash。没有推送遠端。
 
 每次 checkpoint 保存：source commit、測試環境與結果、原生平台證據、仍未驗證項、新資料 fixture 和基準回讀結果。任一 gate 不通過就留在該切片，不能靠建立 tag 代替驗收。

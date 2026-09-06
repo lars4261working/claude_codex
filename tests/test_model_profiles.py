@@ -137,6 +137,11 @@ class ModelProfilesTest(unittest.TestCase):
         self.assertTrue(resolve_profile({**self.cfg,"model_capability_metadata":str(alias)}, "qwen").reasons)
         actual.write_text(" " * 65537)
         self.assertTrue(resolve_profile(self.cfg, "qwen").reasons)
+        fifo = self.root / "metadata-pipe"
+        os.mkfifo(fifo)
+        self.assertTrue(resolve_profile({**self.cfg,"model_capability_metadata":str(fifo)}, "qwen").reasons)
+        os.mkfifo(self.weights / "chat_template.jinja")
+        self.assertIsNotNone(resolve_profile(self.cfg, "qwen"))
 
     def test_weight_and_template_changes_invalidate_declarations(self):
         before = resolve_profile(self.cfg, "qwen")

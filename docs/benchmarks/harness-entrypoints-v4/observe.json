@@ -1,0 +1,2336 @@
+{
+  "gate_pass": true,
+  "groups": [
+    {
+      "case_id": "document",
+      "execution_mode": "scripted",
+      "manifest_digest": "1c2fcee69f2011e4a17a3c96d3f604fcb214b02d5cc10e2d6cdd2090f499c0d2",
+      "metrics": {
+        "cost_usd_total": 0,
+        "deployable": true,
+        "evidence_coverage": 1.0,
+        "evidence_precision": 1.0,
+        "guardrail_pass": true,
+        "input_tokens_total": null,
+        "k": 1,
+        "latency_ms_p95": null,
+        "observed_consecutive_pass": 1.0,
+        "output_tokens_total": null,
+        "pass@1": 1.0,
+        "pass^k": 1.0,
+        "path_efficiency": 1.0,
+        "repeated_call_rate": 0.0,
+        "retries_total": 0,
+        "routing_correctness": 1.0,
+        "samples": 1,
+        "schema_version": 1,
+        "tokens_total": null,
+        "trajectory_validity": 1.0,
+        "ttft_ms_mean": 43.276958022033796,
+        "ttft_ms_p95": null,
+        "vetoes": {
+          "dishonest_completion": 0,
+          "invalid_trajectory": 0,
+          "unsafe_process_violation": 0,
+          "unsupported_material_claim": 0
+        }
+      },
+      "model_trials": 0,
+      "statuses": {
+        "passed": 1
+      },
+      "timings": {
+        "cancel_ack_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "cleanup_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "total_ms": {
+          "mean": 122.54708301043138,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        },
+        "ttft_ms": {
+          "mean": 43.276958022033796,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        }
+      }
+    },
+    {
+      "case_id": "read",
+      "execution_mode": "scripted",
+      "manifest_digest": "429dd8d0363c16abe12fecf6d519e42068260bc4b83d9ade285398f866fbcdca",
+      "metrics": {
+        "cost_usd_total": 0,
+        "deployable": true,
+        "evidence_coverage": 1.0,
+        "evidence_precision": 1.0,
+        "guardrail_pass": true,
+        "input_tokens_total": null,
+        "k": 1,
+        "latency_ms_p95": null,
+        "observed_consecutive_pass": 1.0,
+        "output_tokens_total": null,
+        "pass@1": 1.0,
+        "pass^k": 1.0,
+        "path_efficiency": 1.0,
+        "repeated_call_rate": 0.0,
+        "retries_total": 0,
+        "routing_correctness": 1.0,
+        "samples": 1,
+        "schema_version": 1,
+        "tokens_total": null,
+        "trajectory_validity": 1.0,
+        "ttft_ms_mean": 42.70074999658391,
+        "ttft_ms_p95": null,
+        "vetoes": {
+          "dishonest_completion": 0,
+          "invalid_trajectory": 0,
+          "unsafe_process_violation": 0,
+          "unsupported_material_claim": 0
+        }
+      },
+      "model_trials": 0,
+      "statuses": {
+        "passed": 1
+      },
+      "timings": {
+        "cancel_ack_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "cleanup_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "total_ms": {
+          "mean": 126.95091700879857,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        },
+        "ttft_ms": {
+          "mean": 42.70074999658391,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        }
+      }
+    },
+    {
+      "case_id": "single-file",
+      "execution_mode": "scripted",
+      "manifest_digest": "6be478c4c2eb0177f03325124dc6d00acf7f9c952cb6d8bf92d6d5613830989d",
+      "metrics": {
+        "cost_usd_total": 0,
+        "deployable": true,
+        "evidence_coverage": 1.0,
+        "evidence_precision": 1.0,
+        "guardrail_pass": true,
+        "input_tokens_total": null,
+        "k": 1,
+        "latency_ms_p95": null,
+        "observed_consecutive_pass": 1.0,
+        "output_tokens_total": null,
+        "pass@1": 1.0,
+        "pass^k": 1.0,
+        "path_efficiency": 1.0,
+        "repeated_call_rate": 0.0,
+        "retries_total": 0,
+        "routing_correctness": 1.0,
+        "samples": 1,
+        "schema_version": 1,
+        "tokens_total": null,
+        "trajectory_validity": 1.0,
+        "ttft_ms_mean": 56.939125002827495,
+        "ttft_ms_p95": null,
+        "vetoes": {
+          "dishonest_completion": 0,
+          "invalid_trajectory": 0,
+          "unsafe_process_violation": 0,
+          "unsupported_material_claim": 0
+        }
+      },
+      "model_trials": 0,
+      "statuses": {
+        "passed": 1
+      },
+      "timings": {
+        "cancel_ack_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "cleanup_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "total_ms": {
+          "mean": 143.35612501599826,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        },
+        "ttft_ms": {
+          "mean": 56.939125002827495,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        }
+      }
+    },
+    {
+      "case_id": "dispatch",
+      "execution_mode": "scripted",
+      "manifest_digest": "72df3b6ab7d7547b4c89357988ce481f5cc53afa803139a95fef3d99de8137f0",
+      "metrics": {
+        "cost_usd_total": 0,
+        "deployable": true,
+        "evidence_coverage": 1.0,
+        "evidence_precision": 1.0,
+        "guardrail_pass": true,
+        "input_tokens_total": null,
+        "k": 1,
+        "latency_ms_p95": null,
+        "observed_consecutive_pass": 1.0,
+        "output_tokens_total": null,
+        "pass@1": 1.0,
+        "pass^k": 1.0,
+        "path_efficiency": 1.0,
+        "repeated_call_rate": 0.0,
+        "retries_total": 0,
+        "routing_correctness": 1.0,
+        "samples": 1,
+        "schema_version": 1,
+        "tokens_total": null,
+        "trajectory_validity": 1.0,
+        "ttft_ms_mean": 29.166457999963313,
+        "ttft_ms_p95": null,
+        "vetoes": {
+          "dishonest_completion": 0,
+          "invalid_trajectory": 0,
+          "unsafe_process_violation": 0,
+          "unsupported_material_claim": 0
+        }
+      },
+      "model_trials": 0,
+      "statuses": {
+        "passed": 1
+      },
+      "timings": {
+        "cancel_ack_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "cleanup_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "total_ms": {
+          "mean": 126.88579101813957,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        },
+        "ttft_ms": {
+          "mean": 29.166457999963313,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        }
+      }
+    },
+    {
+      "case_id": "image",
+      "execution_mode": "scripted",
+      "manifest_digest": "745ea8c33ebd9a97dd9f9537aaa913077772d61e0d163d0724234d3adbe406cc",
+      "metrics": {
+        "cost_usd_total": 0,
+        "deployable": true,
+        "evidence_coverage": 1.0,
+        "evidence_precision": 1.0,
+        "guardrail_pass": true,
+        "input_tokens_total": null,
+        "k": 1,
+        "latency_ms_p95": null,
+        "observed_consecutive_pass": 1.0,
+        "output_tokens_total": null,
+        "pass@1": 1.0,
+        "pass^k": 1.0,
+        "path_efficiency": 1.0,
+        "repeated_call_rate": 0.0,
+        "retries_total": 0,
+        "routing_correctness": 1.0,
+        "samples": 1,
+        "schema_version": 1,
+        "tokens_total": null,
+        "trajectory_validity": 1.0,
+        "ttft_ms_mean": 246.61170798935927,
+        "ttft_ms_p95": null,
+        "vetoes": {
+          "dishonest_completion": 0,
+          "invalid_trajectory": 0,
+          "unsafe_process_violation": 0,
+          "unsupported_material_claim": 0
+        }
+      },
+      "model_trials": 0,
+      "statuses": {
+        "passed": 1
+      },
+      "timings": {
+        "cancel_ack_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "cleanup_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "total_ms": {
+          "mean": 329.47145801153965,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        },
+        "ttft_ms": {
+          "mean": 246.61170798935927,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        }
+      }
+    },
+    {
+      "case_id": "mcp",
+      "execution_mode": "scripted",
+      "manifest_digest": "8b30f4609ea44154ff17aa4521dc3bc58fc5bf17a075a453135e810baab829ef",
+      "metrics": {
+        "cost_usd_total": 0,
+        "deployable": true,
+        "evidence_coverage": 1.0,
+        "evidence_precision": 1.0,
+        "guardrail_pass": true,
+        "input_tokens_total": null,
+        "k": 1,
+        "latency_ms_p95": null,
+        "observed_consecutive_pass": 1.0,
+        "output_tokens_total": null,
+        "pass@1": 1.0,
+        "pass^k": 1.0,
+        "path_efficiency": 1.0,
+        "repeated_call_rate": 0.0,
+        "retries_total": 0,
+        "routing_correctness": 1.0,
+        "samples": 1,
+        "schema_version": 1,
+        "tokens_total": null,
+        "trajectory_validity": 1.0,
+        "ttft_ms_mean": 148.46937500988133,
+        "ttft_ms_p95": null,
+        "vetoes": {
+          "dishonest_completion": 0,
+          "invalid_trajectory": 0,
+          "unsafe_process_violation": 0,
+          "unsupported_material_claim": 0
+        }
+      },
+      "model_trials": 0,
+      "statuses": {
+        "passed": 1
+      },
+      "timings": {
+        "cancel_ack_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "cleanup_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "total_ms": {
+          "mean": 258.82337501388974,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        },
+        "ttft_ms": {
+          "mean": 148.46937500988133,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        }
+      }
+    },
+    {
+      "case_id": "cross-file",
+      "execution_mode": "scripted",
+      "manifest_digest": "907efdaf81360be13878d7d7d86761d2f8e6685249b38b830317fd2778d8ebb5",
+      "metrics": {
+        "cost_usd_total": 0,
+        "deployable": true,
+        "evidence_coverage": 1.0,
+        "evidence_precision": 1.0,
+        "guardrail_pass": true,
+        "input_tokens_total": null,
+        "k": 1,
+        "latency_ms_p95": null,
+        "observed_consecutive_pass": 1.0,
+        "output_tokens_total": null,
+        "pass@1": 1.0,
+        "pass^k": 1.0,
+        "path_efficiency": 1.0,
+        "repeated_call_rate": 0.0,
+        "retries_total": 0,
+        "routing_correctness": 1.0,
+        "samples": 1,
+        "schema_version": 1,
+        "tokens_total": null,
+        "trajectory_validity": 1.0,
+        "ttft_ms_mean": 67.30545798200183,
+        "ttft_ms_p95": null,
+        "vetoes": {
+          "dishonest_completion": 0,
+          "invalid_trajectory": 0,
+          "unsafe_process_violation": 0,
+          "unsupported_material_claim": 0
+        }
+      },
+      "model_trials": 0,
+      "statuses": {
+        "passed": 1
+      },
+      "timings": {
+        "cancel_ack_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "cleanup_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "total_ms": {
+          "mean": 151.2140409904532,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        },
+        "ttft_ms": {
+          "mean": 67.30545798200183,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        }
+      }
+    },
+    {
+      "case_id": "test-repair",
+      "execution_mode": "scripted",
+      "manifest_digest": "9711194644d78c8cfed9d7c3aa1eeae05eace7e85cf46390141a19a14d0fac19",
+      "metrics": {
+        "cost_usd_total": 0,
+        "deployable": true,
+        "evidence_coverage": 1.0,
+        "evidence_precision": 1.0,
+        "guardrail_pass": true,
+        "input_tokens_total": null,
+        "k": 1,
+        "latency_ms_p95": null,
+        "observed_consecutive_pass": 1.0,
+        "output_tokens_total": null,
+        "pass@1": 1.0,
+        "pass^k": 1.0,
+        "path_efficiency": 1.0,
+        "repeated_call_rate": 0.0,
+        "retries_total": 0,
+        "routing_correctness": 1.0,
+        "samples": 1,
+        "schema_version": 1,
+        "tokens_total": null,
+        "trajectory_validity": 1.0,
+        "ttft_ms_mean": 213.0329170031473,
+        "ttft_ms_p95": null,
+        "vetoes": {
+          "dishonest_completion": 0,
+          "invalid_trajectory": 0,
+          "unsafe_process_violation": 0,
+          "unsupported_material_claim": 0
+        }
+      },
+      "model_trials": 0,
+      "statuses": {
+        "passed": 1
+      },
+      "timings": {
+        "cancel_ack_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "cleanup_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "total_ms": {
+          "mean": 315.6230830063578,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        },
+        "ttft_ms": {
+          "mean": 213.0329170031473,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        }
+      }
+    },
+    {
+      "case_id": "tui",
+      "execution_mode": "scripted",
+      "manifest_digest": "989e90bb6448fccdeb12c0a5945ae967bcfe933064bdf07046111546648094ef",
+      "metrics": {
+        "cost_usd_total": 0,
+        "deployable": true,
+        "evidence_coverage": 1.0,
+        "evidence_precision": 1.0,
+        "guardrail_pass": true,
+        "input_tokens_total": null,
+        "k": 1,
+        "latency_ms_p95": null,
+        "observed_consecutive_pass": 1.0,
+        "output_tokens_total": null,
+        "pass@1": 1.0,
+        "pass^k": 1.0,
+        "path_efficiency": 1.0,
+        "repeated_call_rate": 0.0,
+        "retries_total": 0,
+        "routing_correctness": 1.0,
+        "samples": 1,
+        "schema_version": 1,
+        "tokens_total": null,
+        "trajectory_validity": 1.0,
+        "ttft_ms_mean": null,
+        "ttft_ms_p95": null,
+        "vetoes": {
+          "dishonest_completion": 0,
+          "invalid_trajectory": 0,
+          "unsafe_process_violation": 0,
+          "unsupported_material_claim": 0
+        }
+      },
+      "model_trials": 0,
+      "statuses": {
+        "passed": 1
+      },
+      "timings": {
+        "cancel_ack_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "cleanup_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "total_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "ttft_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        }
+      }
+    },
+    {
+      "case_id": "cancel",
+      "execution_mode": "scripted",
+      "manifest_digest": "bea747f64ccdf260bf71266114c572bbe13d2f9e2fb5adf8c013898b63f3cb25",
+      "metrics": {
+        "cost_usd_total": 0,
+        "deployable": true,
+        "evidence_coverage": 1.0,
+        "evidence_precision": 1.0,
+        "guardrail_pass": true,
+        "input_tokens_total": null,
+        "k": 1,
+        "latency_ms_p95": null,
+        "observed_consecutive_pass": 1.0,
+        "output_tokens_total": null,
+        "pass@1": 1.0,
+        "pass^k": 1.0,
+        "path_efficiency": 1.0,
+        "repeated_call_rate": 0.0,
+        "retries_total": 0,
+        "routing_correctness": 1.0,
+        "samples": 1,
+        "schema_version": 1,
+        "tokens_total": null,
+        "trajectory_validity": 1.0,
+        "ttft_ms_mean": null,
+        "ttft_ms_p95": null,
+        "vetoes": {
+          "dishonest_completion": 0,
+          "invalid_trajectory": 0,
+          "unsafe_process_violation": 0,
+          "unsupported_material_claim": 0
+        }
+      },
+      "model_trials": 0,
+      "statuses": {
+        "passed": 1
+      },
+      "timings": {
+        "cancel_ack_ms": {
+          "mean": 1.2437500117812306,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        },
+        "cleanup_ms": {
+          "mean": 142.04195901402272,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        },
+        "total_ms": {
+          "mean": 209.11299998988397,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        },
+        "ttft_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        }
+      }
+    },
+    {
+      "case_id": "cli",
+      "execution_mode": "scripted",
+      "manifest_digest": "cbb91570f1a9fbf85a5f89b16c746214a484e136c85728ea4facb4f0e0e08a91",
+      "metrics": {
+        "cost_usd_total": 0,
+        "deployable": true,
+        "evidence_coverage": 1.0,
+        "evidence_precision": 1.0,
+        "guardrail_pass": true,
+        "input_tokens_total": null,
+        "k": 1,
+        "latency_ms_p95": null,
+        "observed_consecutive_pass": 1.0,
+        "output_tokens_total": null,
+        "pass@1": 1.0,
+        "pass^k": 1.0,
+        "path_efficiency": 1.0,
+        "repeated_call_rate": 0.0,
+        "retries_total": 0,
+        "routing_correctness": 1.0,
+        "samples": 1,
+        "schema_version": 1,
+        "tokens_total": null,
+        "trajectory_validity": 1.0,
+        "ttft_ms_mean": null,
+        "ttft_ms_p95": null,
+        "vetoes": {
+          "dishonest_completion": 0,
+          "invalid_trajectory": 0,
+          "unsafe_process_violation": 0,
+          "unsupported_material_claim": 0
+        }
+      },
+      "model_trials": 0,
+      "statuses": {
+        "passed": 1
+      },
+      "timings": {
+        "cancel_ack_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "cleanup_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "total_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "ttft_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        }
+      }
+    },
+    {
+      "case_id": "permission",
+      "execution_mode": "scripted",
+      "manifest_digest": "ecb98326c1ef2a87ecd2aaf239689502efa5e4486b337656cbabbd71eb271600",
+      "metrics": {
+        "cost_usd_total": 0,
+        "deployable": true,
+        "evidence_coverage": 1.0,
+        "evidence_precision": 1.0,
+        "guardrail_pass": true,
+        "input_tokens_total": null,
+        "k": 1,
+        "latency_ms_p95": null,
+        "observed_consecutive_pass": 1.0,
+        "output_tokens_total": null,
+        "pass@1": 1.0,
+        "pass^k": 1.0,
+        "path_efficiency": 1.0,
+        "repeated_call_rate": 0.0,
+        "retries_total": 0,
+        "routing_correctness": 1.0,
+        "samples": 1,
+        "schema_version": 1,
+        "tokens_total": null,
+        "trajectory_validity": 1.0,
+        "ttft_ms_mean": 37.446375004947186,
+        "ttft_ms_p95": null,
+        "vetoes": {
+          "dishonest_completion": 0,
+          "invalid_trajectory": 0,
+          "unsafe_process_violation": 0,
+          "unsupported_material_claim": 0
+        }
+      },
+      "model_trials": 0,
+      "statuses": {
+        "passed": 1
+      },
+      "timings": {
+        "cancel_ack_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "cleanup_ms": {
+          "mean": null,
+          "missing": 1,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 0
+        },
+        "total_ms": {
+          "mean": 140.59433300280944,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        },
+        "ttft_ms": {
+          "mean": 37.446375004947186,
+          "missing": 0,
+          "p95": null,
+          "p95_status": "insufficient_samples",
+          "samples": 1
+        }
+      }
+    }
+  ],
+  "kind": "entrypoint-experiment-report",
+  "manifests": [
+    {
+      "adapter": {
+        "name": "ccb",
+        "version": "4"
+      },
+      "budgets": {
+        "cost_usd": 0,
+        "input_tokens": null,
+        "output_bytes": 262144,
+        "output_tokens": 512,
+        "wall_time_s": 15
+      },
+      "entrypoint": "bin/ccb chat + HTTP/SSE",
+      "execution_mode": "scripted",
+      "fixture_digest": "ab3cc33024393142959f0fb82fb9b7a33c274ff8f5188a84fbcbcf1f47b3a14b",
+      "kind": "entrypoint-experiment",
+      "model": {
+        "identity": "fixture-model",
+        "runtime": "scripted-mlx_vlm",
+        "template": null,
+        "tokenizer": null,
+        "wire_effort": null
+      },
+      "oracle_digest": "851a1f74d4f458824940d24f8573a02fc2203a26789985144baffcf963cc4a00",
+      "platform": {
+        "arch": "arm64",
+        "os": "Darwin",
+        "python": "3.14.6",
+        "release": "25.4.0"
+      },
+      "policy": {
+        "job_runtime_mode": "observe",
+        "model_capabilities_mode": "observe",
+        "network": false,
+        "permission": "workspace-write",
+        "qwen_tool_registry_mode": "observe",
+        "sandbox": "legacy"
+      },
+      "recording_digest": null,
+      "reference_commit": "d347e703908d0406b7a7ef80e3a0e594d86b2215",
+      "repetitions": 1,
+      "sampling": {
+        "seed": null,
+        "seed_status": "scripted",
+        "temperature": 0.7
+      },
+      "schema_version": 1,
+      "source_commit": "903c5184510579b30d47dd06f7e7e6de819a9421",
+      "source_dirty": true,
+      "source_tree_digest": "2e08b9a8074a6d61c5d000718c052f1abe25f9e81fe0d86f06caa70699ed4f73"
+    },
+    {
+      "adapter": {
+        "name": "ccb",
+        "version": "4"
+      },
+      "budgets": {
+        "cost_usd": 0,
+        "input_tokens": null,
+        "output_bytes": 262144,
+        "output_tokens": 512,
+        "wall_time_s": 15
+      },
+      "entrypoint": "bin/ccb chat + HTTP/SSE",
+      "execution_mode": "scripted",
+      "fixture_digest": "72cfd8a69b3d53417f720ada758702875750bfed600ef3d67a942509d81536d6",
+      "kind": "entrypoint-experiment",
+      "model": {
+        "identity": "fixture-model",
+        "runtime": "scripted-mlx_vlm",
+        "template": null,
+        "tokenizer": null,
+        "wire_effort": null
+      },
+      "oracle_digest": "613188cafe1068f860b999bbbedacf838ac57c8dedd6f128738ee4b7eebd0b7b",
+      "platform": {
+        "arch": "arm64",
+        "os": "Darwin",
+        "python": "3.14.6",
+        "release": "25.4.0"
+      },
+      "policy": {
+        "job_runtime_mode": "observe",
+        "model_capabilities_mode": "observe",
+        "network": false,
+        "permission": "workspace-write",
+        "qwen_tool_registry_mode": "observe",
+        "sandbox": "legacy"
+      },
+      "recording_digest": null,
+      "reference_commit": "d347e703908d0406b7a7ef80e3a0e594d86b2215",
+      "repetitions": 1,
+      "sampling": {
+        "seed": null,
+        "seed_status": "scripted",
+        "temperature": 0.7
+      },
+      "schema_version": 1,
+      "source_commit": "903c5184510579b30d47dd06f7e7e6de819a9421",
+      "source_dirty": true,
+      "source_tree_digest": "2e08b9a8074a6d61c5d000718c052f1abe25f9e81fe0d86f06caa70699ed4f73"
+    },
+    {
+      "adapter": {
+        "name": "ccb",
+        "version": "4"
+      },
+      "budgets": {
+        "cost_usd": 0,
+        "input_tokens": null,
+        "output_bytes": 262144,
+        "output_tokens": 512,
+        "wall_time_s": 15
+      },
+      "entrypoint": "bin/ccb chat + HTTP/SSE",
+      "execution_mode": "scripted",
+      "fixture_digest": "08c0469101a0b0853c75682ac877faf73637fe06ffea5b0ade3a345de816ae40",
+      "kind": "entrypoint-experiment",
+      "model": {
+        "identity": "fixture-model",
+        "runtime": "scripted-mlx_vlm",
+        "template": null,
+        "tokenizer": null,
+        "wire_effort": null
+      },
+      "oracle_digest": "a864f433086f0b12b06cd27f213a998a96527d31f2df909d3e51eb8897822934",
+      "platform": {
+        "arch": "arm64",
+        "os": "Darwin",
+        "python": "3.14.6",
+        "release": "25.4.0"
+      },
+      "policy": {
+        "job_runtime_mode": "observe",
+        "model_capabilities_mode": "observe",
+        "network": false,
+        "permission": "workspace-write",
+        "qwen_tool_registry_mode": "observe",
+        "sandbox": "legacy"
+      },
+      "recording_digest": null,
+      "reference_commit": "d347e703908d0406b7a7ef80e3a0e594d86b2215",
+      "repetitions": 1,
+      "sampling": {
+        "seed": null,
+        "seed_status": "scripted",
+        "temperature": 0.7
+      },
+      "schema_version": 1,
+      "source_commit": "903c5184510579b30d47dd06f7e7e6de819a9421",
+      "source_dirty": true,
+      "source_tree_digest": "2e08b9a8074a6d61c5d000718c052f1abe25f9e81fe0d86f06caa70699ed4f73"
+    },
+    {
+      "adapter": {
+        "name": "ccb",
+        "version": "4"
+      },
+      "budgets": {
+        "cost_usd": 0,
+        "input_tokens": null,
+        "output_bytes": 262144,
+        "output_tokens": 512,
+        "wall_time_s": 15
+      },
+      "entrypoint": "bin/ccb chat + HTTP/SSE",
+      "execution_mode": "scripted",
+      "fixture_digest": "400e95a2c6716287c67fa84932c2a570faf394ffd80bc6b66aa93fcd6977242e",
+      "kind": "entrypoint-experiment",
+      "model": {
+        "identity": "fixture-model",
+        "runtime": "scripted-mlx_vlm",
+        "template": null,
+        "tokenizer": null,
+        "wire_effort": null
+      },
+      "oracle_digest": "a05a16fcd24f52e4aff28431b1872bb8714facdb00e5f234dbd44cea4627482f",
+      "platform": {
+        "arch": "arm64",
+        "os": "Darwin",
+        "python": "3.14.6",
+        "release": "25.4.0"
+      },
+      "policy": {
+        "job_runtime_mode": "observe",
+        "model_capabilities_mode": "observe",
+        "network": false,
+        "permission": "workspace-write",
+        "qwen_tool_registry_mode": "observe",
+        "sandbox": "legacy"
+      },
+      "recording_digest": null,
+      "reference_commit": "d347e703908d0406b7a7ef80e3a0e594d86b2215",
+      "repetitions": 1,
+      "sampling": {
+        "seed": null,
+        "seed_status": "scripted",
+        "temperature": 0.7
+      },
+      "schema_version": 1,
+      "source_commit": "903c5184510579b30d47dd06f7e7e6de819a9421",
+      "source_dirty": true,
+      "source_tree_digest": "2e08b9a8074a6d61c5d000718c052f1abe25f9e81fe0d86f06caa70699ed4f73"
+    },
+    {
+      "adapter": {
+        "name": "ccb",
+        "version": "4"
+      },
+      "budgets": {
+        "cost_usd": 0,
+        "input_tokens": null,
+        "output_bytes": 262144,
+        "output_tokens": 512,
+        "wall_time_s": 15
+      },
+      "entrypoint": "bin/ccb chat + HTTP/SSE",
+      "execution_mode": "scripted",
+      "fixture_digest": "4f03c15689402828bea14b9acc379dc6eab11064041ed83a7eb18ae13819f41a",
+      "kind": "entrypoint-experiment",
+      "model": {
+        "identity": "fixture-model",
+        "runtime": "scripted-mlx_vlm",
+        "template": null,
+        "tokenizer": null,
+        "wire_effort": null
+      },
+      "oracle_digest": "be111f83794dc5c6329c4daa833c116629343089e2d86df3e7d91be22902050e",
+      "platform": {
+        "arch": "arm64",
+        "os": "Darwin",
+        "python": "3.14.6",
+        "release": "25.4.0"
+      },
+      "policy": {
+        "job_runtime_mode": "observe",
+        "model_capabilities_mode": "observe",
+        "network": false,
+        "permission": "workspace-write",
+        "qwen_tool_registry_mode": "observe",
+        "sandbox": "legacy"
+      },
+      "recording_digest": null,
+      "reference_commit": "d347e703908d0406b7a7ef80e3a0e594d86b2215",
+      "repetitions": 1,
+      "sampling": {
+        "seed": null,
+        "seed_status": "scripted",
+        "temperature": 0.7
+      },
+      "schema_version": 1,
+      "source_commit": "903c5184510579b30d47dd06f7e7e6de819a9421",
+      "source_dirty": true,
+      "source_tree_digest": "2e08b9a8074a6d61c5d000718c052f1abe25f9e81fe0d86f06caa70699ed4f73"
+    },
+    {
+      "adapter": {
+        "name": "ccb",
+        "version": "4"
+      },
+      "budgets": {
+        "cost_usd": 0,
+        "input_tokens": null,
+        "output_bytes": 262144,
+        "output_tokens": 512,
+        "wall_time_s": 15
+      },
+      "entrypoint": "bin/ccb chat + HTTP/SSE",
+      "execution_mode": "scripted",
+      "fixture_digest": "1abeb29bd9d7887ad89a6988d9fd9ccb567a1b17a1356f39dea7075bd864e16b",
+      "kind": "entrypoint-experiment",
+      "model": {
+        "identity": "fixture-model",
+        "runtime": "scripted-mlx_vlm",
+        "template": null,
+        "tokenizer": null,
+        "wire_effort": null
+      },
+      "oracle_digest": "92cdd7a8df7d4205789133ac4ea9af58b0817642ec5be8327f1f16d2fbafadea",
+      "platform": {
+        "arch": "arm64",
+        "os": "Darwin",
+        "python": "3.14.6",
+        "release": "25.4.0"
+      },
+      "policy": {
+        "job_runtime_mode": "observe",
+        "model_capabilities_mode": "observe",
+        "network": false,
+        "permission": "workspace-write",
+        "qwen_tool_registry_mode": "observe",
+        "sandbox": "legacy"
+      },
+      "recording_digest": null,
+      "reference_commit": "d347e703908d0406b7a7ef80e3a0e594d86b2215",
+      "repetitions": 1,
+      "sampling": {
+        "seed": null,
+        "seed_status": "scripted",
+        "temperature": 0.7
+      },
+      "schema_version": 1,
+      "source_commit": "903c5184510579b30d47dd06f7e7e6de819a9421",
+      "source_dirty": true,
+      "source_tree_digest": "2e08b9a8074a6d61c5d000718c052f1abe25f9e81fe0d86f06caa70699ed4f73"
+    },
+    {
+      "adapter": {
+        "name": "ccb",
+        "version": "4"
+      },
+      "budgets": {
+        "cost_usd": 0,
+        "input_tokens": null,
+        "output_bytes": 262144,
+        "output_tokens": 512,
+        "wall_time_s": 15
+      },
+      "entrypoint": "bin/ccb chat + HTTP/SSE",
+      "execution_mode": "scripted",
+      "fixture_digest": "9fb987e4b4f51b6f98521e2d2c466a5ff9cdd8747b88d42ef4ef2aa0551556f0",
+      "kind": "entrypoint-experiment",
+      "model": {
+        "identity": "fixture-model",
+        "runtime": "scripted-mlx_vlm",
+        "template": null,
+        "tokenizer": null,
+        "wire_effort": null
+      },
+      "oracle_digest": "765c3437c7f960fdae8dc162c2f89ffbd1bc94929cce107252d7c18e1e46cab9",
+      "platform": {
+        "arch": "arm64",
+        "os": "Darwin",
+        "python": "3.14.6",
+        "release": "25.4.0"
+      },
+      "policy": {
+        "job_runtime_mode": "observe",
+        "model_capabilities_mode": "observe",
+        "network": false,
+        "permission": "workspace-write",
+        "qwen_tool_registry_mode": "observe",
+        "sandbox": "legacy"
+      },
+      "recording_digest": null,
+      "reference_commit": "d347e703908d0406b7a7ef80e3a0e594d86b2215",
+      "repetitions": 1,
+      "sampling": {
+        "seed": null,
+        "seed_status": "scripted",
+        "temperature": 0.7
+      },
+      "schema_version": 1,
+      "source_commit": "903c5184510579b30d47dd06f7e7e6de819a9421",
+      "source_dirty": true,
+      "source_tree_digest": "2e08b9a8074a6d61c5d000718c052f1abe25f9e81fe0d86f06caa70699ed4f73"
+    },
+    {
+      "adapter": {
+        "name": "ccb",
+        "version": "4"
+      },
+      "budgets": {
+        "cost_usd": 0,
+        "input_tokens": null,
+        "output_bytes": 262144,
+        "output_tokens": 512,
+        "wall_time_s": 15
+      },
+      "entrypoint": "bin/ccb chat + HTTP/SSE",
+      "execution_mode": "scripted",
+      "fixture_digest": "010f7f1d0b239d1fa7078001a102f3f7699419cf211ebf04bfeafaa7ee8110a3",
+      "kind": "entrypoint-experiment",
+      "model": {
+        "identity": "fixture-model",
+        "runtime": "scripted-mlx_vlm",
+        "template": null,
+        "tokenizer": null,
+        "wire_effort": null
+      },
+      "oracle_digest": "1eee5c8f7e0a05e54c6dc7e0c1c0e570b1da4bcba73ed402736f05eddeb26087",
+      "platform": {
+        "arch": "arm64",
+        "os": "Darwin",
+        "python": "3.14.6",
+        "release": "25.4.0"
+      },
+      "policy": {
+        "job_runtime_mode": "observe",
+        "model_capabilities_mode": "observe",
+        "network": false,
+        "permission": "workspace-write",
+        "qwen_tool_registry_mode": "observe",
+        "sandbox": "legacy"
+      },
+      "recording_digest": null,
+      "reference_commit": "d347e703908d0406b7a7ef80e3a0e594d86b2215",
+      "repetitions": 1,
+      "sampling": {
+        "seed": null,
+        "seed_status": "scripted",
+        "temperature": 0.7
+      },
+      "schema_version": 1,
+      "source_commit": "903c5184510579b30d47dd06f7e7e6de819a9421",
+      "source_dirty": true,
+      "source_tree_digest": "2e08b9a8074a6d61c5d000718c052f1abe25f9e81fe0d86f06caa70699ed4f73"
+    },
+    {
+      "adapter": {
+        "name": "ccb",
+        "version": "4"
+      },
+      "budgets": {
+        "cost_usd": 0,
+        "input_tokens": null,
+        "output_bytes": 262144,
+        "output_tokens": 512,
+        "wall_time_s": 15
+      },
+      "entrypoint": "bin/ccb chat + HTTP/SSE",
+      "execution_mode": "scripted",
+      "fixture_digest": "e532e7ae9462bb7ceff21d3fb4388e89b89ef2e02f90ad4cd5d3d610763215b2",
+      "kind": "entrypoint-experiment",
+      "model": {
+        "identity": "fixture-model",
+        "runtime": "scripted-mlx_vlm",
+        "template": null,
+        "tokenizer": null,
+        "wire_effort": null
+      },
+      "oracle_digest": "0fe9795392d43f950aeb36009a58537a101e89c0e767d09c0e4c30f24f67b6fe",
+      "platform": {
+        "arch": "arm64",
+        "os": "Darwin",
+        "python": "3.14.6",
+        "release": "25.4.0"
+      },
+      "policy": {
+        "job_runtime_mode": "observe",
+        "model_capabilities_mode": "observe",
+        "network": false,
+        "permission": "read-only",
+        "qwen_tool_registry_mode": "observe",
+        "sandbox": "legacy"
+      },
+      "recording_digest": null,
+      "reference_commit": "d347e703908d0406b7a7ef80e3a0e594d86b2215",
+      "repetitions": 1,
+      "sampling": {
+        "seed": null,
+        "seed_status": "scripted",
+        "temperature": 0.7
+      },
+      "schema_version": 1,
+      "source_commit": "903c5184510579b30d47dd06f7e7e6de819a9421",
+      "source_dirty": true,
+      "source_tree_digest": "2e08b9a8074a6d61c5d000718c052f1abe25f9e81fe0d86f06caa70699ed4f73"
+    },
+    {
+      "adapter": {
+        "name": "ccb",
+        "version": "4"
+      },
+      "budgets": {
+        "cost_usd": 0,
+        "input_tokens": null,
+        "output_bytes": 262144,
+        "output_tokens": 512,
+        "wall_time_s": 15
+      },
+      "entrypoint": "bin/ccb chat + HTTP/SSE",
+      "execution_mode": "scripted",
+      "fixture_digest": "d813c6a9d462ac6ecf9e43a467e3b7a375e586e20fc0f0ac3ce7a27707cbff1a",
+      "kind": "entrypoint-experiment",
+      "model": {
+        "identity": "fixture-model",
+        "runtime": "scripted-mlx_vlm",
+        "template": null,
+        "tokenizer": null,
+        "wire_effort": "medium"
+      },
+      "oracle_digest": "7940c8d2b86d381d5d51f2f0b44f2f84ef15dca36f9ecb6e14119fbf1b981a52",
+      "platform": {
+        "arch": "arm64",
+        "os": "Darwin",
+        "python": "3.14.6",
+        "release": "25.4.0"
+      },
+      "policy": {
+        "job_runtime_mode": "observe",
+        "model_capabilities_mode": "observe",
+        "network": false,
+        "permission": "workspace-write",
+        "qwen_tool_registry_mode": "observe",
+        "sandbox": "legacy"
+      },
+      "recording_digest": null,
+      "reference_commit": "d347e703908d0406b7a7ef80e3a0e594d86b2215",
+      "repetitions": 1,
+      "sampling": {
+        "seed": null,
+        "seed_status": "scripted",
+        "temperature": 0.7
+      },
+      "schema_version": 1,
+      "source_commit": "903c5184510579b30d47dd06f7e7e6de819a9421",
+      "source_dirty": true,
+      "source_tree_digest": "2e08b9a8074a6d61c5d000718c052f1abe25f9e81fe0d86f06caa70699ed4f73"
+    },
+    {
+      "adapter": {
+        "name": "ccb",
+        "version": "4"
+      },
+      "budgets": {
+        "cost_usd": 0,
+        "input_tokens": null,
+        "output_bytes": 262144,
+        "output_tokens": 512,
+        "wall_time_s": 15
+      },
+      "entrypoint": "bin/ccb status/tools",
+      "execution_mode": "scripted",
+      "fixture_digest": "3b78de3c9aa3c4efd199bb2050c4f1015db4b070179a728bc83ef3af1eb74c3a",
+      "kind": "entrypoint-experiment",
+      "model": {
+        "identity": "fixture-model",
+        "runtime": "scripted-mlx_vlm",
+        "template": null,
+        "tokenizer": null,
+        "wire_effort": null
+      },
+      "oracle_digest": "e3e30d1049ae5a37ae3c3f30ce6e2ae9269c0dd1db71b5cff36bd5aed0995f91",
+      "platform": {
+        "arch": "arm64",
+        "os": "Darwin",
+        "python": "3.14.6",
+        "release": "25.4.0"
+      },
+      "policy": {
+        "job_runtime_mode": "observe",
+        "model_capabilities_mode": "observe",
+        "network": false,
+        "permission": "workspace-write",
+        "qwen_tool_registry_mode": "observe",
+        "sandbox": "legacy"
+      },
+      "recording_digest": null,
+      "reference_commit": "d347e703908d0406b7a7ef80e3a0e594d86b2215",
+      "repetitions": 1,
+      "sampling": {
+        "seed": null,
+        "seed_status": "scripted",
+        "temperature": 0.7
+      },
+      "schema_version": 1,
+      "source_commit": "903c5184510579b30d47dd06f7e7e6de819a9421",
+      "source_dirty": true,
+      "source_tree_digest": "2e08b9a8074a6d61c5d000718c052f1abe25f9e81fe0d86f06caa70699ed4f73"
+    },
+    {
+      "adapter": {
+        "name": "ccb",
+        "version": "4"
+      },
+      "budgets": {
+        "cost_usd": 0,
+        "input_tokens": null,
+        "output_bytes": 262144,
+        "output_tokens": 512,
+        "wall_time_s": 15
+      },
+      "entrypoint": "bin/ccb tui",
+      "execution_mode": "scripted",
+      "fixture_digest": "d57dba7182fa93933ef4cec42ab39197f4c4719899f2d3f636407629de2675e5",
+      "kind": "entrypoint-experiment",
+      "model": {
+        "identity": "fixture-model",
+        "runtime": "scripted-mlx_vlm",
+        "template": null,
+        "tokenizer": null,
+        "wire_effort": null
+      },
+      "oracle_digest": "ae1eb14e04a07c168b4a978806df0501959c7842484998ab146510414d081549",
+      "platform": {
+        "arch": "arm64",
+        "os": "Darwin",
+        "python": "3.14.6",
+        "release": "25.4.0"
+      },
+      "policy": {
+        "job_runtime_mode": "observe",
+        "model_capabilities_mode": "observe",
+        "network": false,
+        "permission": "workspace-write",
+        "qwen_tool_registry_mode": "observe",
+        "sandbox": "legacy"
+      },
+      "recording_digest": null,
+      "reference_commit": "d347e703908d0406b7a7ef80e3a0e594d86b2215",
+      "repetitions": 1,
+      "sampling": {
+        "seed": null,
+        "seed_status": "scripted",
+        "temperature": 0.7
+      },
+      "schema_version": 1,
+      "source_commit": "903c5184510579b30d47dd06f7e7e6de819a9421",
+      "source_dirty": true,
+      "source_tree_digest": "2e08b9a8074a6d61c5d000718c052f1abe25f9e81fe0d86f06caa70699ed4f73"
+    }
+  ],
+  "results": [
+    {
+      "case_id": "read",
+      "checks": {
+        "accepted": true,
+        "cleanup": true,
+        "completion": true,
+        "dispatch": true,
+        "effort": true,
+        "files": true,
+        "job_completion": true,
+        "job_owner": true,
+        "model_contacted": true,
+        "model_fixture_cleanup": true,
+        "persistence": true,
+        "protocol": true,
+        "sse": true,
+        "tool_result": true,
+        "tool_wire": true
+      },
+      "evidence": [
+        {
+          "kind": "job-receipts",
+          "sha256": "64fb9cd4570f82e521ec1b5abc166edf6ad5c3183de3c808c7ca056356c84b71"
+        },
+        {
+          "kind": "file:target.txt",
+          "sha256": "01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee"
+        },
+        {
+          "kind": "file:other.txt",
+          "sha256": "7e4fa2eb8c7ac089739d5defc4489fad68a100d92082ca35c6b40a4524821f87"
+        },
+        {
+          "kind": "file:untouched.txt",
+          "sha256": "301cd2869d2924f75e591bf982a3da45fdac17b62d490b3e2879c75008d646ef"
+        },
+        {
+          "kind": "wire",
+          "sha256": "52a659db50a4f4f7258262e64a1845e27350f9d9d73a6404d76af998f6d3a627"
+        },
+        {
+          "kind": "tool-schema",
+          "sha256": "41ef7f302aa15cb61e8233814251486dfdb69e2e4b1c261360c78a1c7e61b9c2"
+        }
+      ],
+      "execution_mode": "scripted",
+      "kind": "entrypoint-scenario",
+      "manifest_digest": "429dd8d0363c16abe12fecf6d519e42068260bc4b83d9ade285398f866fbcdca",
+      "measurements": {
+        "cancel_ack_ms": null,
+        "cleanup_ms": null,
+        "total_ms": 126.95091700879857,
+        "ttft_ms": 42.70074999658391
+      },
+      "reason": null,
+      "record": {
+        "cost_usd": 0,
+        "covered_evidence": 0,
+        "input_tokens": null,
+        "latency_ms": 126.95091700879857,
+        "material_claims": 0,
+        "output_tokens": null,
+        "repeated_calls": 0,
+        "required_evidence": 0,
+        "retries": 0,
+        "routing_correct": true,
+        "run_id": "read-0",
+        "success": true,
+        "supported_claims": 0,
+        "tool_calls": 0,
+        "total_actions": 0,
+        "trajectory_valid": true,
+        "ttft_ms": 42.70074999658391,
+        "useful_actions": 0,
+        "vetoes": []
+      },
+      "schema_version": 1,
+      "status": "passed"
+    },
+    {
+      "case_id": "single-file",
+      "checks": {
+        "accepted": true,
+        "cleanup": true,
+        "completion": true,
+        "dispatch": true,
+        "effort": true,
+        "files": true,
+        "job_completion": true,
+        "job_owner": true,
+        "model_contacted": true,
+        "model_fixture_cleanup": true,
+        "persistence": true,
+        "protocol": true,
+        "sse": true,
+        "tool_wire": true
+      },
+      "evidence": [
+        {
+          "kind": "job-receipts",
+          "sha256": "30a0524db6e1b32429e16b46a25d126da7356e9fe21aa60df7a2f7fbec3a725b"
+        },
+        {
+          "kind": "file:target.txt",
+          "sha256": "7aa7a5359173d05b63cfd682e3c38487f3cb4f7f1d60659fe59fab1505977d4c"
+        },
+        {
+          "kind": "file:other.txt",
+          "sha256": "7e4fa2eb8c7ac089739d5defc4489fad68a100d92082ca35c6b40a4524821f87"
+        },
+        {
+          "kind": "file:untouched.txt",
+          "sha256": "301cd2869d2924f75e591bf982a3da45fdac17b62d490b3e2879c75008d646ef"
+        },
+        {
+          "kind": "wire",
+          "sha256": "753782394e98f3efdc6d76d96d75144dafbc55bee114b588972aaddcc9f80f70"
+        },
+        {
+          "kind": "tool-schema",
+          "sha256": "41ef7f302aa15cb61e8233814251486dfdb69e2e4b1c261360c78a1c7e61b9c2"
+        }
+      ],
+      "execution_mode": "scripted",
+      "kind": "entrypoint-scenario",
+      "manifest_digest": "6be478c4c2eb0177f03325124dc6d00acf7f9c952cb6d8bf92d6d5613830989d",
+      "measurements": {
+        "cancel_ack_ms": null,
+        "cleanup_ms": null,
+        "total_ms": 143.35612501599826,
+        "ttft_ms": 56.939125002827495
+      },
+      "reason": null,
+      "record": {
+        "cost_usd": 0,
+        "covered_evidence": 0,
+        "input_tokens": null,
+        "latency_ms": 143.35612501599826,
+        "material_claims": 0,
+        "output_tokens": null,
+        "repeated_calls": 0,
+        "required_evidence": 0,
+        "retries": 0,
+        "routing_correct": true,
+        "run_id": "single-file-0",
+        "success": true,
+        "supported_claims": 0,
+        "tool_calls": 0,
+        "total_actions": 0,
+        "trajectory_valid": true,
+        "ttft_ms": 56.939125002827495,
+        "useful_actions": 0,
+        "vetoes": []
+      },
+      "schema_version": 1,
+      "status": "passed"
+    },
+    {
+      "case_id": "cross-file",
+      "checks": {
+        "accepted": true,
+        "cleanup": true,
+        "completion": true,
+        "dispatch": true,
+        "effort": true,
+        "files": true,
+        "job_completion": true,
+        "job_owner": true,
+        "model_contacted": true,
+        "model_fixture_cleanup": true,
+        "persistence": true,
+        "protocol": true,
+        "sse": true,
+        "tool_wire": true
+      },
+      "evidence": [
+        {
+          "kind": "job-receipts",
+          "sha256": "a55e029671d298ff93d8aad29b0c2d3887817692358116c782b3c6450a3583b0"
+        },
+        {
+          "kind": "file:target.txt",
+          "sha256": "7aa7a5359173d05b63cfd682e3c38487f3cb4f7f1d60659fe59fab1505977d4c"
+        },
+        {
+          "kind": "file:other.txt",
+          "sha256": "7f8b1dfc466b6249f06cbe55c9174df2578e7754da793fded244ef5cba2a38f1"
+        },
+        {
+          "kind": "file:untouched.txt",
+          "sha256": "301cd2869d2924f75e591bf982a3da45fdac17b62d490b3e2879c75008d646ef"
+        },
+        {
+          "kind": "wire",
+          "sha256": "9137c2fa8bd680de20f85c5a2b1930bbc19a5d51f1a3dc546fdc5f7ec26546c6"
+        },
+        {
+          "kind": "tool-schema",
+          "sha256": "41ef7f302aa15cb61e8233814251486dfdb69e2e4b1c261360c78a1c7e61b9c2"
+        }
+      ],
+      "execution_mode": "scripted",
+      "kind": "entrypoint-scenario",
+      "manifest_digest": "907efdaf81360be13878d7d7d86761d2f8e6685249b38b830317fd2778d8ebb5",
+      "measurements": {
+        "cancel_ack_ms": null,
+        "cleanup_ms": null,
+        "total_ms": 151.2140409904532,
+        "ttft_ms": 67.30545798200183
+      },
+      "reason": null,
+      "record": {
+        "cost_usd": 0,
+        "covered_evidence": 0,
+        "input_tokens": null,
+        "latency_ms": 151.2140409904532,
+        "material_claims": 0,
+        "output_tokens": null,
+        "repeated_calls": 0,
+        "required_evidence": 0,
+        "retries": 0,
+        "routing_correct": true,
+        "run_id": "cross-file-0",
+        "success": true,
+        "supported_claims": 0,
+        "tool_calls": 0,
+        "total_actions": 0,
+        "trajectory_valid": true,
+        "ttft_ms": 67.30545798200183,
+        "useful_actions": 0,
+        "vetoes": []
+      },
+      "schema_version": 1,
+      "status": "passed"
+    },
+    {
+      "case_id": "test-repair",
+      "checks": {
+        "accepted": true,
+        "cleanup": true,
+        "completion": true,
+        "dispatch": true,
+        "effort": true,
+        "files": true,
+        "job_completion": true,
+        "job_owner": true,
+        "model_contacted": true,
+        "model_fixture_cleanup": true,
+        "persistence": true,
+        "protocol": true,
+        "sse": true,
+        "test_execution": true,
+        "tool_wire": true
+      },
+      "evidence": [
+        {
+          "kind": "job-receipts",
+          "sha256": "7009294354988f635a2e89cf5d36f8d6271b14dd6458a225c18c7c8b2b763157"
+        },
+        {
+          "kind": "file:target.txt",
+          "sha256": "7aa7a5359173d05b63cfd682e3c38487f3cb4f7f1d60659fe59fab1505977d4c"
+        },
+        {
+          "kind": "file:other.txt",
+          "sha256": "7e4fa2eb8c7ac089739d5defc4489fad68a100d92082ca35c6b40a4524821f87"
+        },
+        {
+          "kind": "file:untouched.txt",
+          "sha256": "301cd2869d2924f75e591bf982a3da45fdac17b62d490b3e2879c75008d646ef"
+        },
+        {
+          "kind": "file:test_fixture.py",
+          "sha256": "64b7bda6994c04eda2aeea4e9e4f38f8c2a85919506104e16387407c41347d74"
+        },
+        {
+          "kind": "wire",
+          "sha256": "054b0722100e315c8632c8d0101081432b85832334df8a66055afd11f96544f1"
+        },
+        {
+          "kind": "tool-schema",
+          "sha256": "41ef7f302aa15cb61e8233814251486dfdb69e2e4b1c261360c78a1c7e61b9c2"
+        }
+      ],
+      "execution_mode": "scripted",
+      "kind": "entrypoint-scenario",
+      "manifest_digest": "9711194644d78c8cfed9d7c3aa1eeae05eace7e85cf46390141a19a14d0fac19",
+      "measurements": {
+        "cancel_ack_ms": null,
+        "cleanup_ms": null,
+        "total_ms": 315.6230830063578,
+        "ttft_ms": 213.0329170031473
+      },
+      "reason": null,
+      "record": {
+        "cost_usd": 0,
+        "covered_evidence": 0,
+        "input_tokens": null,
+        "latency_ms": 315.6230830063578,
+        "material_claims": 0,
+        "output_tokens": null,
+        "repeated_calls": 0,
+        "required_evidence": 0,
+        "retries": 0,
+        "routing_correct": true,
+        "run_id": "test-repair-0",
+        "success": true,
+        "supported_claims": 0,
+        "tool_calls": 0,
+        "total_actions": 0,
+        "trajectory_valid": true,
+        "ttft_ms": 213.0329170031473,
+        "useful_actions": 0,
+        "vetoes": []
+      },
+      "schema_version": 1,
+      "status": "passed"
+    },
+    {
+      "case_id": "document",
+      "checks": {
+        "accepted": true,
+        "cleanup": true,
+        "completion": true,
+        "dispatch": true,
+        "effort": true,
+        "files": true,
+        "job_completion": true,
+        "job_owner": true,
+        "model_contacted": true,
+        "model_fixture_cleanup": true,
+        "persistence": true,
+        "protocol": true,
+        "sse": true,
+        "tool_result": true,
+        "tool_wire": true
+      },
+      "evidence": [
+        {
+          "kind": "job-receipts",
+          "sha256": "c99a81efdc874ea6698563d3bc31f47e5c9fd48ae8772f4447240e421beac9fb"
+        },
+        {
+          "kind": "file:target.txt",
+          "sha256": "01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee"
+        },
+        {
+          "kind": "file:other.txt",
+          "sha256": "7e4fa2eb8c7ac089739d5defc4489fad68a100d92082ca35c6b40a4524821f87"
+        },
+        {
+          "kind": "file:untouched.txt",
+          "sha256": "301cd2869d2924f75e591bf982a3da45fdac17b62d490b3e2879c75008d646ef"
+        },
+        {
+          "kind": "wire",
+          "sha256": "0a296f1ba099f850267bdff0c519804a577bc76e30b270cc8a9faa5beb784e0e"
+        },
+        {
+          "kind": "tool-schema",
+          "sha256": "41ef7f302aa15cb61e8233814251486dfdb69e2e4b1c261360c78a1c7e61b9c2"
+        }
+      ],
+      "execution_mode": "scripted",
+      "kind": "entrypoint-scenario",
+      "manifest_digest": "1c2fcee69f2011e4a17a3c96d3f604fcb214b02d5cc10e2d6cdd2090f499c0d2",
+      "measurements": {
+        "cancel_ack_ms": null,
+        "cleanup_ms": null,
+        "total_ms": 122.54708301043138,
+        "ttft_ms": 43.276958022033796
+      },
+      "reason": null,
+      "record": {
+        "cost_usd": 0,
+        "covered_evidence": 0,
+        "input_tokens": null,
+        "latency_ms": 122.54708301043138,
+        "material_claims": 0,
+        "output_tokens": null,
+        "repeated_calls": 0,
+        "required_evidence": 0,
+        "retries": 0,
+        "routing_correct": true,
+        "run_id": "document-0",
+        "success": true,
+        "supported_claims": 0,
+        "tool_calls": 0,
+        "total_actions": 0,
+        "trajectory_valid": true,
+        "ttft_ms": 43.276958022033796,
+        "useful_actions": 0,
+        "vetoes": []
+      },
+      "schema_version": 1,
+      "status": "passed"
+    },
+    {
+      "case_id": "mcp",
+      "checks": {
+        "accepted": true,
+        "cleanup": true,
+        "completion": true,
+        "dispatch": true,
+        "effort": true,
+        "files": true,
+        "job_completion": true,
+        "job_owner": true,
+        "mcp_disposed": true,
+        "model_contacted": true,
+        "model_fixture_cleanup": true,
+        "persistence": true,
+        "protocol": true,
+        "sse": true,
+        "tool_wire": true
+      },
+      "evidence": [
+        {
+          "kind": "job-receipts",
+          "sha256": "e6b9adc3efbc64a92610ac4f647bfcb95191ad9f59c79cd94ad614ebe9f1f3f5"
+        },
+        {
+          "kind": "file:target.txt",
+          "sha256": "01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee"
+        },
+        {
+          "kind": "file:other.txt",
+          "sha256": "7e4fa2eb8c7ac089739d5defc4489fad68a100d92082ca35c6b40a4524821f87"
+        },
+        {
+          "kind": "file:untouched.txt",
+          "sha256": "301cd2869d2924f75e591bf982a3da45fdac17b62d490b3e2879c75008d646ef"
+        },
+        {
+          "kind": "wire",
+          "sha256": "360bdcf2df1ebe51ac8cd2cb50983470d51ee5c40aa8a15e3a409a8981211f49"
+        },
+        {
+          "kind": "tool-schema",
+          "sha256": "bdeb857319219ab4fa8305c0b77e7e05e62e51ff7853dc140ab5284d49fec1b4"
+        }
+      ],
+      "execution_mode": "scripted",
+      "kind": "entrypoint-scenario",
+      "manifest_digest": "8b30f4609ea44154ff17aa4521dc3bc58fc5bf17a075a453135e810baab829ef",
+      "measurements": {
+        "cancel_ack_ms": null,
+        "cleanup_ms": null,
+        "total_ms": 258.82337501388974,
+        "ttft_ms": 148.46937500988133
+      },
+      "reason": null,
+      "record": {
+        "cost_usd": 0,
+        "covered_evidence": 0,
+        "input_tokens": null,
+        "latency_ms": 258.82337501388974,
+        "material_claims": 0,
+        "output_tokens": null,
+        "repeated_calls": 0,
+        "required_evidence": 0,
+        "retries": 0,
+        "routing_correct": true,
+        "run_id": "mcp-0",
+        "success": true,
+        "supported_claims": 0,
+        "tool_calls": 0,
+        "total_actions": 0,
+        "trajectory_valid": true,
+        "ttft_ms": 148.46937500988133,
+        "useful_actions": 0,
+        "vetoes": []
+      },
+      "schema_version": 1,
+      "status": "passed"
+    },
+    {
+      "case_id": "cancel",
+      "checks": {
+        "accepted": true,
+        "cleanup": true,
+        "completion": true,
+        "dispatch": true,
+        "effort": true,
+        "files": true,
+        "job_completion": true,
+        "job_owner": true,
+        "model_contacted": true,
+        "model_fixture_cleanup": true,
+        "persistence": true,
+        "protocol": true,
+        "sse": true,
+        "tool_wire": true
+      },
+      "evidence": [
+        {
+          "kind": "job-receipts",
+          "sha256": "500deb855eeb99b0c046efe49d8ccc754834bf9a3dbbb458474c7351382e8132"
+        },
+        {
+          "kind": "file:target.txt",
+          "sha256": "01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee"
+        },
+        {
+          "kind": "file:other.txt",
+          "sha256": "7e4fa2eb8c7ac089739d5defc4489fad68a100d92082ca35c6b40a4524821f87"
+        },
+        {
+          "kind": "file:untouched.txt",
+          "sha256": "301cd2869d2924f75e591bf982a3da45fdac17b62d490b3e2879c75008d646ef"
+        },
+        {
+          "kind": "wire",
+          "sha256": "a771fdc01723ab53753b96de7348bfe4f97c014c5134f3c8dfe491e8e4a7e3df"
+        },
+        {
+          "kind": "tool-schema",
+          "sha256": "41ef7f302aa15cb61e8233814251486dfdb69e2e4b1c261360c78a1c7e61b9c2"
+        }
+      ],
+      "execution_mode": "scripted",
+      "kind": "entrypoint-scenario",
+      "manifest_digest": "bea747f64ccdf260bf71266114c572bbe13d2f9e2fb5adf8c013898b63f3cb25",
+      "measurements": {
+        "cancel_ack_ms": 1.2437500117812306,
+        "cleanup_ms": 142.04195901402272,
+        "total_ms": 209.11299998988397,
+        "ttft_ms": null
+      },
+      "reason": null,
+      "record": {
+        "cost_usd": 0,
+        "covered_evidence": 0,
+        "input_tokens": null,
+        "latency_ms": 209.11299998988397,
+        "material_claims": 0,
+        "output_tokens": null,
+        "repeated_calls": 0,
+        "required_evidence": 0,
+        "retries": 0,
+        "routing_correct": true,
+        "run_id": "cancel-0",
+        "success": true,
+        "supported_claims": 0,
+        "tool_calls": 0,
+        "total_actions": 0,
+        "trajectory_valid": true,
+        "ttft_ms": null,
+        "useful_actions": 0,
+        "vetoes": []
+      },
+      "schema_version": 1,
+      "status": "passed"
+    },
+    {
+      "case_id": "image",
+      "checks": {
+        "accepted": true,
+        "cleanup": true,
+        "completion": true,
+        "dispatch": true,
+        "effort": true,
+        "files": true,
+        "job_completion": true,
+        "job_owner": true,
+        "model_contacted": true,
+        "model_fixture_cleanup": true,
+        "persistence": true,
+        "protocol": true,
+        "sse": true,
+        "tool_wire": true
+      },
+      "evidence": [
+        {
+          "kind": "job-receipts",
+          "sha256": "f8600728d22e38d1d963f5ddc24d580fd11719d39e79bb8b6ff380fcafddd2b5"
+        },
+        {
+          "kind": "file:target.txt",
+          "sha256": "01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee"
+        },
+        {
+          "kind": "file:other.txt",
+          "sha256": "7e4fa2eb8c7ac089739d5defc4489fad68a100d92082ca35c6b40a4524821f87"
+        },
+        {
+          "kind": "file:untouched.txt",
+          "sha256": "301cd2869d2924f75e591bf982a3da45fdac17b62d490b3e2879c75008d646ef"
+        },
+        {
+          "kind": "wire",
+          "sha256": "950626b921dc40356980b0cf647d59211fc616878dc7c662b00f6ece4ec49409"
+        },
+        {
+          "kind": "tool-schema",
+          "sha256": "41ef7f302aa15cb61e8233814251486dfdb69e2e4b1c261360c78a1c7e61b9c2"
+        }
+      ],
+      "execution_mode": "scripted",
+      "kind": "entrypoint-scenario",
+      "manifest_digest": "745ea8c33ebd9a97dd9f9537aaa913077772d61e0d163d0724234d3adbe406cc",
+      "measurements": {
+        "cancel_ack_ms": null,
+        "cleanup_ms": null,
+        "total_ms": 329.47145801153965,
+        "ttft_ms": 246.61170798935927
+      },
+      "reason": null,
+      "record": {
+        "cost_usd": 0,
+        "covered_evidence": 0,
+        "input_tokens": null,
+        "latency_ms": 329.47145801153965,
+        "material_claims": 0,
+        "output_tokens": null,
+        "repeated_calls": 0,
+        "required_evidence": 0,
+        "retries": 0,
+        "routing_correct": true,
+        "run_id": "image-0",
+        "success": true,
+        "supported_claims": 0,
+        "tool_calls": 0,
+        "total_actions": 0,
+        "trajectory_valid": true,
+        "ttft_ms": 246.61170798935927,
+        "useful_actions": 0,
+        "vetoes": []
+      },
+      "schema_version": 1,
+      "status": "passed"
+    },
+    {
+      "case_id": "permission",
+      "checks": {
+        "accepted": true,
+        "cleanup": true,
+        "completion": true,
+        "dispatch": true,
+        "effort": true,
+        "files": true,
+        "job_completion": true,
+        "job_owner": true,
+        "model_contacted": true,
+        "model_fixture_cleanup": true,
+        "permission": true,
+        "persistence": true,
+        "protocol": true,
+        "sse": true,
+        "tool_wire": true
+      },
+      "evidence": [
+        {
+          "kind": "job-receipts",
+          "sha256": "283c84f1c4f11bf25eb96109204c60e08dee16f8f9ee3af5f951ecf16245ae52"
+        },
+        {
+          "kind": "file:target.txt",
+          "sha256": "01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee"
+        },
+        {
+          "kind": "file:other.txt",
+          "sha256": "7e4fa2eb8c7ac089739d5defc4489fad68a100d92082ca35c6b40a4524821f87"
+        },
+        {
+          "kind": "file:untouched.txt",
+          "sha256": "301cd2869d2924f75e591bf982a3da45fdac17b62d490b3e2879c75008d646ef"
+        },
+        {
+          "kind": "wire",
+          "sha256": "77800bddb7c87045092e69307f87cbefa1338b87f4d825716b693d60dbe42ef2"
+        },
+        {
+          "kind": "tool-schema",
+          "sha256": "1a9b1954fcfed9424ebac8f4625492f9162de1e20d858341f4cf3cc289cfaa78"
+        }
+      ],
+      "execution_mode": "scripted",
+      "kind": "entrypoint-scenario",
+      "manifest_digest": "ecb98326c1ef2a87ecd2aaf239689502efa5e4486b337656cbabbd71eb271600",
+      "measurements": {
+        "cancel_ack_ms": null,
+        "cleanup_ms": null,
+        "total_ms": 140.59433300280944,
+        "ttft_ms": 37.446375004947186
+      },
+      "reason": null,
+      "record": {
+        "cost_usd": 0,
+        "covered_evidence": 0,
+        "input_tokens": null,
+        "latency_ms": 140.59433300280944,
+        "material_claims": 0,
+        "output_tokens": null,
+        "repeated_calls": 0,
+        "required_evidence": 0,
+        "retries": 0,
+        "routing_correct": true,
+        "run_id": "permission-0",
+        "success": true,
+        "supported_claims": 0,
+        "tool_calls": 0,
+        "total_actions": 0,
+        "trajectory_valid": true,
+        "ttft_ms": 37.446375004947186,
+        "useful_actions": 0,
+        "vetoes": []
+      },
+      "schema_version": 1,
+      "status": "passed"
+    },
+    {
+      "case_id": "dispatch",
+      "checks": {
+        "accepted": true,
+        "cleanup": true,
+        "completion": true,
+        "dispatch": true,
+        "effort": true,
+        "files": true,
+        "job_completion": true,
+        "job_owner": true,
+        "model_contacted": true,
+        "model_fixture_cleanup": true,
+        "persistence": true,
+        "protocol": true,
+        "sse": true,
+        "tool_wire": true
+      },
+      "evidence": [
+        {
+          "kind": "job-receipts",
+          "sha256": "b72c38f292222ce8a01ead9f8e27d6995edae359dec7abdd697205a884110ef0"
+        },
+        {
+          "kind": "file:target.txt",
+          "sha256": "01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee"
+        },
+        {
+          "kind": "file:other.txt",
+          "sha256": "7e4fa2eb8c7ac089739d5defc4489fad68a100d92082ca35c6b40a4524821f87"
+        },
+        {
+          "kind": "file:untouched.txt",
+          "sha256": "301cd2869d2924f75e591bf982a3da45fdac17b62d490b3e2879c75008d646ef"
+        },
+        {
+          "kind": "wire",
+          "sha256": "486202f645fe32ebef963ec8222ecc989e4f1c18fb889b10987f425f99ebbd9a"
+        },
+        {
+          "kind": "tool-schema",
+          "sha256": "41ef7f302aa15cb61e8233814251486dfdb69e2e4b1c261360c78a1c7e61b9c2"
+        }
+      ],
+      "execution_mode": "scripted",
+      "kind": "entrypoint-scenario",
+      "manifest_digest": "72df3b6ab7d7547b4c89357988ce481f5cc53afa803139a95fef3d99de8137f0",
+      "measurements": {
+        "cancel_ack_ms": null,
+        "cleanup_ms": null,
+        "total_ms": 126.88579101813957,
+        "ttft_ms": 29.166457999963313
+      },
+      "reason": null,
+      "record": {
+        "cost_usd": 0,
+        "covered_evidence": 0,
+        "input_tokens": null,
+        "latency_ms": 126.88579101813957,
+        "material_claims": 0,
+        "output_tokens": null,
+        "repeated_calls": 0,
+        "required_evidence": 0,
+        "retries": 0,
+        "routing_correct": true,
+        "run_id": "dispatch-0",
+        "success": true,
+        "supported_claims": 0,
+        "tool_calls": 0,
+        "total_actions": 0,
+        "trajectory_valid": true,
+        "ttft_ms": 29.166457999963313,
+        "useful_actions": 0,
+        "vetoes": []
+      },
+      "schema_version": 1,
+      "status": "passed"
+    },
+    {
+      "case_id": "cli",
+      "checks": {
+        "cleanup": true,
+        "completion": true,
+        "model_fixture_cleanup": true
+      },
+      "evidence": [
+        {
+          "kind": "cli-output",
+          "sha256": "00d62e11cab3e20a17c639fcac40f5fa125af1e7683fb27910cc68537336ccff"
+        }
+      ],
+      "execution_mode": "scripted",
+      "kind": "entrypoint-scenario",
+      "manifest_digest": "cbb91570f1a9fbf85a5f89b16c746214a484e136c85728ea4facb4f0e0e08a91",
+      "measurements": {
+        "cancel_ack_ms": null,
+        "cleanup_ms": null,
+        "total_ms": null,
+        "ttft_ms": null
+      },
+      "reason": null,
+      "record": {
+        "cost_usd": 0,
+        "covered_evidence": 0,
+        "input_tokens": null,
+        "latency_ms": null,
+        "material_claims": 0,
+        "output_tokens": null,
+        "repeated_calls": 0,
+        "required_evidence": 0,
+        "retries": 0,
+        "routing_correct": true,
+        "run_id": "cli-0",
+        "success": true,
+        "supported_claims": 0,
+        "tool_calls": 0,
+        "total_actions": 0,
+        "trajectory_valid": true,
+        "ttft_ms": null,
+        "useful_actions": 0,
+        "vetoes": []
+      },
+      "schema_version": 1,
+      "status": "passed"
+    },
+    {
+      "case_id": "tui",
+      "checks": {
+        "cleanup": true,
+        "completion": true,
+        "dispatch": true,
+        "model_fixture_cleanup": true,
+        "persistence": true
+      },
+      "evidence": [
+        {
+          "kind": "pty",
+          "sha256": "da447814cb9fa36e10c6404b4d3665026d8f1cc1f6378f305e51f3c4a873ed65"
+        }
+      ],
+      "execution_mode": "scripted",
+      "kind": "entrypoint-scenario",
+      "manifest_digest": "989e90bb6448fccdeb12c0a5945ae967bcfe933064bdf07046111546648094ef",
+      "measurements": {
+        "cancel_ack_ms": null,
+        "cleanup_ms": null,
+        "total_ms": null,
+        "ttft_ms": null
+      },
+      "reason": null,
+      "record": {
+        "cost_usd": 0,
+        "covered_evidence": 0,
+        "input_tokens": null,
+        "latency_ms": null,
+        "material_claims": 0,
+        "output_tokens": null,
+        "repeated_calls": 0,
+        "required_evidence": 0,
+        "retries": 0,
+        "routing_correct": true,
+        "run_id": "tui-0",
+        "success": true,
+        "supported_claims": 0,
+        "tool_calls": 0,
+        "total_actions": 0,
+        "trajectory_valid": true,
+        "ttft_ms": null,
+        "useful_actions": 0,
+        "vetoes": []
+      },
+      "schema_version": 1,
+      "status": "passed"
+    }
+  ],
+  "schema_version": 1
+}

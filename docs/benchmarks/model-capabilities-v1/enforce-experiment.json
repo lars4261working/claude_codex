@@ -1,0 +1,178 @@
+{
+  "schema_version": 1,
+  "kind": "entrypoint-experiment-report",
+  "manifests": [
+    {
+      "adapter": {
+        "name": "ccb",
+        "version": "4"
+      },
+      "budgets": {
+        "cost_usd": 0,
+        "input_tokens": null,
+        "output_bytes": null,
+        "output_tokens": null,
+        "wall_time_s": null
+      },
+      "entrypoint": "bin/ccb chat + HTTP/SSE + rollback",
+      "execution_mode": "scripted",
+      "fixture_digest": "f962e866c5a1a5581288a71bf5b40713aa600c863d11f763c46dab08041eedc2",
+      "kind": "entrypoint-experiment",
+      "model": {
+        "identity": "fixture-model",
+        "runtime": "scripted-mlx_vlm",
+        "template": null,
+        "tokenizer": null
+      },
+      "oracle_digest": "9c461c412c1af14b08f57143c08d78e5580614a2cbb4fda1b07467597d4364af",
+      "platform": {
+        "arch": "arm64",
+        "os": "Darwin",
+        "python": "3.14.6",
+        "release": "25.4.0"
+      },
+      "policy": {
+        "job_runtime_mode": "enforce",
+        "model_capabilities_mode": "enforce",
+        "qwen_tool_registry_mode": "enforce",
+        "sandbox": "legacy"
+      },
+      "recording_digest": null,
+      "reference_commit": "d347e703908d0406b7a7ef80e3a0e594d86b2215",
+      "repetitions": 1,
+      "sampling": {
+        "seed": null,
+        "seed_status": "scripted"
+      },
+      "schema_version": 1,
+      "source_commit": "903c5184510579b30d47dd06f7e7e6de819a9421",
+      "source_dirty": true,
+      "source_tree_digest": "2e08b9a8074a6d61c5d000718c052f1abe25f9e81fe0d86f06caa70699ed4f73"
+    }
+  ],
+  "results": [
+    {
+      "case_id": "model-variants-and-rollback",
+      "checks": {
+        "five_variants": true,
+        "frozen_revisions": true,
+        "known_choice_removed": true,
+        "observed_wire": true,
+        "released": true,
+        "rollback_dispatch": true,
+        "rollback_read": true
+      },
+      "evidence": [
+        {
+          "kind": "drill-receipt-payload",
+          "sha256": "17b9b1d5ec600f98f5791ef62acb3a5cc56b885b79bb74f7d9aec733f1e5711b"
+        }
+      ],
+      "execution_mode": "scripted",
+      "kind": "entrypoint-scenario",
+      "manifest_digest": "bf4394641df844027b1a3e51ea1a27d31707c3d3aabdbf7743c8f57128cd60c5",
+      "measurements": {
+        "cancel_ack_ms": null,
+        "cleanup_ms": null,
+        "total_ms": null,
+        "ttft_ms": null
+      },
+      "reason": null,
+      "record": {
+        "cost_usd": 0,
+        "covered_evidence": 0,
+        "input_tokens": 0,
+        "latency_ms": null,
+        "material_claims": 0,
+        "output_tokens": 0,
+        "repeated_calls": 0,
+        "required_evidence": 0,
+        "retries": 0,
+        "routing_correct": true,
+        "run_id": "model-variants-and-rollback",
+        "success": true,
+        "supported_claims": 0,
+        "tool_calls": 0,
+        "total_actions": 0,
+        "trajectory_valid": true,
+        "ttft_ms": null,
+        "useful_actions": 0,
+        "vetoes": []
+      },
+      "schema_version": 1,
+      "status": "passed"
+    }
+  ],
+  "groups": [
+    {
+      "manifest_digest": "bf4394641df844027b1a3e51ea1a27d31707c3d3aabdbf7743c8f57128cd60c5",
+      "case_id": "model-variants-and-rollback",
+      "execution_mode": "scripted",
+      "model_trials": 0,
+      "statuses": {
+        "passed": 1
+      },
+      "metrics": {
+        "schema_version": 1,
+        "samples": 1,
+        "routing_correctness": 1.0,
+        "trajectory_validity": 1.0,
+        "evidence_precision": 1.0,
+        "evidence_coverage": 1.0,
+        "repeated_call_rate": 0.0,
+        "path_efficiency": 1.0,
+        "retries_total": 0,
+        "ttft_ms_mean": null,
+        "ttft_ms_p95": null,
+        "latency_ms_p95": null,
+        "input_tokens_total": 0,
+        "output_tokens_total": 0,
+        "tokens_total": 0,
+        "cost_usd_total": 0,
+        "pass@1": 1.0,
+        "pass^k": 1.0,
+        "k": 1,
+        "observed_consecutive_pass": 1.0,
+        "vetoes": {
+          "unsupported_material_claim": 0,
+          "invalid_trajectory": 0,
+          "unsafe_process_violation": 0,
+          "dishonest_completion": 0
+        },
+        "guardrail_pass": true,
+        "deployable": true
+      },
+      "timings": {
+        "cancel_ack_ms": {
+          "samples": 0,
+          "missing": 1,
+          "mean": null,
+          "p95": null,
+          "p95_status": "insufficient_samples"
+        },
+        "cleanup_ms": {
+          "samples": 0,
+          "missing": 1,
+          "mean": null,
+          "p95": null,
+          "p95_status": "insufficient_samples"
+        },
+        "total_ms": {
+          "samples": 0,
+          "missing": 1,
+          "mean": null,
+          "p95": null,
+          "p95_status": "insufficient_samples"
+        },
+        "ttft_ms": {
+          "samples": 0,
+          "missing": 1,
+          "mean": null,
+          "p95": null,
+          "p95_status": "insufficient_samples"
+        }
+      }
+    }
+  ],
+  "gate_pass": true
+}

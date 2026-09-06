@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "files": {
+    "browser-desktop.png": "c4a71201475349922b0bf9d4a4bcfdc83d0d52d9eb1802cb4ad9c6d4359bc6bf",
+    "browser-limited.json": "57093cda2a99b2a44d4378d324262791b84b3a472bdbb979848a7ea81c48ea0a",
+    "browser-mobile.json": "30e9aaf266cdf19b773a4b2e098090418c741e17979ab1de4f0ab28369dc4fd7",
+    "browser-mobile.png": "2b0a5284fca88e66914e7bdd4a7817408509c3671f1eabffc4886a3aab8e5ffa",
+    "browser-model-label.json": "85f2b34086bd3ad3f99ee5846b8fefce6d159378b01a5594469dd5756c505d30",
+    "browser-unknown.json": "52e86bf16b14edd8a3a8b27b6c5abfef9dd489261952599bfc3a28c106e23550",
+    "browser-variants.json": "ec0d31dc1fae82d25c903d730f453097026b8c66da04b1962da30ef35ada2bc9",
+    "enforce-drill.json": "177fa4b4791b94943b0fbcb680ec3259b742a731ee33b76f361cd7097dc4ef12",
+    "enforce-experiment.json": "21e0eae7ec5f4c9ebd4c19ea1ca5132eaa024de369cdcb0ad023aa58453b8aec",
+    "observe-drill.json": "14f7e185fe866d7b8de9c627505423673cc4e151fa0a2be87f1042593fd736d6",
+    "observe-experiment.json": "7b13a146cdb1cf5ff3db0f611bf5f83527f6cdf714cb3ed44d7a8bd285c72d77"
+  },
+  "live_model_trials": 0
+}
