@@ -1,0 +1,32 @@
+{
+  "date": "2026-09-06",
+  "source_commit": "36871664388b3f57bbbe067ef42a4cbf0ddbed23",
+  "source_tree": "6d6c964e426b903b82e4f99c1fb43119402280dc",
+  "reference_commit": "d347e703908d0406b7a7ef80e3a0e594d86b2215",
+  "platform": "macOS 26.4.1 arm64",
+  "python": "3.14.6",
+  "command": "python3 -B tests/run_all.py",
+  "tests": {
+    "total": 1174,
+    "passed": 1170,
+    "skipped": 4,
+    "failed": 0,
+    "seconds": 151.7,
+    "skip_reasons": [
+      "image_root Pillow environment required (3)",
+      "image_root Qwen/mflux environment required (1)"
+    ]
+  },
+  "baseline_tag": "baseline/pre-harness-evolution-20260906",
+  "tag_object": "caef6fd48ca2de3191d3877c229aa898beb6a805",
+  "bundle": "/Users/lars/Desktop/LLM類/claude_codex-backups/ccb-pre-harness-evolution-20260906.bundle",
+  "bundle_sha256": "cc851ee345521c1f694629e87d278269aa1ef1cf254c50a67d055fa3dddc55ed",
+  "test_log": "/Users/lars/Desktop/LLM類/claude_codex-backups/baseline-tests-20260906.log",
+  "test_log_sha256": "a8dedb5a48332b11d0f15fc09b8b37b3ffa46700b69d4c239a9d668b532ec7bf",
+  "restored_clone": "/private/tmp/ccb-baseline-restore-20260906",
+  "restore_verified": true,
+  "live_model_runs": 0,
+  "new_feature_tests_run": 0,
+  "planning_branch": "plan/harness-evolution-20260906",
+  "planning_worktree": "/Users/lars/Desktop/LLM類/claude_codex-worktrees/harness-evolution-plan-20260906"
+}
