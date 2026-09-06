@@ -377,6 +377,8 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
                 "qwen_worker_patch_chars", "qwen_worker_result_chars",
                 "qwen_worker_timeout", "qwen_worker_request_concurrency",
                 "qwen_worker_stop_join_timeout",
+                "qwen_mcp_enabled", "qwen_mcp_discovery_timeout",
+                "qwen_mcp_servers",
                 "qwen_enable_thinking",
                 "qwen_reasoning_effort", "qwen_show_thinking",
                 # Durable control-plane rollout flags are copied independently;

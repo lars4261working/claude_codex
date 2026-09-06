@@ -49,7 +49,7 @@ def _load_json(path: str | Path):
         raise EvaluationError(f"cannot load {path}: {exc}") from exc
 
 
-def _atomic_json(path: str | Path, value) -> None:
+def _atomic_json(path: str | Path, value, *, overwrite: bool = True) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     body = json.dumps(value, ensure_ascii=False, sort_keys=True,
@@ -62,7 +62,13 @@ def _atomic_json(path: str | Path, value) -> None:
             handle.write(body)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, target)
+        if overwrite:
+            os.replace(temporary, target)
+        else:
+            # Reports are evidence: an existing experiment is never silently
+            # replaced by a later run, including a concurrent writer.
+            os.link(temporary, target)
+            os.unlink(temporary)
     except Exception:
         try:
             os.unlink(temporary)
@@ -189,6 +195,41 @@ def command_matrix(args) -> int:
     return 0 if report["guardrail_pass"] else 2
 
 
+def command_entrypoints(args) -> int:
+    from tests.harness_entrypoints import CASES, run_entrypoints
+    if args.list:
+        _print_or_write({"execution_mode": "scripted", "cases": list(CASES)}, None)
+        return 0
+    if args.output and Path(args.output).exists():
+        raise EvaluationError("experiment output already exists; choose a new path")
+    report = run_entrypoints(args.case, repetitions=args.repetitions,
+                             source_root=args.source_root)
+    if args.output:
+        try:
+            _atomic_json(args.output, report, overwrite=False)
+        except OSError as exc:
+            raise EvaluationError(f"cannot preserve experiment report: {exc}") from exc
+    else:
+        _print_or_write(report, None)
+    return 0 if report["gate_pass"] else 2
+
+
+def command_experiment_metrics(args) -> int:
+    from ccb.agent.experiments import ExperimentManifest, ScenarioResult, experiment_report
+    raw = _load_json(args.report)
+    if (not isinstance(raw, dict) or raw.get("kind") != "entrypoint-experiment-report"
+            or type(raw.get("schema_version")) is not int or raw["schema_version"] != 1
+            or not isinstance(raw.get("manifests"), list)
+            or not isinstance(raw.get("results"), list)):
+        raise EvaluationError("expected an entrypoint-experiment-report v1")
+    # Recompute from the evidence envelope. Never trust precomputed scores.
+    report = experiment_report(
+        [ExperimentManifest.from_dict(row) for row in raw["manifests"]],
+        [ScenarioResult.from_dict(row) for row in raw["results"]])
+    _print_or_write(report, args.output)
+    return 0 if report["gate_pass"] else 2
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(
         description="Qwen control-plane trajectory and ablation evaluator")
@@ -228,6 +269,20 @@ def parser() -> argparse.ArgumentParser:
     matrix.add_argument("plan")
     matrix.add_argument("--output")
     matrix.set_defaults(handler=command_matrix)
+
+    entries = sub.add_parser("entrypoints", help="run scripted product-entrypoint effects (no model)")
+    entries.add_argument("--case", action="append", default=[])
+    entries.add_argument("--repetitions", type=int, default=1)
+    entries.add_argument("--source-root", default=str(REPO_ROOT),
+                         help="ccb checkout to execute; fixtures remain runner-owned")
+    entries.add_argument("--list", action="store_true")
+    entries.add_argument("--output", help="new immutable report path; never overwrites")
+    entries.set_defaults(handler=command_entrypoints)
+
+    experiments = sub.add_parser("experiment-metrics", help="validate and aggregate experiment evidence")
+    experiments.add_argument("report")
+    experiments.add_argument("--output")
+    experiments.set_defaults(handler=command_experiment_metrics)
     return root
 
 

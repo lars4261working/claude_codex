@@ -166,7 +166,28 @@ python3 -B scripts/evaluate_qwen_control_plane.py ablation ablation-plan.json
 
 # component ablations 通過後，聚合 old/new Harness × Qwen/strong-model 2×2
 python3 -B scripts/evaluate_qwen_control_plane.py matrix matrix-plan.json
+
+# 從 bin/ccb 啟動真 HTTP/SSE、工具、檔案及圖片交付；模型使用本機 fixture
+python3 -B scripts/evaluate_qwen_control_plane.py entrypoints --list
+python3 -B scripts/evaluate_qwen_control_plane.py entrypoints \
+  --case read --case mcp --case image --output entrypoints-run-001.json
+
+# 以同一 runner 對固定的舊 checkout 重跑；輸出路徑不得已存在
+python3 -B scripts/evaluate_qwen_control_plane.py entrypoints \
+  --source-root /path/to/baseline-checkout --output entrypoints-baseline-001.json
+
+# 驗證 manifest / oracle 結果並重新聚合，不信任報告內預先算好的分數
+python3 -B scripts/evaluate_qwen_control_plane.py experiment-metrics entrypoints-run-001.json
 ```
+
+入口報告明確標成 scripted，不能當成真模型勝率。Manifest 記錄 commit、實際
+source tree digest、dirty 狀態、fixture/oracle hash、模型/runtime、權限與具單位預算；
+raw prompt/argv 不進公開 metadata。未知用量使用 null，不算成零成本。新版 envelope
+對每個同模式／同情境的有效樣本少於二十筆時不報 p95；既有 RunRecord 與舊命令保持相容。
+Case 失敗、停止後仍有檔案效果或資料不完整會保留失敗結果；不覆寫原始 baseline。
+
+fixture 使用新建暫存專案，不寫目前專案的 .ai-shared，也不自動載入 Qwen 權重。
+完整 code-tree／fixture digest 可區分未提交的開發試跑與已固定版本的實驗。
 
 `replay` 的 acceptable next action 是集合，不要求一模一樣的字串。`metrics` 回報
 routing correctness、trajectory validity、evidence precision/coverage、repeat rate、

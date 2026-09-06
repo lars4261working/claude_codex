@@ -374,20 +374,25 @@ class RunRecord:
     retries: int = 0
     ttft_ms: float | None = None
     latency_ms: float | None = None
-    input_tokens: int = 0
-    output_tokens: int = 0
-    cost_usd: float = 0.0
+    input_tokens: int | None = 0
+    output_tokens: int | None = 0
+    cost_usd: float | None = 0.0
     vetoes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.run_id:
             raise EvaluationError("run_id is required")
+        for name in ("success", "routing_correct", "trajectory_valid"):
+            if type(getattr(self, name)) is not bool:
+                raise EvaluationError(f"{name} must be boolean")
         for name in (
                 "material_claims", "supported_claims", "required_evidence",
                 "covered_evidence", "repeated_calls", "tool_calls",
                 "useful_actions", "total_actions", "retries", "input_tokens",
                 "output_tokens"):
             value = getattr(self, name)
+            if name in ("input_tokens", "output_tokens") and value is None:
+                continue
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise EvaluationError(f"{name} must be a non-negative integer")
         if self.supported_claims > self.material_claims:
@@ -403,7 +408,7 @@ class RunRecord:
             if value is not None and (not isinstance(value, (int, float))
                                       or not math.isfinite(value) or value < 0):
                 raise EvaluationError(f"{name} must be finite and non-negative")
-        if (not isinstance(self.cost_usd, (int, float))
+        if self.cost_usd is not None and (not isinstance(self.cost_usd, (int, float))
                 or isinstance(self.cost_usd, bool)
                 or not math.isfinite(self.cost_usd) or self.cost_usd < 0):
             raise EvaluationError("cost_usd must be finite and non-negative")
@@ -474,6 +479,15 @@ def aggregate_metrics(records: Sequence[RunRecord], *, k: int | None = None) -> 
     ttft = [record.ttft_ms for record in runs if record.ttft_ms is not None]
     latency = [record.latency_ms for record in runs if record.latency_ms is not None]
     guardrail_pass = not any(veto_counts.values())
+    # Old records keep their historical zero defaults. New experiment adapters
+    # explicitly use None for usage the provider did not report; unknown cost
+    # must not make a candidate look cheaper than the baseline.
+    def known_total(name):
+        values = [getattr(record, name) for record in runs]
+        return None if any(value is None for value in values) else sum(values)
+
+    input_total = known_total("input_tokens")
+    output_total = known_total("output_tokens")
     return {
         "schema_version": EVALUATION_SCHEMA_VERSION,
         "samples": len(runs),
@@ -489,10 +503,12 @@ def aggregate_metrics(records: Sequence[RunRecord], *, k: int | None = None) -> 
         "ttft_ms_mean": (sum(ttft) / len(ttft) if ttft else None),
         "ttft_ms_p95": _p95(ttft),
         "latency_ms_p95": _p95(latency),
-        "input_tokens_total": sum(r.input_tokens for r in runs),
-        "output_tokens_total": sum(r.output_tokens for r in runs),
-        "tokens_total": sum(r.input_tokens + r.output_tokens for r in runs),
-        "cost_usd_total": sum(float(r.cost_usd) for r in runs),
+        "input_tokens_total": input_total,
+        "output_tokens_total": output_total,
+        "tokens_total": (input_total + output_total
+                         if input_total is not None and output_total is not None
+                         else None),
+        "cost_usd_total": known_total("cost_usd"),
         "pass@1": pass_at_1,
         "pass^k": pass_at_1 ** k,
         "k": k,
