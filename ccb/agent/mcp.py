@@ -999,6 +999,18 @@ class MCPRuntime:
         self.sessions: dict[str, MCPSession] = {}
         self._retiring: dict[str, MCPSession] = {}
         self._closed = False
+        self._closed_sources: set[str] = set()
+        self._source_lock = threading.RLock()
+        self._source_disposers = {
+            name: (lambda server_id=name: self.close_server(server_id))
+            for name in discovery.servers}
+        self._source_versions = {
+            name: hashlib.sha256(json.dumps({
+                "protocol": PROTOCOL_VERSION,
+                "tools": [{"name": tool.remote_name, "schema": tool.input_schema}
+                          for tool in discovery.tools if tool.server_id == name],
+            }, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+            for name in discovery.servers}
         self.approved: set[str] = set()
         self.emit_activity = emit_activity
 
@@ -1038,7 +1050,11 @@ class MCPRuntime:
         self.approved.add(tool.exposed_name)
 
     def _session(self, config: MCPServerConfig) -> MCPSession:
-        if self._closed:
+        with self._source_lock:
+            return self._session_locked(config)
+
+    def _session_locked(self, config):
+        if self._closed or config.server_id in self._closed_sources:
             raise MCPError("MCP 回合已關閉")
         retiring = self._retiring.get(config.server_id)
         if retiring is not None:
@@ -1064,6 +1080,8 @@ class MCPRuntime:
         if tool is None:
             raise ToolError(f"MCP 工具 {exposed_name} 不在本回合的 discovery snapshot")
         config = self.discovery.servers[tool.server_id]
+        if tool.server_id in self._closed_sources:
+            raise ToolError("MCP 來源已撤銷；請開始新回合重新探索")
         try:
             converted = coerce_arguments(arguments, tool.input_schema)
             self._approve(ctx, tool, config, converted)
@@ -1106,15 +1124,30 @@ class MCPRuntime:
             self._emit(f"MCP 呼叫失敗：{tool.exposed_name}（{exc}）")
             raise ToolError(f"MCP {tool.server_id}/{tool.remote_name}：{exc}") from exc
 
+    def close_server(self, server_id):
+        """Dispose one source only; keep uncertain sessions owned for retry."""
+        from ..jobs.records import CleanupReport
+        with self._source_lock:
+            self._closed_sources.add(server_id)
+            session = self.sessions.pop(server_id, None)
+            if session is not None:
+                self._retiring[server_id] = session
+            session = self._retiring.get(server_id)
+        if session is None:
+            return CleanupReport("mcp-source", acquired=False)
+        session.close()
+        report = session.cleanup_report()
+        if report.released:
+            with self._source_lock:
+                if self._retiring.get(server_id) is session:
+                    self._retiring.pop(server_id, None)
+        return report
+
     def close(self) -> None:
         self._closed = True
         count = len(self.sessions)
-        self._retiring.update(self.sessions)
-        self.sessions.clear()
-        for name, session in list(self._retiring.items()):
-            session.close()
-            if session.cleanup_report().released:
-                self._retiring.pop(name, None)
+        for name in self.discovery.servers:
+            self.close_server(name)
         if count:
             self._emit(f"MCP 本回合連線已要求關閉（{count} 個 server）")
 
@@ -1137,6 +1170,9 @@ def build_tool_specs(runtime: MCPRuntime, tools: list[MCPTool]):
             parameters=tool.model_schema,
             need=NEED_EXEC,
             handler=handler,
+            source_id="mcp:" + tool.server_id,
+            source_version=runtime._source_versions[tool.server_id],
+            source_disposer=runtime._source_disposers[tool.server_id],
             summary=lambda args, name=tool.exposed_name:
                 f"{name}（參數欄位："
                 f"{'、'.join(sorted(str(key) for key in args)) if isinstance(args, dict) else '格式錯誤'}）",

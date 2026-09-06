@@ -128,6 +128,31 @@ class MCPTest(unittest.TestCase):
         self.assertEqual(result.tools, [])
         self.assertFalse(self.log.exists())
 
+    def test_revoking_one_source_keeps_other_session_and_stable_metadata(self):
+        config = self.config(approval="never", tools=["echo"])
+        config["qwen_mcp_servers"]["second"] = self.raw_server(approval="never", tools=["echo"])
+        discovery = mcp.discover(config, self.root)
+        runtime = mcp.MCPRuntime(discovery)
+        self.addCleanup(runtime.close)
+        specs = mcp.build_tool_specs(runtime, discovery.tools)
+        ctx = ToolContext(Workspace(self.root, permission="workspace-write"))
+        args = {"text": "hello", "count": "1"}
+        for spec in specs:
+            self.assertIn("echo:hello", runtime.call(ctx, spec.name, args))
+        first = runtime.sessions["demo"].proc
+        second = runtime.sessions["second"].proc
+        self.assertTrue(runtime.close_server("demo").released)
+        self.assertIsNotNone(first.poll())
+        self.assertIsNone(second.poll())
+        self.assertTrue(runtime.close_server("demo").released)
+        with self.assertRaises(mcp.ToolError):
+            runtime.call(ctx, "mcp__demo__echo", args)
+        self.assertIn("echo:hello", runtime.call(ctx, "mcp__second__echo", args))
+        rebuilt = mcp.build_tool_specs(runtime, [discovery.tools[-1]])[0]
+        original = next(spec for spec in specs if spec.name == rebuilt.name)
+        self.assertEqual(rebuilt.source_version, original.source_version)
+        self.assertIs(rebuilt.source_disposer, original.source_disposer)
+
     def test_configuration_requires_explicit_allowlist_and_argv(self):
         cfg = {"qwen_mcp_servers": {
             "missing-tools": {"command": [sys.executable, str(self.server)]},

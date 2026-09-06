@@ -1,10 +1,25 @@
-"""Shared argument and text helpers for built-in tools."""
+"""Shared argument, text, traversal and provenance helpers."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from ..sandbox import ToolError
+from typing import TYPE_CHECKING
+import os
 import re
+import stat
+
+from ..sandbox import ToolError
+from .. import provenance as provenance_mod
+
+if TYPE_CHECKING:
+    from ..tools import ToolContext
+
+
+_SKIP_DIRS = {
+    ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
+    ".mypy_cache", ".pytest_cache", ".ruff_cache", "dist", "build",
+    ".DS_Store", ".idea", ".vscode-test", "site-packages", ".next",
+}
 
 
 _BINARY_EXTS = {
@@ -71,3 +86,53 @@ def _read_text(path: Path) -> str:
         return path.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:
         raise ToolError(f"讀取失敗：{exc}") from exc
+
+
+def _walk(root: Path, *, follow_symlinks: bool = False):
+    """走訪 root 底下的一般檔案，絕不跟隨 symlink／special file。"""
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=follow_symlinks):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS
+                       and not d.startswith(".git")
+                       and not (Path(dirpath) / d).is_symlink()]
+        for name in filenames:
+            if name.casefold() == ".git":
+                continue
+            candidate = Path(dirpath) / name
+            try:
+                mode = candidate.lstat().st_mode
+            except OSError:
+                continue
+            if stat.S_ISREG(mode) and not candidate.is_symlink():
+                yield candidate
+
+
+def _provenance_store(ctx: ToolContext) -> provenance_mod.ProvenanceStore:
+    """Bind this turn's context to the workspace provenance store, lazily."""
+
+    if ctx.provenance is None:
+        ctx.provenance = provenance_mod.ProvenanceStore(ctx.workspace.root)
+    return ctx.provenance
+
+
+def _provenance_notice(ctx: ToolContext,
+                       store: provenance_mod.ProvenanceStore) -> str:
+    """降級只講一次，但一定要講——沉默的降級跟沒有邊界一樣危險（R-T10）。"""
+
+    if not store.degraded or ctx.provenance_notice_sent:
+        return ""
+    ctx.provenance_notice_sent = True
+    return (f"\n\n（提醒：{store.degraded}；"
+            "這一輪無法判斷檔案是不是從網路來的。）")
+
+
+SUMMARY_MAX_CHARS = 4_000
+
+
+def _short(text: str, n: int = 60) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[:n] + "…"
+
+
+def _full(text: str) -> str:
+    """壓成單行但不截斷（上限只是防呆）。"""
+    return _short(text, SUMMARY_MAX_CHARS)

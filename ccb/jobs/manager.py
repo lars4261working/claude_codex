@@ -94,7 +94,8 @@ class JobHandle:
             self.manager._change(self._job, **updates)
 
     def correlate(self, **identifiers: str) -> None:
-        allowed = {"trace_id", "turn_id", "call_id", "span_id", "assignment_id"}
+        allowed = {"trace_id", "turn_id", "call_id", "span_id", "assignment_id",
+                   "registration_id", "source_id"}
         if set(identifiers) - allowed:
             raise ValueError("unknown correlation field")
         safe = {}
@@ -114,6 +115,11 @@ class JobHandle:
         with self.manager._lock:
             return all(child.done.is_set() for child in self.manager._jobs.values()
                        if child.record.parent_id == self.id)
+
+    def cancellation_quiescent(self) -> bool:
+        with self.manager._lock:
+            return self._job.cancel_pending == 0 and all(
+                not thread.is_alive() for thread in self._job.cancel_threads)
 
     def finish(self, value=None, *, error: BaseException | None = None) -> None:
         with self.manager._lock:

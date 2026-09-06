@@ -190,7 +190,10 @@ class ToolRegistry:
         if (not source_id or len(source_id) > 128 or len(source_version) > 128
                 or not all(c.isascii() and (c.isalnum() or c in "_.:-") for c in source_id)):
             raise RegistryError("invalid source identity")
+        specs = tuple(specs)
         definitions = tuple(ToolDefinition.capture(spec) for spec in specs)
+        lifecycles = {spec.name: lifecycle if lifecycle is not None else getattr(spec, "lifecycle", None)
+                      for spec in specs}
         if len({item.name for item in definitions}) != len(definitions):
             raise RegistryError("duplicate tool in registration batch")
         # JSON/schema material is prepared outside the authority lock.
@@ -219,7 +222,7 @@ class ToolRegistry:
                 self._sources[source_id] = source
             added = tuple(ToolRegistration(
                 "registration-" + uuid.uuid4().hex, self.scope, source_id, source_version,
-                source.generation, digests[item.name], item, lifecycle) for item in definitions)
+                source.generation, digests[item.name], item, lifecycles[item.name]) for item in definitions)
             self._bindings.update((reg.name, reg) for reg in added)
             return added
 

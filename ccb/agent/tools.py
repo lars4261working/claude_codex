@@ -68,11 +68,6 @@ _WRITABLE_WORKER_PARENT_TOOLS = frozenset({
 })
 
 # 掃描時一律跳過的目錄名（省時間、也避免把 .git 內容餵給模型）
-_SKIP_DIRS = {
-    ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv",
-    ".mypy_cache", ".pytest_cache", ".ruff_cache", "dist", "build",
-    ".DS_Store", ".idea", ".vscode-test", "site-packages", ".next",
-}
 
 
 @dataclass
@@ -110,6 +105,9 @@ class ToolContext:
     # stay out of the global registry: a name valid last turn must not remain
     # executable after that discovery snapshot disappears.
     dynamic_tools: dict[str, "ToolSpec"] = field(default_factory=dict, repr=False)
+    registry_runtime: object | None = field(default=None, repr=False)
+    hook_diagnostics: list[dict] = field(default_factory=list, repr=False)
+    last_tool_outcome: object | None = field(default=None, repr=False)
     # Parent-only writable-worker hooks.  launcher(args) returns
     # (opaque_bundle, bounded_summary); merger(bundle) returns a bounded summary
     # only after it has atomically published the bundle.  The registry is owned by
@@ -213,10 +211,15 @@ class ToolSpec:
     # 原生 Web capability 與 read/write/exec 權限是正交的；預設 false 保持既有
     # 15 個 ToolSpec 的建構與 schema 位元組穩定。
     requires_web: bool = False
+    source_id: str = "builtin"
+    source_version: str = "1"
+    lifecycle: object | None = field(default=None, repr=False, compare=False)
+    source_disposer: Callable | None = field(default=None, repr=False, compare=False)
 
 
-# Public compatibility aliases; implementations live in shipped families.
+# Public compatibility aliases for explicitly shipped tool families.
 from .tool_handlers._shared import (
+    _SKIP_DIRS,
     _BINARY_EXTS,
     _arg,
     _require,
@@ -224,6 +227,12 @@ from .tool_handlers._shared import (
     _as_bool,
     _is_probably_binary,
     _read_text,
+    _walk,
+    _provenance_store,
+    _provenance_notice,
+    SUMMARY_MAX_CHARS,
+    _short,
+    _full,
 )
 from .tool_handlers.shell import (
     _require_full_access_confirmation,
@@ -239,1042 +248,57 @@ from .tool_handlers.tests import (
     _do_run_tests,
     _test_argv,
 )
-
-# --------------------------------------------------------------- 參數小工具
-
-
-def _walk(root: Path, *, follow_symlinks: bool = False):
-    """走訪 root 底下的一般檔案，絕不跟隨 symlink／special file。"""
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=follow_symlinks):
-        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS
-                       and not d.startswith(".git")
-                       and not (Path(dirpath) / d).is_symlink()]
-        for name in filenames:
-            if name.casefold() == ".git":
-                continue
-            candidate = Path(dirpath) / name
-            try:
-                mode = candidate.lstat().st_mode
-            except OSError:
-                continue
-            if stat.S_ISREG(mode) and not candidate.is_symlink():
-                yield candidate
-
-
-# --------------------------------------------------------------- read_file
-
-def _provenance_store(ctx: ToolContext) -> provenance_mod.ProvenanceStore:
-    """Bind this turn's context to the workspace provenance store, lazily."""
-
-    if ctx.provenance is None:
-        ctx.provenance = provenance_mod.ProvenanceStore(ctx.workspace.root)
-    return ctx.provenance
-
-
-def _provenance_notice(ctx: ToolContext,
-                       store: provenance_mod.ProvenanceStore) -> str:
-    """降級只講一次，但一定要講——沉默的降級跟沒有邊界一樣危險（R-T10）。"""
-
-    if not store.degraded or ctx.provenance_notice_sent:
-        return ""
-    ctx.provenance_notice_sent = True
-    return (f"\n\n（提醒：{store.degraded}；"
-            "這一輪無法判斷檔案是不是從網路來的。）")
-
-
-def _do_read_file(ctx: ToolContext, args: dict) -> str:
-    ws = ctx.workspace
-    path = ws.resolve(_require(args, "path"), must_exist=True, must_be_file=True)
-    if not path.is_file():
-        raise ToolError(f"{ws.display(path)} 是目錄，請改用 list_dir。")
-    size = path.stat().st_size
-    if size > limits.READ_MAX_FILE_BYTES:
-        raise ToolError(
-            f"{ws.display(path)} 有 {limits.human_size(size)}，超過單檔讀取上限。"
-            f"請改用 search_text 找關鍵字，或用 offset/limit 分段讀。")
-    if _is_probably_binary(path):
-        raise ToolError(
-            f"{ws.display(path)} 看起來是二進位檔（{limits.human_size(size)}），"
-            f"不提供內容。")
-
-    offset = _as_int(args, "offset", 1, 1, 10_000_000)
-    limit = _as_int(args, "limit", limits.READ_DEFAULT_LINES, 1, limits.READ_MAX_LINES)
-
-    lines = _read_text(path).splitlines()
-    total = len(lines)
-    start = min(offset, max(total, 1)) - 1
-    chunk = lines[start:start + limit]
-    ctx.read_files[str(path)] = path.stat().st_mtime
-
-    if not chunk:
-        return (f"{ws.display(path)} 共 {total} 行；"
-                f"offset={offset} 已超過檔案結尾，沒有內容可讀。")
-
-    rendered = []
-    for index, text in enumerate(chunk, start=start + 1):
-        if len(text) > limits.READ_MAX_LINE_CHARS:
-            text = text[:limits.READ_MAX_LINE_CHARS] + f"…（本行剩餘 {len(text) - limits.READ_MAX_LINE_CHARS} 字元省略）"
-        rendered.append(f"{index}\t{text}")
-
-    header = f"{ws.display(path)}（共 {total} 行"
-    end = start + len(chunk)
-    if start > 0 or end < total:
-        header += f"，本次顯示 {start + 1}–{end} 行"
-        if end < total:
-            header += f"，後面還有 {total - end} 行未讀"
-    header += "）"
-
-    store = _provenance_store(ctx)
-    record = store.lookup(path)
-    notice = _provenance_notice(ctx, store)
-    body = "\n".join(rendered)
-    if record is None:
-        return header + "\n" + body + notice
-    # 這個檔案是從網路進來的：內容進邊界，metadata 留在邊界外（照
-    # read_webpage 的做法，邊界外只放核心自己驗證過的欄位）。
-    #
-    # 同時把來源記進事實紀錄，子代理的筆記才知道自己引用過外部資料。
-    # 只設 url、不設 source_id：completion 判定「已讀來源」要兩個都有
-    # （completion.py:384），所以 read_file 不會被誤算成讀過網頁。
-    ctx.set_event_details(url=record.url)
-    return (header + "\n" + provenance_mod.describe(record) + "\n\n"
-            + web_mod.delimit_untrusted_content(body) + notice)
-
-
-# --------------------------------------------------------------- write_file
-
-def _do_write_file(ctx: ToolContext, args: dict) -> str:
-    ws = ctx.workspace
-    ws.require(NEED_WRITE, "寫入檔案")
-    path = ws.resolve(_require(args, "path"), for_write=True)
-    content = _arg(args, "content")
-    ctx.guard_mutation([path])
-    existed = path.exists()
-    original: str | None = None
-    if existed:
-        if path.is_dir():
-            raise ToolError(f"{ws.display(path)} 是目錄，不能當成檔案寫入。")
-        # 沒讀過就覆寫是最容易造成資料遺失的一步，硬性擋下（Claude Code 同款規則）
-        if str(path) not in ctx.read_files:
-            raise ToolError(
-                f"{ws.display(path)} 已存在但你這回合還沒讀過它。"
-                f"請先用 read_file 讀過再決定要不要覆寫；"
-                f"若只是要改其中幾行，用 edit_file 更安全。")
-        original = _read_text(path)
-    # This is deliberately adjacent to the first filesystem mutation.  Earlier
-    # reads may be arbitrarily old; mtime alone is not a sufficient stale-write
-    # guard (and cannot represent an observed-absent target).
-    ctx.guard_mutation([path])
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-    except OSError as exc:
-        raise ToolError(f"寫入失敗：{exc}") from exc
-    ctx.read_files[str(path)] = path.stat().st_mtime
-    ctx.refresh_mutation([path])
-    ctx.set_event_details(path=str(path),
-                          changed=not existed or original != content)
-    line_count = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
-    return (f"已寫入 {ws.display(path)}（{line_count} 行，{len(content)} 字元）。")
-
-
-# --------------------------------------------------------------- edit_file
-
-def _do_edit_file(ctx: ToolContext, args: dict) -> str:
-    ws = ctx.workspace
-    ws.require(NEED_WRITE, "修改檔案")
-    path = ws.resolve(_require(args, "path"), must_exist=True, must_be_file=True,
-                      for_write=True)
-    old = _arg(args, "old_text")
-    new = _arg(args, "new_text")
-    if not old:
-        raise ToolError("old_text 不可為空；要建立新檔請用 write_file。")
-    if old == new:
-        raise ToolError("old_text 與 new_text 相同，這個編輯沒有意義。")
-
-    ctx.guard_mutation([path])
-    original = _read_text(path)
-    count = original.count(old)
-    if count == 0:
-        raise ToolError(
-            f"在 {ws.display(path)} 找不到 old_text。請先用 read_file 確認實際內容"
-            f"（注意縮排與全形/半形空白必須完全一致）。")
-    replace_all = _as_bool(args, "replace_all", False)
-    if count > 1 and not replace_all:
-        raise ToolError(
-            f"old_text 在 {ws.display(path)} 出現 {count} 次，無法判斷要改哪一個。"
-            f"請多帶前後文讓它唯一，或設 replace_all=true 全部取代。")
-
-    updated = original.replace(old, new) if replace_all else original.replace(old, new, 1)
-    ctx.guard_mutation([path])
-    try:
-        path.write_text(updated, encoding="utf-8")
-    except OSError as exc:
-        raise ToolError(f"寫入失敗：{exc}") from exc
-    ctx.read_files[str(path)] = path.stat().st_mtime
-    ctx.refresh_mutation([path])
-    ctx.set_event_details(path=str(path), changed=True)
-    where = f"{count} 處" if replace_all else "1 處"
-    return f"已修改 {ws.display(path)}（取代 {where}）。"
-
-
-# --------------------------------------------------------------- documents
-
-def _do_read_document(ctx: ToolContext, args: dict) -> str:
-    ws = ctx.workspace
-    path = ws.resolve(_require(args, "path"), must_exist=True, must_be_file=True)
-    selector = _arg(args, "selector").strip()
-    max_items = _as_int(args, "max_items", 300, 1, documents_mod.MAX_ITEMS)
-    try:
-        result = documents_mod.inspect_document(
-            path, selector=selector, max_items=max_items)
-    except documents_mod.DocumentError as exc:
-        raise ToolError(f"文件讀取失敗：{exc}") from exc
-    try:
-        ctx.read_files[str(path)] = path.stat().st_mtime
-    except OSError as exc:
-        raise ToolError(f"文件在讀取後消失：{exc}") from exc
-    ctx.set_event_details(path=str(path))
-    return (f"{ws.display(path)} 的結構化內容：\n"
-            + json.dumps(result, ensure_ascii=False, indent=2))
-
-
-def _do_edit_document(ctx: ToolContext, args: dict) -> str:
-    ws = ctx.workspace
-    ws.require(NEED_WRITE, "修改 Office 文件")
-    source = ws.resolve(_require(args, "path"), must_exist=True, must_be_file=True)
-    destination = ws.resolve(_require(args, "output_path"), for_write=True)
-    ctx.guard_mutation([destination], compare=[source, destination])
-    if str(source) not in ctx.read_files:
-        raise ToolError(
-            f"{ws.display(source)} 尚未在這回合用 read_document 檢查過；"
-            "先讀取結構再修改，避免覆寫錯誤內容。")
-    try:
-        if source.stat().st_mtime != ctx.read_files[str(source)]:
-            raise ToolError("來源文件在讀取後已被其他程式修改；請重新 read_document。")
-    except OSError as exc:
-        raise ToolError(f"無法重新確認來源文件：{exc}") from exc
-    if destination.exists():
-        raise ToolError(f"{ws.display(destination)} 已存在；edit_document 不會覆寫檔案。")
-    # The destination is the owned mutation target; both source and destination
-    # are version-compared so a source replacement or absent-then-created output
-    # cannot slip through after read_document.
-    ctx.guard_mutation([destination], compare=[source, destination])
-    try:
-        operations = documents_mod.parse_operations(_require(args, "operations"))
-        report = documents_mod.edit_document(source, destination, operations)
-    except documents_mod.DocumentError as exc:
-        raise ToolError(f"文件修改失敗：{exc}") from exc
-    try:
-        ctx.read_files[str(destination)] = destination.stat().st_mtime
-    except OSError as exc:
-        raise ToolError(f"文件寫入後無法驗證：{exc}") from exc
-    ctx.refresh_mutation([source, destination])
-    ctx.set_event_details(path=str(destination), artifact=str(destination), changed=True)
-    return (f"已建立 {ws.display(destination)}；來源 {ws.display(source)} 未變更。\n"
-            + json.dumps(report, ensure_ascii=False, indent=2))
-
-
-# --------------------------------------------------------------- list_dir
-
-def _do_list_dir(ctx: ToolContext, args: dict) -> str:
-    ws = ctx.workspace
-    path = ws.resolve(_arg(args, "path", ".") or ".", must_exist=True)
-    if not path.is_dir():
-        raise ToolError(f"{ws.display(path)} 不是目錄，請改用 read_file。")
-    try:
-        entries = [entry for entry in path.iterdir()
-                   if not (ctx.worker_mode and entry.name.casefold() == ".git")]
-        entries.sort(key=lambda p: p.name.lower())
-    except OSError as exc:
-        raise ToolError(f"無法列出目錄：{exc}") from exc
-
-    shown, omitted = limits.clip_lines(entries, limits.LIST_MAX_ENTRIES)
-    lines = []
-    for entry in shown:
-        try:
-            info = entry.lstat()
-            if stat.S_ISLNK(info.st_mode):
-                lines.append(f"{entry.name}@\t(symlink，未跟隨)")
-            elif stat.S_ISDIR(info.st_mode):
-                lines.append(f"{entry.name}/")
-            elif stat.S_ISREG(info.st_mode):
-                lines.append(f"{entry.name}\t{limits.human_size(info.st_size)}")
-            else:
-                lines.append(f"{entry.name}\t(special file，未讀取)")
-        except OSError:
-            lines.append(f"{entry.name}\t(無法讀取)")
-    header = f"{ws.display(path)}/ 共 {len(entries)} 項"
-    if omitted:
-        header += f"（只顯示前 {limits.LIST_MAX_ENTRIES} 項，省略 {omitted} 項）"
-    return header + "\n" + "\n".join(lines) if lines else header + "\n（空目錄）"
-
-
-# --------------------------------------------------------------- glob_files
-
-def _do_glob_files(ctx: ToolContext, args: dict) -> str:
-    ws = ctx.workspace
-    pattern = _require(args, "pattern")
-    base = ws.resolve(_arg(args, "path", ".") or ".", must_exist=True)
-    if not base.is_dir():
-        raise ToolError(f"{ws.display(base)} 不是目錄。")
-    if pattern.startswith("/"):
-        raise ToolError("pattern 請用相對樣式（例如 **/*.py），不要以 / 開頭。")
-
-    matches = []
-    for candidate in _walk(base):
-        if ctx.should_stop is not None and ctx.should_stop():
-            raise ToolError("glob_files 已由使用者停止。")
-        rel = candidate.relative_to(base).as_posix()
-        if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(candidate.name, pattern):
-            try:
-                matches.append((candidate.lstat().st_mtime, candidate))
-            except OSError:
-                continue
-    if not matches:
-        return f"沒有符合 {pattern} 的檔案（搜尋範圍：{ws.display(base)}/）。"
-
-    matches.sort(key=lambda item: item[0], reverse=True)   # 新到舊，最近改的最相關
-    shown, omitted = limits.clip_lines(matches, limits.GLOB_MAX_RESULTS)
-    lines = [ws.display(path) for _, path in shown]
-    header = f"符合 {pattern} 的檔案共 {len(matches)} 個（依修改時間新到舊）"
-    if omitted:
-        header += f"，只列前 {limits.GLOB_MAX_RESULTS} 個，省略 {omitted} 個"
-    return header + "：\n" + "\n".join(lines)
-
-
-# --------------------------------------------------------------- search_text
-
-def _do_search_text(ctx: ToolContext, args: dict) -> str:
-    ws = ctx.workspace
-    pattern = _require(args, "pattern")
-    base = ws.resolve(_arg(args, "path", ".") or ".", must_exist=True)
-    file_glob = _arg(args, "glob").strip()
-    ignore_case = _as_bool(args, "ignore_case", False)
-    max_results = _as_int(args, "max_results", limits.GREP_DEFAULT_RESULTS,
-                          1, limits.GREP_MAX_RESULTS)
-    try:
-        # A model-controlled Python regex can hold the GIL indefinitely through
-        # catastrophic backtracking, which makes worker wall-clock cancellation
-        # ineffective.  Isolated workers therefore get deterministic literal
-        # search; the parent retains the documented regex capability.
-        compiled_pattern = re.escape(pattern) if ctx.worker_mode else pattern
-        regex = re.compile(compiled_pattern, re.IGNORECASE if ignore_case else 0)
-    except re.error as exc:
-        raise ToolError(f"pattern 不是合法的正規表示式：{exc}") from exc
-
-    candidates = [base] if base.is_file() else list(_walk(base))
-    hits: list[str] = []
-    scanned = 0
-    truncated = False
-    for candidate in candidates:
-        if ctx.should_stop is not None and ctx.should_stop():
-            raise ToolError("search_text 已由使用者停止。")
-        try:
-            candidate = ws.resolve(str(candidate), must_exist=True,
-                                   must_be_file=True)
-            info = candidate.lstat()
-            if not stat.S_ISREG(info.st_mode) or candidate.is_symlink():
-                continue
-        except (OSError, ToolError):
-            continue
-        if file_glob and not (fnmatch.fnmatch(candidate.name, file_glob)
-                              or fnmatch.fnmatch(
-                                  candidate.relative_to(base).as_posix()
-                                  if candidate != base else candidate.name,
-                                  file_glob)):
-            continue
-        try:
-            if info.st_size > limits.GREP_MAX_SCAN_BYTES:
-                continue
-        except OSError:
-            continue
-        if _is_probably_binary(candidate):
-            continue
-        scanned += 1
-        try:
-            text = candidate.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        for number, line in enumerate(text.splitlines(), start=1):
-            if regex.search(line):
-                if len(line) > limits.GREP_MAX_LINE_CHARS:
-                    line = line[:limits.GREP_MAX_LINE_CHARS] + "…（本行截斷）"
-                hits.append(f"{ws.display(candidate)}:{number}:{line}")
-                if len(hits) >= max_results:
-                    truncated = True
-                    break
-        if truncated:
-            break
-
-    if not hits:
-        return (f"在 {ws.display(base)}（掃描 {scanned} 個檔案）找不到符合 "
-                f"{pattern} 的內容。")
-    header = f"找到 {len(hits)} 筆符合 {pattern} 的結果（掃描 {scanned} 個檔案）"
-    if truncated:
-        header += f"，已達 max_results={max_results} 上限，可能還有更多"
-    return header + "：\n" + "\n".join(hits)
-
-
-# --------------------------------------------------------------- run_bash
-
-
-# --------------------------------------------------------------- apply_patch
-
-def _patch_path(value: str) -> str:
-    """Parse one unified-diff header path without accepting timestamps/options."""
-    raw = value.strip().split("\t", 1)[0]
-    if "\\" in raw:
-        raise ToolError("patch 路徑不可含反斜線跳脫；請直接使用 UTF-8 路徑。")
-    try:
-        pieces = shlex.split(raw)
-    except ValueError as exc:
-        raise ToolError(f"patch 路徑格式錯誤：{exc}") from exc
-    if len(pieces) != 1:
-        raise ToolError("patch 路徑含有未引用的空白，請用標準 unified diff 格式。")
-    return _strip_patch_prefix(pieces[0])
-
-
-def _strip_patch_prefix(path: str) -> str:
-    if path.startswith(("a/", "b/")):
-        path = path[2:]
-    return path
-
-
-def _patch_targets(ctx: ToolContext, patch: str) -> list[Path]:
-    """Validate every old/new header before git sees the patch."""
-    if "GIT binary patch" in patch or "Binary files " in patch:
-        raise ToolError("apply_patch 只接受文字 unified diff，不接受二進位 patch。")
-    lines = patch.splitlines()
-    targets: list[Path] = []
-    pairs = 0
-    diff_blocks = 0
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        if line.startswith("diff --git "):
-            raw_paths = line[len("diff --git "):]
-            if "\\" in raw_paths:
-                raise ToolError("diff --git 路徑不可含反斜線跳脫；請直接使用 UTF-8 路徑。")
-            try:
-                pieces = shlex.split(raw_paths)
-            except ValueError as exc:
-                raise ToolError(f"diff --git 路徑格式錯誤：{exc}") from exc
-            if len(pieces) != 2:
-                raise ToolError("diff --git 必須恰好包含舊、新兩個路徑。")
-            old = _strip_patch_prefix(pieces[0])
-            new = _strip_patch_prefix(pieces[1])
-            if old != new:
-                raise ToolError("apply_patch 目前不允許重新命名檔案。")
-            target = ctx.workspace.resolve(new, for_write=True)
-            if target not in targets:
-                targets.append(target)
-            diff_blocks += 1
-            index += 1
-            continue
-        if line.startswith(("rename from ", "rename to ", "copy from ", "copy to ",
-                            "deleted file mode ", "old mode ", "new mode ")):
-            raise ToolError("apply_patch 不允許刪除、重新命名、複製或變更檔案模式。")
-        if line.startswith("new file mode "):
-            mode = line.removeprefix("new file mode ").strip()
-            if mode not in {"100644", "100755"}:
-                raise ToolError("apply_patch 只允許建立一般文字檔，不允許 symlink/submodule。")
-        if not line.startswith("--- "):
-            index += 1
-            continue
-        if index + 1 >= len(lines) or not lines[index + 1].startswith("+++ "):
-            raise ToolError("patch 的 --- 後面缺少對應的 +++ 檔案標頭。")
-        old = _patch_path(lines[index][4:])
-        new = _patch_path(lines[index + 1][4:])
-        pairs += 1
-        if new == "/dev/null":
-            raise ToolError("apply_patch 目前不允許刪除檔案；請明確告知使用者。")
-        if old != "/dev/null" and old != new:
-            raise ToolError("apply_patch 目前不允許重新命名檔案。")
-        target = ctx.workspace.resolve(new, for_write=True)
-        if target not in targets:
-            targets.append(target)
-        index += 2
-    if diff_blocks and diff_blocks != pairs:
-        raise ToolError("每個 diff --git 區塊都必須有一組 --- / +++ 文字檔標頭。")
-    if not pairs or not targets:
-        raise ToolError("找不到 unified diff 的 --- / +++ 檔案標頭。")
-    return targets
-
-
-def _safe_git_env() -> dict[str, str]:
-    # Kept as a private compatibility wrapper for focused tests/importers.
-    return safe_git_env()
-
-
-def _git_apply(ctx: ToolContext, patch: str, *, check: bool) -> subprocess.CompletedProcess:
-    cmd = [*SAFE_GIT_PREFIX, "apply"]
-    if check:
-        cmd.append("--check")
-    cmd += ["--whitespace=nowarn", "-"]
-    try:
-        return subprocess.run(cmd, cwd=str(ctx.workspace.root),
-                              env=_safe_git_env(), input=patch, text=True,
-                              encoding="utf-8", errors="replace",
-                              stdin=None, capture_output=True, timeout=30)
-    except FileNotFoundError as exc:
-        raise ToolError("找不到 git，請改用 edit_file / write_file。") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise ToolError("git apply 超過 30 秒，沒有套用 patch。") from exc
-    except OSError as exc:
-        raise ToolError(f"無法執行 git apply：{exc}") from exc
-
-
-def _do_apply_patch(ctx: ToolContext, args: dict) -> str:
-    ctx.workspace.require(NEED_WRITE, "套用 patch")
-    # 不能走 _require().strip()：unified diff 的 context line 以一個空白開頭，
-    # 最後一行剛好是 context 時 strip 會把那個語法空白吃掉，整份 patch 變壞。
-    patch = _arg(args, "patch").replace("\r\n", "\n")
-    if not patch.strip():
-        raise ToolError("缺少必要參數 patch。")
-    if not patch.endswith("\n"):
-        patch += "\n"
-    targets = _patch_targets(ctx, patch)
-    ctx.guard_mutation(targets)
-    before = {path: path.read_bytes() if path.is_file() else None for path in targets}
-    checked = _git_apply(ctx, patch, check=True)
-    if checked.returncode:
-        detail = (checked.stderr or checked.stdout or "git apply --check 失敗").strip()
-        raise ToolError("patch 預檢失敗，沒有修改任何檔案：\n" + limits.clip(detail, 4000))
-    # git apply --check can take observable time.  Recompare immediately before
-    # the single mutating apply, while the task ownership lease remains held.
-    ctx.guard_mutation(targets)
-    applied = _git_apply(ctx, patch, check=False)
-    if applied.returncode:
-        detail = (applied.stderr or applied.stdout or "git apply 失敗").strip()
-        raise ToolError("patch 套用失敗：\n" + limits.clip(detail, 4000))
-    changed = []
-    for path in targets:
-        after = path.read_bytes() if path.is_file() else None
-        if after != before[path]:
-            changed.append(path)
-        if path.is_file():
-            ctx.read_files[str(path)] = path.stat().st_mtime
-    if not changed:
-        raise ToolError("patch 指令成功但檔案內容沒有改變。")
-    ctx.refresh_mutation(targets)
-    ctx.set_event_details(path=str(changed[0]), changed=True)
-    shown = "、".join(ctx.workspace.display(path) for path in changed)
-    return f"已原子套用 patch，修改 {len(changed)} 個檔案：{shown}"
-
-
-# --------------------------------------------------------------- git_status / git_diff
-
-def _run_git(ctx: ToolContext, argv: list[str]) -> str:
-    try:
-        proc = subprocess.run([*SAFE_GIT_PREFIX, *argv],
-                              cwd=str(ctx.workspace.root), env=_safe_git_env(),
-                              stdin=subprocess.DEVNULL, capture_output=True,
-                              text=True, encoding="utf-8", errors="replace",
-                              timeout=30)
-    except FileNotFoundError as exc:
-        raise ToolError("找不到 git 執行檔。") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise ToolError("git 指令超過 30 秒。") from exc
-    except OSError as exc:
-        raise ToolError(f"無法執行 git：{exc}") from exc
-    if proc.returncode:
-        detail = (proc.stderr or proc.stdout or "未知錯誤").strip()
-        raise ToolError("git 讀取失敗：" + limits.clip(detail, 3000))
-    return proc.stdout.rstrip()
-
-
-def _relative_git_path(ctx: ToolContext, raw: str) -> str:
-    path = ctx.workspace.resolve(raw, must_exist=True)
-    try:
-        return path.relative_to(ctx.workspace.root).as_posix()
-    except ValueError as exc:
-        raise ToolError("git 工具只接受專案根目錄內的路徑。") from exc
-
-
-def _do_git_status(ctx: ToolContext, args: dict) -> str:
-    argv = ["status", "--short", "--branch", "--untracked-files=normal",
-            "--ignore-submodules=all"]
-    raw = _arg(args, "path").strip()
-    if raw:
-        argv += ["--", _relative_git_path(ctx, raw)]
-    output = _run_git(ctx, argv)
-    return output or "工作樹乾淨，沒有未提交變更。"
-
-
-def _do_git_diff(ctx: ToolContext, args: dict) -> str:
-    context = _as_int(args, "context", 3, 0, 20)
-    argv = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames",
-            f"--unified={context}"]
-    if _as_bool(args, "staged", False):
-        argv.append("--cached")
-    raw = _arg(args, "path").strip()
-    if raw:
-        argv += ["--", _relative_git_path(ctx, raw)]
-    output = _run_git(ctx, argv)
-    return limits.clip(output, limits.BASH_MAX_OUTPUT_CHARS) if output else "沒有差異。"
-
-
-# --------------------------------------------------------------- run_tests
-
-
-# --------------------------------------------------------------- 摘要（給 UI）
-
-# 活動列的摘要「不在這裡截斷」的幾個：指令與 prompt 是使用者最想看全文的東西
-# （實際要求：「要讓我能點開看內容」）。截斷是**顯示層**的事——渲染層收合成
-# 一行、點一下展開（R-U20b）。這裡只把換行壓成空白，讓它排得成一行。
-SUMMARY_MAX_CHARS = 4_000
-
-
-def _short(text: str, n: int = 60) -> str:
-    text = " ".join(str(text).split())
-    return text if len(text) <= n else text[:n] + "…"
-
-
-def _full(text: str) -> str:
-    """壓成單行但不截斷（上限只是防呆）。"""
-    return _short(text, SUMMARY_MAX_CHARS)
-
-
-# --------------------------------------------------------------- 工具表
-
-def _do_explore(ctx: ToolContext, args: dict) -> str:
-    task = _arg(args, "task").strip()
-    if not task:
-        raise ToolError("explore 需要 task：要查清楚的那件事")
-    if ctx.explore is None:
-        raise ToolError("這個回合沒有探索子代理可用，請直接用 read_file / "
-                        "search_text 自己查")
-    return ctx.explore(task, _arg(args, "focus").strip())
-
-
-_TODO_MARKS = {"x": "completed", "~": "in_progress", " ": "pending", "": "pending"}
-_TODO_LINE = re.compile(r"^\s*(?:[-*]\s*)?\[(.?)\]\s*(.+?)\s*$")
-_TODO_SHOW = {"completed": "[x]", "in_progress": "[~]", "pending": "[ ]"}
-_TODO_EMPTY = re.compile(r"^\s*(?:[-*]\s*)?\[.?\]\s*$")
-
-
-def parse_todos(text: str) -> list[dict]:
-    """把一行一項的清單解析成 [{status, content}]。
-
-    **刻意用純文字而不是 JSON 陣列**：R-T3 規定參數只能宣告 string/boolean
-    （宣告 array 會讓 qwen3_coder parser 靜默丟掉整個 tool call），而且要 27B
-    在 XML 參數裡寫出一串合法的巢狀 JSON，錯字機率遠高於寫三行 `[ ] 做什麼`。
-    """
-    todos: list[dict] = []
-    for raw in (text or "").splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        match = _TODO_LINE.match(line)
-        if match:
-            status = _TODO_MARKS.get(match.group(1).strip().lower(), "pending")
-            content = match.group(2)
-        else:
-            # 只有標記沒有內容（例如「[ ]   」）——那不是一項，是空行
-            if _TODO_EMPTY.match(line):
-                continue
-            status, content = "pending", line.lstrip("-* ").strip()
-        if not content:
-            continue
-        todos.append({"status": status,
-                      "content": limits.clip(content, limits.TODO_MAX_ITEM_CHARS)})
-        if len(todos) >= limits.TODO_MAX_ITEMS:
-            break
-    return todos
-
-
-def render_todos(todos: list[dict]) -> str:
-    return "\n".join(f"{_TODO_SHOW[t['status']]} {t['content']}" for t in todos)
-
-
-def _do_ask_user(ctx: ToolContext, args: dict) -> str:
-    question = _arg(args, "question").strip()
-    if not question:
-        raise ToolError("ask_user 需要 question：你想問使用者什麼")
-    if ctx.ask is None:
-        raise ToolError("這個回合沒辦法問使用者。請用你現有的資訊做判斷，"
-                        "並在回答裡說明你假設了什麼")
-    return ctx.ask(question, _arg(args, "options"))
-
-
-def _do_todo(ctx: ToolContext, args: dict) -> str:
-    todos = parse_todos(_arg(args, "list"))
-    if not todos:
-        raise ToolError("todo 需要 list：一行一項，例如「[x] 讀原圖」")
-    ctx.todos[:] = todos
-    done = sum(1 for t in todos if t["status"] == "completed")
-    return (f"清單已更新（{done}/{len(todos)} 完成）：\n{render_todos(todos)}\n"
-            f"接著做「進行中」那一項。做完一項就再叫一次 todo 把它標成 [x]。")
-
-
-def _do_run_writable_workers(ctx: ToolContext, args: dict) -> str:
-    """Launch an isolated bundle without granting workers main-tree authority."""
-    if ctx.worker_launcher is None:
-        raise ToolError("run_writable_workers 只能由已啟用寫入 worker 的 parent 使用")
-    task_1 = _require(args, "task_1")
-    scope_1 = _require(args, "scope_1")
-    task_2 = _arg(args, "task_2").strip()
-    scope_2 = _arg(args, "scope_2").strip()
-    if bool(task_2) != bool(scope_2):
-        raise ToolError("task_2 與 scope_2 必須同時提供，或同時留空")
-    if not _as_bool(args, "independent", False):
-        raise ToolError(
-            "必須明確設 independent=true，確認任務沒有共用介面、"
-            "產生檔或執行順序；否則請由 parent 串行實作。")
-
-    request = {
-        "task_1": task_1,
-        "scope_1": scope_1,
-        "task_2": task_2,
-        "scope_2": scope_2,
-        "independent": True,
-    }
-    launched = ctx.worker_launcher(request)
-    if not isinstance(launched, tuple) or len(launched) != 2:
-        raise ToolError("worker launcher 回傳格式錯誤，沒有建立 bundle")
-    bundle, summary = launched
-    if bundle is None:
-        raise ToolError("worker launcher 沒有回傳 bundle")
-    bundle_id = secrets.token_urlsafe(18)
-    while bundle_id in ctx.worker_bundles:  # pragma: no cover - defensive entropy guard
-        bundle_id = secrets.token_urlsafe(18)
-    count = 2 if task_2 else 1
-    detail = str(summary or "worker 已完成，等待 parent 審查。")
-    output = (f"worker bundle 已建立（{count} 個 worker）。\n"
-              f"bundle_id={bundle_id}\n{detail}\n"
-              "這些變更尚未進入 parent 工作樹；審查後另行呼叫 "
-              "merge_worker_patches。")
-    if len(output) > ctx.result_max_chars:
-        raise ToolError(
-            "worker bundle 超過 parent 工具輸出上限，已拒絕登記；"
-            "不會把 canonical patch 截斷後交給 merge。")
-    ctx.worker_bundles[bundle_id] = bundle
-    return output
-
-
-def _do_merge_worker_patches(ctx: ToolContext, args: dict) -> str:
-    """Consume one ephemeral bundle and record mutation only after publication."""
-    if ctx.worker_merger is None:
-        raise ToolError("merge_worker_patches 只能由已啟用寫入 worker 的 parent 使用")
-    bundle_id = _require(args, "bundle_id")
-    # Pop before crossing the merger trust boundary.  A failed, stopped or
-    # successful attempt is single-use and can never be replayed in this turn.
-    marker = object()
-    bundle = ctx.worker_bundles.pop(bundle_id, marker)
-    if bundle is marker:
-        raise ToolError("worker bundle 不存在、已使用，或不屬於這個 parent 回合")
-    changed_paths: list[Path] = []
-    for result in getattr(bundle, "results", ()):
-        for raw in getattr(result, "changed_paths", ()):
-            target = ctx.workspace.resolve(str(raw), for_write=True)
-            if target not in changed_paths:
-                changed_paths.append(target)
-    if ctx.conflict_protection and not changed_paths:
-        raise ToolError("worker bundle 沒有可驗證的 changed_paths，不會發布")
-    if changed_paths:
-        ctx.guard_mutation(changed_paths)
-    summary = ctx.worker_merger(bundle)
-    # The callback contract is strict: returning means the combined patch has
-    # already passed preflight and was atomically published to the parent tree.
-    # Any failure must raise, in which case execute() records ok=False and never
-    # observes these mutation details.
-    if changed_paths:
-        ctx.refresh_mutation(changed_paths)
-    ctx.set_event_details(path=str(ctx.workspace.root), changed=True)
-    return (str(summary or "worker patches 已原子合併到 parent 工作樹。")
-            + "\nworker 內部測試只是參考；現在必須由 parent 另行執行 "
-              "run_tests 驗證合併後結果。")
-
-
-def _do_generate_image(ctx: ToolContext, args: dict) -> str:
-    prompt = _arg(args, "prompt").strip()
-    if not prompt:
-        raise ToolError("generate_image 需要 prompt：要畫什麼")
-    if ctx.image is None:
-        raise ToolError("這個回合不能生圖。請告訴使用者可以自己打 "
-                        "`/image <描述>`，或切到 /codex 用它的 imagegen")
-    return ctx.image(prompt, _arg(args, "text_mode"),
-                     _arg(args, "edit_source"),
-                     _arg(args, "mask_image_index"))
-
-
-# --------------------------------------------------------------- 受控 Web
-
-def _web_domains(args: dict) -> list[str]:
-    """把模型友善的逗號字串轉成 provider 的 domain allowlist。"""
-    raw = _arg(args, "domains")
-    return [part.strip() for part in re.split(r"[,，\n]+", raw)
-            if part.strip()]
-
-
-def _web_cancel(ctx: ToolContext) -> Callable[[], bool]:
-    return ctx.should_stop or (lambda: False)
-
-
-def _do_web_search(ctx: ToolContext, args: dict) -> str:
-    query = _require(args, "query")
-    limit = _as_int(args, "max_results", 5, 1, web_mod.SEARCH_MAX_RESULTS)
-    try:
-        results = web_mod.search_duckduckgo(
-            query, domains=_web_domains(args), limit=limit,
-            cancel=_web_cancel(ctx))
-    except web_mod.WebError as exc:
-        raise ToolError(f"Web 搜尋失敗（{exc.code}）：{exc}") from exc
-    lines = []
-    for index, result in enumerate(results, start=1):
-        lines.append(f"R{index}　{result.title}\nURL: {result.url}")
-        if result.snippet:
-            lines.append(f"摘要: {result.snippet}")
-    return ("搜尋候選（R 編號不是引用來源；回答前必須用 read_webpage 實際讀取）：\n"
-            + web_mod.delimit_untrusted_content("\n".join(lines)))
-
-
-def _do_read_webpage(ctx: ToolContext, args: dict) -> str:
-    url = _require(args, "url")
-    max_chars = _as_int(args, "max_chars", 12_000, 1_000, 30_000)
-    try:
-        page = web_mod.fetch_page(
-            url, max_chars=max_chars, cancel=_web_cancel(ctx))
-    except web_mod.WebError as exc:
-        raise ToolError(f"讀取網頁失敗（{exc.code}）：{exc}") from exc
-
-    existing = next((item for item in ctx.sources
-                     if item.get("url") == page.url), None)
-    if existing is None:
-        source_id = f"S{len(ctx.sources) + 1}"
-        existing = {"source_id": source_id, "url": page.url,
-                    "title": page.title or page.url}
-        ctx.sources.append(existing)
-    source_id = str(existing["source_id"])
-    ctx.set_event_details(source_id=source_id, url=page.url,
-                          content_type=page.content_type,
-                          byte_count=page.byte_count)
-    # title 是外部資料，PageResult.untrusted_text 已把它和正文一起包進邊界；
-    # boundary 外只留下核心驗證過、沒有換行的 URL 與數值 metadata。
-    meta = (f"來源 {source_id}\n最終 URL: {page.url}\n"
-            f"Content-Type: {page.content_type}；bytes={page.byte_count}"
-            + ("；正文已截斷" if page.truncated else ""))
-    return meta + "\n\n" + page.untrusted_text
-
-
-def _safe_dir_open_flags() -> int:
-    """Flags used for every restricted download directory hop.
-
-    Downloads are the only file tool that waits on an untrusted network between
-    resolving the destination and writing it.  Re-resolving a pathname after
-    that wait is vulnerable to a parent-directory symlink swap, so restricted
-    writes walk from an already-open workspace root with openat-style calls.
-    """
-    if not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
-        raise ToolError("這個平台缺少安全的目錄寫入能力，已拒絕保存下載檔。")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    if hasattr(os, "O_CLOEXEC"):
-        flags |= os.O_CLOEXEC
-    return flags
-
-
-def _open_workspace_root_fd(workspace: Workspace) -> int:
-    """Pin the validated workspace directory before the network request."""
-    try:
-        return os.open(workspace.root, _safe_dir_open_flags())
-    except OSError as exc:
-        raise ToolError(f"無法鎖定專案根目錄以安全保存下載檔：{exc}") from exc
-
-
-def _open_download_parent_fd(root_fd: int, workspace: Workspace,
-                             path: Path) -> tuple[int, str]:
-    """Open/create ``path.parent`` without ever following a symlink.
-
-    The returned descriptor owns a reference to the actual parent directory;
-    renaming or replacing a pathname after this function returns cannot redirect
-    the subsequent temp-file creation or hard-link publish outside the workspace.
-    """
-    try:
-        relative = path.relative_to(workspace.root)
-    except ValueError as exc:  # Defence in depth; Workspace.resolve checked this.
-        raise ToolError("下載目的地不在專案根目錄內。") from exc
-    if not relative.parts or relative.name in {"", ".", ".."}:
-        raise ToolError("下載目的地必須包含檔名。")
-
-    current_fd = os.dup(root_fd)
-    flags = _safe_dir_open_flags()
-    try:
-        for component in relative.parts[:-1]:
-            try:
-                child_fd = os.open(component, flags, dir_fd=current_fd)
-            except FileNotFoundError:
-                try:
-                    os.mkdir(component, 0o755, dir_fd=current_fd)
-                except FileExistsError:
-                    # Another actor won the create race.  The O_NOFOLLOW open
-                    # below decides whether what appeared is a safe directory.
-                    pass
-                child_fd = os.open(component, flags, dir_fd=current_fd)
-            os.close(current_fd)
-            current_fd = child_fd
-        return current_fd, relative.name
-    except OSError as exc:
-        os.close(current_fd)
-        raise ToolError(
-            f"下載目的目錄在等待期間改變，已拒絕保存：{exc}") from exc
-
-
-def _publish_restricted_download(root_fd: int, ctx: ToolContext,
-                                 raw_path: str, path: Path,
-                                 body: bytes) -> None:
-    """Atomically create a new workspace file using directory descriptors."""
-    parent_fd: int | None = None
-    temp_name: str | None = None
-    published = False
-    validated = False
-    try:
-        parent_fd, target_name = _open_download_parent_fd(
-            root_fd, ctx.workspace, path)
-        create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-        if hasattr(os, "O_NOFOLLOW"):
-            create_flags |= os.O_NOFOLLOW
-        if hasattr(os, "O_CLOEXEC"):
-            create_flags |= os.O_CLOEXEC
-
-        temp_fd: int | None = None
-        for _ in range(16):
-            candidate = f".ccb-download-{secrets.token_hex(12)}"
-            try:
-                temp_fd = os.open(
-                    candidate, create_flags, 0o600, dir_fd=parent_fd)
-            except FileExistsError:
-                continue
-            temp_name = candidate
-            break
-        if temp_fd is None:
-            raise ToolError("無法建立不衝突的暫存下載檔。")
-
-        with os.fdopen(temp_fd, "wb") as handle:
-            handle.write(body)
-            handle.flush()
-            os.fsync(handle.fileno())
-
-        # Both names are relative to the pinned parent descriptor.  hard-link
-        # publish is an atomic create and never overwrites an existing target.
-        os.link(temp_name, target_name,
-                src_dir_fd=parent_fd, dst_dir_fd=parent_fd,
-                follow_symlinks=False)
-        published = True
-
-        # Avoid a false success if the visible path was renamed/replaced after
-        # its parent descriptor was opened.  The artifact users see must be the
-        # exact inode we just published through the pinned descriptor.
-        visible = ctx.workspace.resolve(
-            raw_path, must_exist=True, must_be_file=True, for_write=True)
-        if visible != path:
-            raise ToolError("下載目的路徑在保存期間改變，已中止。")
-        anchored_stat = os.stat(
-            target_name, dir_fd=parent_fd, follow_symlinks=False)
-        visible_stat = os.stat(visible, follow_symlinks=False)
-        if (not stat.S_ISREG(anchored_stat.st_mode)
-                or (anchored_stat.st_dev, anchored_stat.st_ino)
-                != (visible_stat.st_dev, visible_stat.st_ino)):
-            raise ToolError("下載目的檔案在保存期間被替換，已中止。")
-        validated = True
-    except FileExistsError as exc:
-        raise ToolError(
-            f"{ctx.workspace.display(path)} 在下載期間被建立；為避免覆寫已中止。") from exc
-    except ToolError:
-        raise
-    except OSError as exc:
-        raise ToolError(f"保存下載檔失敗：{exc}") from exc
-    finally:
-        if parent_fd is not None:
-            if published and not validated:
-                # A validation failure must not leave a completed artifact under
-                # a renamed directory.  Ignore cleanup races; the write itself
-                # was still confined to the pinned workspace directory.
-                try:
-                    os.unlink(target_name, dir_fd=parent_fd)
-                except OSError:
-                    pass
-            if temp_name is not None:
-                try:
-                    os.unlink(temp_name, dir_fd=parent_fd)
-                except OSError:
-                    pass
-            os.close(parent_fd)
-
-
-def _do_download_file(ctx: ToolContext, args: dict) -> str:
-    ctx.workspace.require(NEED_WRITE, "下載檔案")
-    url = _require(args, "url")
-    raw_path = _require(args, "path")
-    path = ctx.workspace.resolve(raw_path, for_write=True)
-    if path.exists():
-        raise ToolError(f"{ctx.workspace.display(path)} 已存在；download_file 不會覆寫檔案。")
-    expected = _arg(args, "expected_sha256").strip().lower()
-    if expected and not re.fullmatch(r"[0-9a-f]{64}", expected):
-        raise ToolError("expected_sha256 必須是 64 個十六進位字元。")
-    max_bytes = _as_int(
-        args, "max_bytes", web_mod.DOWNLOAD_DEFAULT_MAX_BYTES, 1,
-        web_mod.DOWNLOAD_HARD_MAX_BYTES)
-    root_fd: int | None = None
-    if ctx.workspace.level < PERMISSION_LEVELS["full-access"]:
-        root_fd = _open_workspace_root_fd(ctx.workspace)
-    try:
-        try:
-            response = web_mod.fetch_binary(
-                url, max_bytes=max_bytes, cancel=_web_cancel(ctx))
-        except web_mod.WebError as exc:
-            raise ToolError(f"下載失敗（{exc.code}）：{exc}") from exc
-        if expected and response.sha256 != expected:
-            raise ToolError(
-                f"SHA-256 不符；預期 {expected}，實際 {response.sha256}。沒有留下檔案。")
-
-        if root_fd is not None:
-            _publish_restricted_download(
-                root_fd, ctx, raw_path, path, response.body)
-        else:
-            # full-access explicitly removes the workspace boundary.  Keep the
-            # portable pathname implementation for destinations outside root.
-            temp_path: Path | None = None
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(
-                        mode="wb", dir=path.parent, prefix=f".{path.name}.",
-                        suffix=".ccb-download", delete=False) as handle:
-                    temp_path = Path(handle.name)
-                    handle.write(response.body)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.link(temp_path, path)
-            except FileExistsError as exc:
-                raise ToolError(
-                    f"{ctx.workspace.display(path)} 在下載期間被建立；為避免覆寫已中止。") from exc
-            except OSError as exc:
-                raise ToolError(f"保存下載檔失敗：{exc}") from exc
-            finally:
-                if temp_path is not None:
-                    try:
-                        temp_path.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-    finally:
-        if root_fd is not None:
-            os.close(root_fd)
-
-    ctx.set_event_details(path=str(path), artifact=str(path), changed=True,
-                          content_type=response.content_type,
-                          byte_count=response.byte_count,
-                          sha256=response.sha256)
-    # 邊界要跟著資料走：記下這個路徑是從哪個 URL 來的，之後 read_file 讀到它
-    # 才知道要把內容當成外部資料。記不起來是降級，不是失敗——檔案已經好好地
-    # 落地了，不能因為記錄寫不進去就把成功的下載說成失敗。
-    store = _provenance_store(ctx)
-    record = store.record(path, url=url, tool="download_file")
-    trace = ("" if record is not None else
-             f"\n注意：這個檔案的來源沒記起來（{store.degraded}），"
-             "之後讀它不會自動標示成外部資料。")
-    return (f"已下載 {ctx.workspace.display(path)}（{response.byte_count} bytes；"
-            f"Content-Type={response.content_type or '未提供'}；"
-            f"SHA-256={response.sha256}）。檔案未解壓、未執行。" + trace)
+from .tool_handlers.filesystem import (
+    _do_read_file,
+    _do_write_file,
+    _do_edit_file,
+    _do_list_dir,
+    _do_glob_files,
+    _do_search_text,
+)
+from .tool_handlers.git import (
+    _patch_path,
+    _strip_patch_prefix,
+    _patch_targets,
+    _safe_git_env,
+    _git_apply,
+    _do_apply_patch,
+    _run_git,
+    _relative_git_path,
+    _do_git_status,
+    _do_git_diff,
+)
+from .tool_handlers.documents import (
+    _do_read_document,
+    _do_edit_document,
+)
+from .tool_handlers.workflow import (
+    _do_explore,
+    _TODO_MARKS,
+    _TODO_LINE,
+    _TODO_SHOW,
+    _TODO_EMPTY,
+    parse_todos,
+    render_todos,
+    _do_ask_user,
+    _do_todo,
+    _do_run_writable_workers,
+    _do_merge_worker_patches,
+)
+from .tool_handlers.images import (
+    _do_generate_image,
+)
+from .tool_handlers.web import (
+    _web_domains,
+    _web_cancel,
+    _do_web_search,
+    _do_read_webpage,
+    _safe_dir_open_flags,
+    _open_workspace_root_fd,
+    _open_download_parent_fd,
+    _publish_restricted_download,
+    _do_download_file,
+)
 
 
 TOOL_SPECS: tuple[ToolSpec, ...] = (
@@ -2096,13 +1120,16 @@ def _versioned_read_paths(ctx: ToolContext, name: str, args: dict) -> list[Path]
     return [ctx.workspace.resolve(raw)]
 
 
-def execute(ctx: ToolContext, name: str, args: dict, *, correlation=None) -> tuple[str, bool]:
+def _legacy_execute(ctx: ToolContext, name: str, args: dict, *, correlation=None) -> tuple[str, bool]:
     """執行一個工具。回傳 (給模型看的結果文字, 是否失敗)。
 
     **工具失敗不中斷會話**——錯誤訊息原樣回給模型，讓它自己修正後重試
     （教材 ch5 的故障恢復原則）。只有沙箱層的硬性拒絕才會一直失敗，
     那時迴圈的熔斷器會接手。
     """
+    if ctx.worker_mode and name not in WRITABLE_WORKER_TOOLS:
+        ctx.record_event(name, False)
+        return (f"錯誤：worker 不允許執行 {name}。", True)
     # The schema sent to the model is not an execution boundary.  A native or
     # fallback parser can still produce a guessed tool name, so reject it against
     # the exact per-loop allowlist before consulting the global registry.
@@ -2161,3 +1188,157 @@ def execute(ctx: ToolContext, name: str, args: dict, *, correlation=None) -> tup
         ctx.record_event(name, False, **details)
         return (f"錯誤：{name} 執行時發生非預期例外 "
                 f"{type(exc).__name__}：{exc}", True)
+
+
+def _core_denial(ctx, name, args, definition):
+    """Host policy always runs before hooks and again immediately at dispatch."""
+    if ctx.worker_mode and name not in WRITABLE_WORKER_TOOLS:
+        return f"worker 不允許執行 {name}"
+    if ctx.allowed_tools is not None and name not in ctx.allowed_tools:
+        return f"{name} 不在這個執行上下文的硬性 allowlist 內"
+    if not ctx.workspace.allows(definition.need):
+        return f"{name} 需要更高的權限，目前是 {ctx.workspace.permission} 模式"
+    if definition.requires_web and not ctx.workspace.allow_web:
+        return f"{name} 需要受控 Web 存取，但 qwen_web_access 目前關閉"
+    if not isinstance(args, dict):
+        return f"{name} 的參數必須是物件，收到 {type(args).__name__}"
+    capability = {"explore": ctx.explore, "generate_image": ctx.image,
+                  "ask_user": ctx.ask, "run_writable_workers": ctx.worker_launcher,
+                  "merge_worker_patches": ctx.worker_merger}
+    if name in capability and not callable(capability[name]):
+        return f"{name} 在這個執行上下文沒有可用的 runtime capability"
+    if ctx.should_stop and ctx.should_stop():
+        return "已由使用者停止"
+    return None
+
+
+def _handler_outcome(ctx, name, args, definition):
+    from .tool_lifecycle import ToolOutcome
+    from .tool_registry import wire_bytes
+    ctx.take_event_details()
+    error_kind = None
+    handler_error = False
+    truncated = False
+    try:
+        observed = ctx.observe_read(_versioned_read_paths(ctx, name, args))
+        raw = definition.handler(ctx, args)
+        output = limits.clip(raw, ctx.result_max_chars)
+        truncated = output != raw
+        ctx.confirm_read(observed)
+    except (ToolError, TrajectoryError) as exc:
+        output, handler_error, error_kind = f"錯誤：{exc}", True, type(exc).__name__
+    except Exception as exc:
+        output = f"錯誤：{name} 執行時發生非預期例外 {type(exc).__name__}：{exc}"
+        handler_error, error_kind = True, type(exc).__name__
+    details = ctx.take_event_details()
+    event_ok = not handler_error and not bool(details.get("timed_out"))
+    if name in {"run_bash", "run_tests"} and details.get("returncode") not in (None, 0):
+        event_ok = False
+    return ToolOutcome(output, handler_error, event_ok,
+                       wire_bytes(details).decode("utf-8"), error_kind, truncated)
+
+
+class _Authority:
+    """Detect accidental closure mutation in trusted hooks; not a Python sandbox."""
+    _fields = ("allowed_tools", "worker_mode", "explore", "image", "ask",
+               "should_stop", "worker_launcher", "worker_merger",
+               "full_access_confirm", "full_access_approved", "conflict_protection")
+
+    def __init__(self, ctx):
+        import copy
+        self.workspace = ctx.workspace
+        self.policy = copy.deepcopy(ctx.workspace.__dict__)
+        self.values = {key: getattr(ctx, key) for key in self._fields}
+
+    def unchanged(self, ctx):
+        same = (ctx.workspace is self.workspace and ctx.workspace.__dict__ == self.policy
+                and all(getattr(ctx, key) == value for key, value in self.values.items()))
+        if not same:
+            ctx.workspace = self.workspace
+            self.workspace.__dict__.clear()
+            self.workspace.__dict__.update(self.policy)
+            for key, value in self.values.items():
+                setattr(ctx, key, value)
+        return same
+
+
+def _registered_execute(ctx, name, args, *, correlation=None):
+    from ..jobs.manager import child_job
+    from ..jobs.records import CleanupReport
+    from .tool_lifecycle import (CallLifetime, CallView, LifecycleError,
+                                 ToolLifecycle, ToolOutcome, checked_arguments)
+    from .tool_registry import RegistryError, wire_bytes
+    runtime = ctx.registry_runtime
+    outcome, lease, lifetime = None, None, None
+    try:
+        if runtime.snapshot is None:
+            raise RegistryError("工具尚未注入這次模型請求")
+        lease = runtime.registry.admit(runtime.snapshot, name)
+        definition = lease.registration.definition
+        denial = _core_denial(ctx, name, args, definition)
+        if denial:
+            raise LifecycleError(denial)
+        arguments_json = checked_arguments(args)
+        lifecycle = lease.registration.lifecycle or ToolLifecycle()
+        if not isinstance(lifecycle, ToolLifecycle):
+            raise LifecycleError("只支援明確註冊的 ToolLifecycle")
+        with child_job("tool") as job:
+            if job is None or job.manager.mode != "enforce":
+                raise LifecycleError("工具註冊表 enforce 缺少 Job authority")
+            if correlation:
+                job.correlate(**correlation)
+            job.correlate(registration_id=lease.registration.id,
+                          source_id=lease.registration.source_id)
+            view = CallView(lease.id, name, lease.registration.id,
+                            lease.registration.source_id, lease.registration.generation,
+                            arguments_json, wire_bytes({
+                                "permission": ctx.workspace.permission,
+                                "worker": ctx.worker_mode,
+                                "web": ctx.workspace.allow_web,
+                                "network": ctx.workspace.allow_network,
+                            }).decode(), wire_bytes(job.owner.public()).decode())
+            lifetime = CallLifetime(job, lease, view, lifecycle, ctx.hook_diagnostics)
+            try:
+                authority = _Authority(ctx)
+                try:
+                    lifetime.before()
+                finally:
+                    unchanged = authority.unchanged(ctx)
+                if not unchanged:
+                    raise LifecycleError("hook 不得修改核心執行權限")
+                handler_args = json.loads(arguments_json)
+                denial = _core_denial(ctx, name, handler_args, definition)
+                if denial or job.cancelled:
+                    raise LifecycleError(denial or "已由使用者停止")
+                definition = runtime.registry.dispatch(lease)
+                outcome = _handler_outcome(ctx, name, handler_args, definition)
+                lifetime.after(outcome)
+            finally:
+                lifetime.finish()
+            if outcome.handler_error:
+                job.finish(error=ToolError(outcome.output))
+    except (RegistryError, LifecycleError) as exc:
+        outcome = ToolOutcome(f"錯誤：{exc}", True, False, "{}", type(exc).__name__)
+    except Exception as exc:
+        outcome = ToolOutcome(
+            f"錯誤：{name} 執行時發生非預期例外 {type(exc).__name__}：{exc}",
+            True, False, "{}", type(exc).__name__)
+    finally:
+        # Admission can fail before a Job/callback has acquired anything.
+        if lease is not None and lifetime is None:
+            lease.release(CleanupReport("tool-call", acquired=False))
+    ctx.last_tool_outcome = outcome
+    ctx.record_event(name, outcome.event_ok, **dict(outcome.details))
+    return outcome.legacy()
+
+
+def execute(ctx: ToolContext, name: str, args: dict, *, correlation=None) -> tuple[str, bool]:
+    """Stable tuple facade; only the host enables the restrictive registry."""
+    from .tool_lifecycle import reject_hook_reentry
+    reject_hook_reentry()
+    runtime = ctx.registry_runtime
+    if runtime is not None and runtime.mode == "enforce":
+        return _registered_execute(ctx, name, args, correlation=correlation)
+    if runtime is not None and runtime.mode == "observe":
+        runtime.observe(name)
+    return _legacy_execute(ctx, name, args, correlation=correlation)

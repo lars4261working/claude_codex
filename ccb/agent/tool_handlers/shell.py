@@ -1,13 +1,17 @@
-"""Shell execution, retaining the core gate and per-turn confirmation."""
+"""Shell execution, retaining core policy and per-turn confirmation."""
 
 from __future__ import annotations
+
+from typing import TYPE_CHECKING
+import os
 
 from ..sandbox import NEED_EXEC, PERMISSION_LEVELS, ToolError
 from ...jobs.processes import ProcessRequest, run_process
 from .. import limits
-import os
-from ._shared import _require, _as_int
-from typing import TYPE_CHECKING
+from ._shared import (
+    _require,
+    _as_int,
+)
 
 if TYPE_CHECKING:
     from ..tools import ToolContext

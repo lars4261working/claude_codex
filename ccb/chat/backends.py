@@ -1051,6 +1051,12 @@ class QwenBackend:
             cwd, options: dict, on_event) -> dict:
         cfg = options.get("qwen") or {}
         self._clients.set_join_timeout(cfg.get("qwen_worker_stop_join_timeout", 5))
+        from ..agent.tool_runtime import validate_mode
+        from ..agent.tool_registry import RegistryError
+        try:
+            validate_mode(cfg.get("qwen_tool_registry_mode") or "legacy")
+        except RegistryError as exc:
+            return _fail(str(exc))
         if not self._clients.begin_turn():
             if self._clients.stopped:
                 return _fail("已由使用者停止")
@@ -1489,6 +1495,7 @@ class QwenBackend:
             control_events = SafePointQueue()
 
         loop_config = LoopConfig(
+            tool_registry_mode=cfg.get("qwen_tool_registry_mode") or "legacy",
             # 下限是 0（不限輪數），不是 1——寫 1 的話 0 會被夾成 1，
             # 「不限」變成「只跑一輪」
             max_iterations=_cfg_int(cfg.get("qwen_max_iterations"),

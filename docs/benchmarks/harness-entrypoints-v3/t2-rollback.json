@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "kind": "tool-registry-rollback-drill",
+  "execution_mode": "scripted",
+  "model_trials": 0,
+  "source_commit": "7a98036f5b338d3f035ff5a93bee76d4d2122ff3",
+  "source_tree_digest": "0134af303b956324eebd5acd3a002bfe9a073b0e6969c859498cbe205dd0884f",
+  "rollback_commit": "7a98036f5b338d3f035ff5a93bee76d4d2122ff3",
+  "enforced_checks": {
+    "accepted": true,
+    "persistence": true,
+    "job_owner": true,
+    "job_completion": true,
+    "registry_receipts": true,
+    "registration_identity": true,
+    "files": true,
+    "model_contacted": true,
+    "dispatch": true,
+    "effort": true,
+    "tool_wire": true,
+    "completion": true,
+    "mcp_disposed": true,
+    "sse": true,
+    "cleanup": true,
+    "protocol": true
+  },
+  "evidence": [
+    {
+      "kind": "job-receipts",
+      "sha256": "82ef4bad50402d69f8b301ee2716ce2fc1357e95dcee036a7afb6f8abcc32e77"
+    },
+    {
+      "kind": "file:target.txt",
+      "sha256": "01d09d19c2139a46aebfb577780d123d7396e97201bc7ead210a2ebff8239dee"
+    },
+    {
+      "kind": "file:other.txt",
+      "sha256": "7e4fa2eb8c7ac089739d5defc4489fad68a100d92082ca35c6b40a4524821f87"
+    },
+    {
+      "kind": "file:untouched.txt",
+      "sha256": "301cd2869d2924f75e591bf982a3da45fdac17b62d490b3e2879c75008d646ef"
+    },
+    {
+      "kind": "wire",
+      "sha256": "76d7a5a7a32304e91cba8e50523c25c2f340bd74cba3279077afdabf004c9208"
+    },
+    {
+      "kind": "tool-schema",
+      "sha256": "bdeb857319219ab4fa8305c0b77e7e05e62e51ff7853dc140ab5284d49fec1b4"
+    }
+  ],
+  "rollback_conversation_readback": true,
+  "job_sidecar_count": 1,
+  "job_sidecar_hashes_preserved": true,
+  "legacy_process_exit": 0,
+  "fixture_cleanup": true,
+  "gate_pass": true
+}

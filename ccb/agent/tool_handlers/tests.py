@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
-from ..sandbox import NEED_EXEC, ToolError
 from pathlib import Path
-from ...jobs.processes import ProcessRequest, run_process
+from typing import TYPE_CHECKING
 import json
-from .. import limits
 import os
 import re
 import shlex
 import sys
 import tempfile
 import time
-from ._shared import _arg, _as_int, _read_text
-from typing import TYPE_CHECKING
+
+from ..sandbox import NEED_EXEC, ToolError
+from ...jobs.processes import ProcessRequest, run_process
+from .. import limits
+from ._shared import (
+    _arg,
+    _as_int,
+    _read_text,
+)
 
 if TYPE_CHECKING:
     from ..tools import ToolContext

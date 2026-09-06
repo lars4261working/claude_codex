@@ -472,6 +472,7 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
                 "qwen_tools", "qwen_permission", "qwen_allow_network",
                 "qwen_web_access",
                 "qwen_tool_names", "qwen_dynamic_tools", "qwen_bash_denylist",
+                "qwen_tool_registry_mode",
                 "qwen_extra_roots",
                 "qwen_project_memory", "qwen_max_iterations",
                 "qwen_turn_timeout", "qwen_tool_output_chars",
@@ -498,6 +499,9 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
             )
         }
         # 生圖的設定放在專案設定的頂層（不是 qwen_* 底下）——`/image` 指令與
+        registry_override = getattr(project, "_tool_registry_override", None)
+        if registry_override is not None:
+            backend_options["qwen"]["qwen_tool_registry_mode"] = registry_override
         # Qwen 的 generate_image 工具是同一套設定，不該只屬於其中一邊。
         backend_options["image"] = {
             key: cfg.get(key) for key in (

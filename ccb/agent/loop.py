@@ -188,6 +188,7 @@ class LoopConfig:
     conflict_protection: bool = False
     read_version_ledger: read_versions_mod.ReadVersionLedger | None = None
     task_ownership: TaskOwnership | None = None
+    tool_registry_mode: str = "legacy"
 
 
 @dataclass
@@ -218,6 +219,7 @@ class LoopResult:
     durable_progress: str = ""
     pending_work: list[str] = field(default_factory=list)
     prompt_reference: dict = field(default_factory=dict)
+    hook_diagnostics: list[dict] = field(default_factory=list)
 
 
 def _args_key(call: ToolCall) -> str:
@@ -277,6 +279,14 @@ def _external_sources(events, limit: int = 5) -> list[str]:
 def run_agent_loop(client: MlxClient, workspace: Workspace,
                    messages: list[dict], specs: list[ToolSpec],
                    config: LoopConfig, emit, is_stopped) -> LoopResult:
+    from .tool_runtime import ToolRuntime
+    with ToolRuntime(config.tool_registry_mode) as runtime:
+        return _run_agent_loop(client, workspace, messages, list(specs), config,
+                               emit, is_stopped, runtime)
+
+
+def _run_agent_loop(client, workspace, messages, specs, config, emit, is_stopped,
+                    tool_runtime):
     """跑完一個回合。
 
     ``activity`` 是會保存的工具時間線；``status`` 只是畫面上單行覆寫的
@@ -361,6 +371,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                       conflict_protection=bool(config.conflict_protection),
                       read_version_ledger=config.read_version_ledger,
                       task_ownership=config.task_ownership)
+    tool_runtime.bind(ctx, specs)
     deadline = time.time() + config.turn_timeout
     explore_calls = 0
     explore_updates: list[str] = []
@@ -724,6 +735,9 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
         nonlocal last_model_span_id
         if consume_safe_point("before-model"):
             raise ClientError("已由使用者停止")
+        request_schema = tool_runtime.begin_request(specs, with_tools=with_tools)
+        if tool_runtime.mode != "enforce":
+            request_schema = schema if with_tools else None
         if config.status_v2:
             try:
                 status_mod.inject_status(result.messages,
@@ -745,7 +759,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
                 current_job().correlate(span_id=started_event.span_id)
             stream = client.stream(
                 result.messages,
-                tools=schema if (with_tools and schema) else None,
+                tools=request_schema,
                 sampling=turn_sampling if sampling is None else sampling,
                 on_delta=lambda piece: emit("delta", piece),
                 on_reasoning=on_reasoning if config.show_thinking else None,
@@ -880,6 +894,7 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             explore_iterations=config.explore_iterations,
             # 子代理不問使用者：它是模型自己叫出來的，不該替使用者製造打斷
             ask=None,
+            tool_registry_mode=config.tool_registry_mode,
         )
 
         pending_text: list[str] = []
@@ -1395,9 +1410,15 @@ def run_agent_loop(client: MlxClient, workspace: Workspace,
             else:
                 spec_summary = _summarise(specs, call)
                 note(spec_summary)
+                prior_diagnostics = list(ctx.hook_diagnostics)
                 output, failed = execute(ctx, call.name, call.arguments, correlation={
                     "call_id": call.id,
                     "span_id": tool_started_event.span_id if tool_started_event else None})
+                for diagnostic in ctx.hook_diagnostics:
+                    if diagnostic not in prior_diagnostics:
+                        note("工具擴充診斷：" + diagnostic.get("stage", "") +
+                             "/" + diagnostic.get("code", "unknown"))
+                result.hook_diagnostics = [dict(item) for item in ctx.hook_diagnostics]
                 used_chars += len(output)
                 if config.explore_mode:
                     headline = next((line.strip() for line in output.splitlines()

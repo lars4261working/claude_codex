@@ -33,7 +33,7 @@ from tests.test_agent_loop import _ScriptedHandler, turn
 from tests.test_mcp import _FAKE_SERVER
 
 ROOT = Path(__file__).resolve().parents[1]
-CORPUS_VERSION = 2
+CORPUS_VERSION = 3
 BASELINE = "36871664388b3f57bbbe067ef42a4cbf0ddbed23"
 REFERENCE = "d347e703908d0406b7a7ef80e3a0e594d86b2215"
 # A valid, independently decoded 1x1 PNG. No image model or Pillow dependency.
@@ -41,7 +41,7 @@ PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4
 CASES = ("read", "single-file", "cross-file", "test-repair", "document",
          "mcp", "cancel", "image", "permission", "dispatch", "cli", "tui")
 TAXONOMY = {
-    "schema_version": 1, "corpus": "harness-entrypoints-v2", "cases": list(CASES),
+    "schema_version": 1, "corpus": "harness-entrypoints-v3", "cases": list(CASES),
     "oracle": "host-held contents plus independent readback; no model self-score",
     "baseline_known_gaps": {
         "mcp": "engine does not forward qwen_mcp_* configuration",
@@ -370,6 +370,12 @@ def _run_http(ctx, case_id):
                 and (row["resource"] == "unacquired" or row.get("cleanup", {}).get("released"))
                 for row in records)
             evidence.append({"kind": "job-receipts", "sha256": digest(records)})
+            if ctx.get("registry_mode") == "enforce":
+                checks["registry_receipts"] = any(row["kind"] == "tool-registry" for row in records)
+                checks["registration_identity"] = all(
+                    row.get("correlation", {}).get("registration_id")
+                    and row.get("correlation", {}).get("source_id")
+                    for row in records if row["kind"] == "tool")
         checks["files"] = all((ctx["workspace"] / name).read_text() == value
                               for name, value in ctx["expected"].items())
         requests = ctx["handler"].raw_requests
@@ -480,7 +486,8 @@ def _run_tui(ctx):
     env.update(TERM="xterm-256color", LINES="24", COLUMNS="100", PYTHONDONTWRITEBYTECODE="1")
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-B", str(ctx["source_root"] / "bin/ccb"), "tui", "--no-splash"],
+            [sys.executable, "-B", str(ctx["source_root"] / "bin/ccb"), "tui", "--no-splash",
+             *ctx.get("cli_args", [])],
             cwd=ctx["workspace"], stdin=slave, stdout=slave, stderr=slave,
             env=env, start_new_session=True)
         os.close(slave)
@@ -524,9 +531,18 @@ def _run_tui(ctx):
     return checks, {}, [{"kind": "pty", "sha256": hashlib.sha256(output).hexdigest()}]
 
 
-def run_entrypoints(case_ids=None, *, repetitions=1, source_root=ROOT, job_mode="legacy"):
+def run_entrypoints(case_ids=None, *, repetitions=1, source_root=ROOT, job_mode="legacy",
+                    registry_mode="legacy", sandbox_mode="legacy", capabilities_mode="legacy"):
     if job_mode not in {"legacy", "observe", "enforce"}:
         raise EvaluationError("invalid job mode")
+    if registry_mode not in {"legacy", "observe", "enforce"}:
+        raise EvaluationError("invalid registry mode")
+    if registry_mode == "enforce" and job_mode != "enforce":
+        raise EvaluationError("registry enforce requires job enforce")
+    if sandbox_mode not in {"legacy", "required"} or capabilities_mode not in {"legacy", "observe", "enforce"}:
+        raise EvaluationError("invalid sandbox/capability mode")
+    if sandbox_mode == "required" and (job_mode != "enforce" or registry_mode != "enforce"):
+        raise EvaluationError("sandbox required needs job and registry enforce")
     case_ids = tuple(case_ids or CASES)
     if set(case_ids) - set(CASES):
         raise EvaluationError("unknown entrypoint case")
@@ -568,7 +584,9 @@ def run_entrypoints(case_ids=None, *, repetitions=1, source_root=ROOT, job_mode=
             "budgets": {"wall_time_s": _BUDGET, "input_tokens": None,
                         "output_tokens": 512, "output_bytes": 262144, "cost_usd": 0},
             "policy": {"permission": "read-only" if case_id == "permission" else "workspace-write",
-                       "network": False, "sandbox": "legacy", "job_runtime_mode": job_mode},
+                       "network": False, "sandbox": sandbox_mode, "job_runtime_mode": job_mode,
+                       "qwen_tool_registry_mode": registry_mode,
+                       "model_capabilities_mode": capabilities_mode},
             "repetitions": repetitions, "recording_digest": None,
         })
         manifests.append(manifest)
@@ -578,6 +596,14 @@ def run_entrypoints(case_ids=None, *, repetitions=1, source_root=ROOT, job_mode=
             try:
                 with fixture(case_id, source_root) as ctx:
                     ctx["cfg"]["job_runtime_mode"] = job_mode
+                    ctx["registry_mode"] = registry_mode
+                    ctx["cfg"]["qwen_process_sandbox"] = sandbox_mode
+                    ctx["cfg"]["model_capabilities_mode"] = capabilities_mode
+                    if registry_mode != "legacy":
+                        # Exercise the startup override and engine whitelist;
+                        # the underlying project setting deliberately stays old.
+                        ctx["cfg"]["qwen_tool_registry_mode"] = "legacy"
+                        ctx["cli_args"] = ["--tool-registry", registry_mode]
                     (ctx["workspace"] / ".ai-shared/config.json").write_text(json.dumps(ctx["cfg"]))
                     operation = _run_cli if case_id == "cli" else _run_tui if case_id == "tui" else None
                     checks, measurements, evidence = operation(ctx) if operation else _run_http(ctx, case_id)
