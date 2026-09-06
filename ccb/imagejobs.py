@@ -35,6 +35,8 @@ from typing import Callable, Protocol
 
 QUEUED = "queued"
 RUNNING = "running"
+STOPPING = "stopping"
+CLEANUP_FAILED = "cleanup_failed"
 SUCCEEDED = "succeeded"
 FAILED = "failed"
 CANCELLED = "cancelled"
@@ -48,7 +50,9 @@ _PNG_END = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
 
 _ALLOWED_TRANSITIONS = {
     QUEUED: frozenset({RUNNING, CANCELLED}),
-    RUNNING: frozenset({SUCCEEDED, FAILED, CANCELLED}),
+    RUNNING: frozenset({STOPPING, CLEANUP_FAILED, SUCCEEDED, FAILED, CANCELLED}),
+    STOPPING: frozenset({CLEANUP_FAILED, SUCCEEDED, FAILED, CANCELLED}),
+    CLEANUP_FAILED: frozenset({STOPPING, SUCCEEDED, FAILED, CANCELLED}),
     SUCCEEDED: frozenset(),
     FAILED: frozenset(),
     CANCELLED: frozenset(),
@@ -174,6 +178,7 @@ class ImageJob:
     # submit() publishes the initial queued callback before allowing the worker
     # to start.  This keeps one subscriber's lifecycle causally ordered.
     announced: bool = field(default=False, repr=False)
+    runtime_adapter: object | None = field(default=None, repr=False)
 
 
 class _JobReporter:
@@ -237,7 +242,8 @@ class ImageJobManager:
 
     def submit(self, *, mode: str, prompt: str, source_count: int = 0,
                runner: ImageRunner,
-               on_update: UpdateCallback | None = None) -> ImageJobSnapshot:
+               on_update: UpdateCallback | None = None,
+               job_manager=None, job_owner=None) -> ImageJobSnapshot:
         """Queue one image runner and return its initial frozen snapshot."""
         normalized_mode = str(mode or "").strip().lower()
         if normalized_mode not in {"generate", "edit", "fill"}:
@@ -262,16 +268,24 @@ class ImageJobManager:
             submitted_at=now,
             updated_at=now,
         )
-        with self._condition:
-            if self._closed:
-                raise RuntimeError("圖片工作管理器已關閉")
-            self._jobs[job.id] = job
-            self._queue.append(job.id)
-            snapshot = self._snapshot_locked(job)
+        from .jobs.adapters.images import ImageAdapter
+        job.runtime_adapter = ImageAdapter(self, job.id, job_manager, job_owner)
+        try:
+            with self._condition:
+                if self._closed:
+                    raise RuntimeError("圖片工作管理器已關閉")
+                self._jobs[job.id] = job
+                self._queue.append(job.id)
+                snapshot = self._snapshot_locked(job)
+        except Exception:
+            job.runtime_adapter.announced.set()
+            job.runtime_adapter.cancel()
+            raise
 
         # Deliver queued before the worker may deliver running.  Callback
         # failures are swallowed by _notify and cannot poison the queue.
         self._notify(job, snapshot)
+        job.runtime_adapter.announced.set()
         with self._condition:
             job.announced = True
             self._condition.notify_all()
@@ -331,6 +345,11 @@ class ImageJobManager:
         subprocess cleanup).  Unknown, terminal and already-cancelling ids are
         clear no-ops and return ``False``.
         """
+        with self._lock:
+            entry = self._jobs.get(str(job_id))
+            adapter = entry.runtime_adapter if entry is not None else None
+        if adapter is not None and adapter.cancel():
+            return True
         notifications: list[tuple[ImageJob, ImageJobSnapshot]] = []
         terminal_jobs: list[ImageJob] = []
         with self._condition:
@@ -389,6 +408,9 @@ class ImageJobManager:
 
         self._notify_many(notifications)
         self._drop_terminal_callbacks(terminal_jobs)
+        for entry in list(self._jobs.values()):
+            if entry.runtime_adapter is not None:
+                entry.runtime_adapter.cancel()
         if threading.current_thread() is self._worker:
             return False
         self._worker.join(max(0.0, float(timeout)))
@@ -433,7 +455,14 @@ class ImageJobManager:
             else:
                 progress = self._progress_callback(job.id)
                 try:
-                    output, error = runner(job.cancel_event, progress)
+                    def pending(state):
+                        with self._condition:
+                            if job.state == state or job.state in TERMINAL_STATES:
+                                return
+                            update = self._transition_locked(job, state)
+                        self._notify(job, update)
+                    output, error = job.runtime_adapter.run(
+                        runner, job.cancel_event, progress, pending)
                 except Exception as exc:  # noqa: BLE001 — runner is a boundary
                     output = None
                     error = f"圖片工作執行器發生例外：{type(exc).__name__}: {exc}"
@@ -509,6 +538,8 @@ class ImageJobManager:
                 return
             job.updated_at = time.time()
             snapshot = self._snapshot_locked(job)
+        if job.runtime_adapter is not None and job.runtime_adapter.handle is not None:
+            job.runtime_adapter.handle.progress(snapshot.step, snapshot.total)
         self._notify(job, snapshot)
 
     def _report_preview(self, job_id: str, *, path, step, total=None,
@@ -595,7 +626,7 @@ class ImageJobManager:
         )
 
     def _queue_position_locked(self, job: ImageJob) -> int | None:
-        if job.state == RUNNING:
+        if job.state in {RUNNING, STOPPING, CLEANUP_FAILED}:
             return 0
         if job.state != QUEUED:
             return None
@@ -720,6 +751,13 @@ def default_manager() -> ImageJobManager:
                 raise RuntimeError("圖片工作管理器正在關閉，舊 runner 尚未結束")
             _default_instance = ImageJobManager()
         return _default_instance
+
+
+def control_manager() -> ImageJobManager:
+    """Read/cancel the existing coordinator while it is draining shutdown."""
+    with _default_lock:
+        instance = _default_instance
+    return instance if instance is not None else default_manager()
 
 
 def shutdown_default_manager(*, timeout: float = 10.0) -> bool:

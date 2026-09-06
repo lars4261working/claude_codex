@@ -600,97 +600,80 @@ def _run_command(cfg: dict, root: Path, cmd: list[str], out: Path, *,
         finish_preview()
         return None, "已由使用者停止"
 
-    try:
-        # 不要 text=True：底下要用 os.read() 逐塊讀原始位元組
-        proc = subprocess.Popen(
-            cmd, cwd=str(root), stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            # mflux 入口可能再啟動 Python/MLX 子孫。POSIX 下把整棵 runner
-            # 放進獨立 session，取消時才不會只收掉最外層 shell。
-            start_new_session=(os.name == "posix"),
-        )
-    except OSError as exc:
-        finish_preview()
-        return None, f"啟動生圖失敗：{exc}"
+    from .jobs.manager import current_job
+    from .jobs.processes import ProcessRequest, run_process
 
-    collected: list[str] = []
     progress = {"step": ""}
-
-    def drain() -> None:
-        # **關管線的事只能由這個執行緒做。** 它會阻塞在 read() 上並握著緩衝區的
-        # 鎖；別的執行緒呼叫 close() 會去搶那把鎖，於是一路卡到子行程放開管線為止
-        # ——被 kill 掉的 bash 還有孫行程（sleep）握著它，實測卡了快一分鐘。
-        # **逐塊讀，不是逐行**：mflux 的進度條用 `\r` 蓋回去，整段推論可能一個
-        # 換行都沒有——逐行讀會一路卡到結束，也就抓不到「現在第幾步」。
-        buffer = b""
-        try:
-            while True:
-                chunk = os.read(proc.stdout.fileno(), 4096)   # type: ignore[union-attr]
-                if not chunk:
-                    break
-                buffer += chunk
-                found = _STEP.findall(buffer)
-                if found:
-                    progress["step"] = (found[-1][0] + b"/" + found[-1][1]).decode()
-                pieces = buffer.replace(b"\r", b"\n").split(b"\n")
-                buffer = pieces.pop()
-                collected.extend(piece.decode("utf-8", "replace")
-                                 for piece in pieces if piece.strip())
-                del collected[:-200]          # 只留尾巴，進度條會刷出上萬行
-        except (OSError, ValueError):
-            pass
-        finally:
-            try:
-                proc.stdout.close()           # type: ignore[union-attr]
-            except (OSError, ValueError):
-                pass
-
-    drain_thread = threading.Thread(target=drain, daemon=True)
-    drain_thread.start()
-
-    timeout = int(cfg.get(timeout_key) or cfg.get("image_timeout") or 1800)
-    started = time.time()
-    beat = started
+    buffers = {"stdout": b"", "stderr": b""}
+    progress_lock = threading.Lock()
+    started = time.monotonic()
+    beat = tick_at = started
     last_structured_step = ""
-    while proc.poll() is None:
-        time.sleep(0.5)
-        now = time.time()
-        report_preview(now - started)
-        if _stop_requested(should_stop):
-            _kill(proc)
-            drain_thread.join(timeout=_KILL_GRACE_SECONDS)
-            report_progress(_step_number(progress["step"]), now - started)
-            finish_preview()
-            return None, "已由使用者停止"
-        if now - started > timeout:
-            _kill(proc)
-            drain_thread.join(timeout=_KILL_GRACE_SECONDS)
-            report_progress(_step_number(progress["step"]), now - started)
-            finish_preview()
-            return None, f"{progress_label}超過 {timeout} 秒仍未完成，已中止"
-        if progress["step"] and progress["step"] != last_structured_step:
-            last_structured_step = progress["step"]
-            report_progress(_step_number(last_structured_step), now - started)
+
+    def chunk(label, data):
+        # Progress bars may never emit a newline. Keep a bounded parser window,
+        # independently of the supervisor's bounded stdout/stderr captures.
+        with progress_lock:
+            window = (buffers[label] + data)[-8192:]
+            found = _STEP.findall(window)
+            if found:
+                value = (found[-1][0] + b"/" + found[-1][1]).decode()
+                if (_step_number(value) or 0) >= (_step_number(progress["step"]) or 0):
+                    progress["step"] = value
+            buffers[label] = window[-256:]
+
+    def tick(elapsed):
+        nonlocal beat, tick_at, last_structured_step
+        now = time.monotonic()
+        if now - tick_at < .1:
+            return
+        tick_at = now
+        report_preview(elapsed)
+        step = progress["step"]
+        if step and step != last_structured_step:
+            last_structured_step = step
+            report_progress(_step_number(step), elapsed)
         if now - beat >= HEARTBEAT_SECONDS:
             beat = now
-            step = progress["step"]
             say(f"{progress_label}中…" + (f" 第 {step} 步" if step else "")
-                + f"（已 {int(now - started)} 秒）")
-            report_progress(_step_number(step), now - started)
+                + f"（已 {int(elapsed)} 秒）")
+            report_progress(_step_number(step), elapsed)
 
-    drain_thread.join(timeout=1.0)
-    report_preview(time.time() - started)
-    if proc.returncode != 0:
-        tail = "\n".join(collected[-ERROR_TAIL_LINES:]) or "（沒有輸出）"
+    def released():
+        report_preview(time.monotonic() - started)
         finish_preview()
-        return None, f"{progress_label}失敗（退出碼 {proc.returncode}）：\n{tail}"
+
+    timeout = int(cfg.get(timeout_key) or cfg.get("image_timeout") or 1800)
+    try:
+        result = run_process(ProcessRequest(
+            tuple(cmd), root, timeout=timeout, producer="image_process",
+            output_bytes=16384), should_stop=lambda: _stop_requested(should_stop),
+            on_chunk=chunk, on_tick=tick, after_cleanup=released)
+    except OSError as exc:
+        return None, f"啟動生圖失敗：{exc}"
+    if not result.cleanup.released:
+        say("圖片程序清理尚未確認；仍保留推論容量")
+        if current_job() is None:
+            # Legacy still owns its single FIFO worker: retain it until cleanup
+            # is confirmed rather than freeing the lane on a join timeout.
+            while not result.scope.done.wait(HEARTBEAT_SECONDS):
+                say("圖片程序仍在等待清理；控制器存活")
+        return None, "圖片程序清理未能在期限內確認，未交付成果"
+    elapsed = time.monotonic() - started
+    if result.stopped:
+        report_progress(_step_number(progress["step"]), elapsed)
+        return None, "已由使用者停止"
+    if result.timed_out:
+        report_progress(_step_number(progress["step"]), elapsed)
+        return None, f"{progress_label}超過 {timeout} 秒仍未完成，已中止"
+    if result.returncode != 0:
+        lines = (result.stdout + "\n" + result.stderr).splitlines()
+        tail = "\n".join(lines[-ERROR_TAIL_LINES:]) or "（沒有輸出）"
+        return None, f"{progress_label}失敗（退出碼 {result.returncode}）：\n{tail}"
     if not out.is_file():
-        finish_preview()
         return None, f"{progress_label}結束但找不到輸出檔：{out}"
-    elapsed = time.time() - started
     report_progress(total_steps or _step_number(progress["step"]), elapsed)
     say(f"{finished_label}，耗時 {int(elapsed)} 秒")
-    finish_preview()
     return out, None
 
 

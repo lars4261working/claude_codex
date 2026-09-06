@@ -107,6 +107,8 @@ DEFAULTS = {
     # read-only（只讀）/ workspace-write（可在專案內寫檔與執行指令，預設）
     # / full-access（解除路徑邊界與危險指令攔截，等同把 shell 交給模型）
     "qwen_permission": "workspace-write",
+    # Frozen at frontend startup. Switch only after draining the old runtime.
+    "job_runtime_mode": "legacy",
     # 預設離線——這是「對話不離開這台 Mac」承諾的一部分。開啟後 curl / git
     # clone / pip install 等網路指令才會被放行。
     "qwen_allow_network": False,

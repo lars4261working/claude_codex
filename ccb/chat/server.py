@@ -27,6 +27,8 @@ from __future__ import annotations
 import json
 import queue
 import threading
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -46,6 +48,7 @@ from ..util import info, ok
 from . import backends
 from .conversation import BACKENDS, Conversation
 from .engine import TurnControl, resolve_image, run_turn, store_image
+from ..jobs.runtime import runtime_for
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _PREVIEW_MAX_BYTES = 32 * 1024 * 1024
@@ -58,11 +61,13 @@ class ChatServer:
 
     def __init__(self, project: Project):
         self.project = project
+        self.jobs = runtime_for(project)
+        self.closing = False
         self.chat_dir = project.shared_dir / "chat"
         self.images_dir = self.chat_dir / "images"   # 對話內顯示的圖存這裡
         self.busy = False
         self.busy_lock = threading.Lock()
-        self.control = TurnControl()        # 本回合的停止控制（供 /api/stop）
+        self.control = TurnControl(self.jobs)  # 本回合的停止控制（供 /api/stop）
         self.subscribers: list[queue.Queue] = []
         self.sub_lock = threading.Lock()
         self.conv = self._load_latest_or_new()
@@ -104,7 +109,23 @@ class ChatServer:
             "qwen_thinking": bool(cfg.get("qwen_enable_thinking")),
             "routes": cfg.get("routes") or {},   # 給 UI 顯示「自動」模式的規則
             "image_jobs": self.image_jobs(),
+            "jobs": self.job_snapshot(),
         }
+
+    def job_snapshot(self, cursor=None) -> dict:
+        if self.jobs is None:
+            return {"schema_version": 1, "mode": "legacy", "snapshot": [],
+                    "events": [], "cursor": None, "reset_required": False}
+        owner = self.jobs.owner(self.conv.id)
+        result = self.jobs.subscribe(owner, cursor)
+        result["mode"] = self.jobs.mode
+        result["historical"] = [row for row in self.jobs.history
+                                if row.get("owner", {}).get("conversation") == self.conv.id]
+        result["rejected_journals"] = self.jobs.rejected_journals
+        return result
+
+    def cancel_job(self, job_id: str) -> bool:
+        return bool(self.jobs and self.jobs.cancel(self.jobs.owner(self.conv.id), job_id))
 
     # ------------------------------------------------------------ SSE
 
@@ -262,12 +283,14 @@ class ChatServer:
     def send(self, text: str, backend: str, model: str, options: dict) -> tuple[bool, str]:
         # 思考強度不從瀏覽器帶：設定面板已經寫進 config.json，在這裡補上伺服器
         # 端的值，多分頁才不會各自送出自己畫面上的舊選擇。
+        if self.closing:
+            return False, "程式正在清理，暫停接受新工作"
         options = {**(options or {}), **effort_options(self.project.config)}
         with self.busy_lock:
             if self.busy:
                 return False, "上一則訊息還在處理中"
             self.busy = True
-            self.control = TurnControl()   # 讓 stop 隨時可觸及本回合
+            self.control = TurnControl(self.jobs)  # 讓 stop 隨時可觸及本回合
         try:
             # 記住這個對話用的後端／模型：重開瀏覽器或切回這個對話時要恢復，
             # 否則會悄悄退回 auto，而預設路由表不會選到 Qwen。
@@ -283,15 +306,18 @@ class ChatServer:
     # ------------------------------------------------------------ 圖片工作
 
     def image_jobs(self) -> list[dict]:
-        manager = imagejobs.default_manager()
+        manager = imagejobs.control_manager()
         rows = [manager.get(job_id) for job_id in reversed(self._image_job_owned)]
-        return [row.as_dict() for row in rows if row is not None]
+        return [row.as_dict() for row in rows if row is not None and
+                (self.jobs is None or self.jobs.get(self.jobs.owner(self.conv.id), row.id))]
 
     def image_preview_path(self, job_id: str, revision: int) -> Path | None:
         """Resolve an owned current preview without accepting a filesystem path."""
         if job_id not in self._image_job_owned or revision < 1:
             return None
-        snapshot = imagejobs.default_manager().get(job_id)
+        if self.jobs is not None and self.jobs.get(self.jobs.owner(self.conv.id), job_id) is None:
+            return None
+        snapshot = imagejobs.control_manager().get(job_id)
         if (snapshot is None or snapshot.preview_seq != revision
                 or not snapshot.preview_path):
             return None
@@ -311,6 +337,8 @@ class ChatServer:
         return path
 
     def submit_image(self, prompt: str) -> tuple[dict | None, str]:
+        if self.closing:
+            return None, "程式正在清理，暫停接受新工作"
         prompt = str(prompt or "").strip()
         if not prompt:
             return None, "prompt 不可為空"
@@ -353,7 +381,9 @@ class ChatServer:
         try:
             snapshot = imagejobs.default_manager().submit(
                 mode="generate", prompt=prompt, source_count=0,
-                runner=runner, on_update=updated)
+                runner=runner, on_update=updated, job_manager=self.jobs,
+                job_owner=(self.jobs.owner(conv.id, "turn-" + uuid.uuid4().hex[:16])
+                           if self.jobs else None))
         except Exception as exc:  # noqa: BLE001 — scheduler boundary
             with self.busy_lock:
                 self.busy = bool(self._image_job_ids)
@@ -417,7 +447,9 @@ class ChatServer:
         job_id = str(job_id or "").strip()
         if not job_id or job_id not in self._image_job_owned:
             return False, "找不到圖片工作"
-        if not imagejobs.default_manager().cancel(job_id):
+        if self.jobs is not None and self.jobs.get(self.jobs.owner(self.conv.id), job_id) is None:
+            return False, "找不到圖片工作"
+        if not imagejobs.control_manager().cancel(job_id):
             return False, "圖片工作已結束或正在取消"
         return True, ""
 
@@ -452,10 +484,12 @@ class ChatServer:
             self.busy = False
 
     def stop_current(self) -> None:
-        manager = imagejobs.default_manager()
+        manager = imagejobs.control_manager()
         running = next((job_id for job_id in reversed(self._image_job_owned)
                         if (manager.get(job_id) is not None and
-                            manager.get(job_id).state == imagejobs.RUNNING)), "")
+                            manager.get(job_id).state in {
+                                imagejobs.RUNNING, imagejobs.STOPPING,
+                                imagejobs.CLEANUP_FAILED})), "")
         if running:
             manager.cancel(running)
             return
@@ -565,6 +599,20 @@ def serve(project: Project, port: int = 8765, open_browser: bool = True) -> None
                 self._json(hub.state())
             elif self.path == "/api/settings":
                 self._json(hub.settings())
+            elif urlsplit(self.path).path == "/api/jobs":
+                raw = (parse_qs(urlsplit(self.path).query).get("cursor") or [""])[0]
+                if len(raw) > 2048:
+                    return self._json({"error": "invalid cursor"}, 400)
+                try:
+                    cursor = json.loads(raw) if raw and len(raw) <= 2048 else None
+                except ValueError:
+                    return self._json({"error": "invalid cursor"}, 400)
+                self._json(hub.job_snapshot(cursor))
+            elif self.path.startswith("/api/jobs/"):
+                job_id = self.path[len("/api/jobs/"):]
+                row = hub.jobs.get(hub.jobs.owner(hub.conv.id), job_id) if hub.jobs else None
+                self._json({"schema_version": 1, "job": row.as_dict()} if row else
+                           {"error": "not found"}, 200 if row else 404)
             elif self.path == "/api/image/jobs":
                 self._json({"jobs": hub.image_jobs(), "busy": hub.busy})
             elif (urlsplit(self.path).path.startswith("/api/image/jobs/")
@@ -630,13 +678,39 @@ def serve(project: Project, port: int = 8765, open_browser: bool = True) -> None
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             q = hub.subscribe()
+            raw_cursor = self.headers.get("Last-Event-ID", "")
+            try:
+                cursor = json.loads(raw_cursor) if raw_cursor and len(raw_cursor) <= 2048 else None
+            except ValueError:
+                cursor = {"invalid": True}
+            last_heartbeat = time.monotonic()
             try:
                 while True:
+                    if hub.jobs is not None:
+                        update = hub.job_snapshot(cursor)
+                        if update["snapshot"] is not None:
+                            events = [{"type": "job_snapshot", **update, "conv": hub.conv.id}]
+                        else:
+                            events = [{**event, "conv": hub.conv.id} for event in update["events"]]
+                        cursor = update["cursor"]
+                        for event in events:
+                            event_cursor = ({**cursor, "sequence": event["sequence"]}
+                                            if event["type"] == "job_event" else cursor)
+                            identifier = json.dumps(event_cursor, separators=(",", ":"))
+                            payload = json.dumps(event, ensure_ascii=False)
+                            self.wfile.write(f"id: {identifier}\ndata: {payload}\n\n".encode())
                     try:
-                        payload = q.get(timeout=15)
+                        payload = q.get(timeout=.25 if hub.jobs else 15)
                         self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
                     except queue.Empty:
-                        self.wfile.write(b": ping\n\n")  # keepalive
+                        pass
+                    if time.monotonic() - last_heartbeat >= 14:
+                        self.wfile.write(b": ping\n\n")
+                        if hub.jobs is not None:
+                            beat = json.dumps({"type": "job_heartbeat", "schema_version": 1,
+                                               "conv": hub.conv.id, "heartbeat_at": time.time()})
+                            self.wfile.write(f"data: {beat}\n\n".encode())
+                        last_heartbeat = time.monotonic()
                     self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
@@ -650,6 +724,15 @@ def serve(project: Project, port: int = 8765, open_browser: bool = True) -> None
             body = self._read_body()
             if self.path == "/api/send":
                 self._handle_send(body)
+            elif self.path.startswith("/api/jobs/") and self.path.endswith("/cancel"):
+                job_id = self.path[len("/api/jobs/"):-len("/cancel")].strip("/")
+                accepted = hub.cancel_job(job_id)
+                self._json({"schema_version": 1, "accepted": accepted},
+                           202 if accepted else 404)
+            elif self.path.startswith("/api/jobs/") and self.path.endswith("/retry-cleanup"):
+                job_id = self.path[len("/api/jobs/"):-len("/retry-cleanup")].strip("/")
+                accepted = bool(hub.jobs and hub.jobs.retry_cleanup(hub.jobs.owner(hub.conv.id), job_id))
+                self._json({"schema_version": 1, "accepted": accepted}, 202 if accepted else 404)
             elif self.path == "/api/image/jobs":
                 snapshot, error = hub.submit_image(str(body.get("prompt", "")))
                 if snapshot is None:
@@ -742,8 +825,21 @@ def serve(project: Project, port: int = 8765, open_browser: bool = True) -> None
     except KeyboardInterrupt:
         info("已停止。")
     finally:
+        hub.closing = True
+        # Continue serving query/cancel/retry endpoints throughout cleanup.
+        # No new turn/image admission is accepted after closing begins.
+        control_thread = threading.Thread(target=server.serve_forever,
+                                          name="ccb-shutdown-http", daemon=True)
+        control_thread.start()
         hub.stop_current()      # 別留下孤兒 CLI 子行程
         # stop_current 只對「目前執行」有意義；manager shutdown
         # 還要取消排隊工作，並等執行中的 mflux 子行程清理。
-        imagejobs.shutdown_default_manager(timeout=10)
+        from ..jobs.shutdown import drain_shutdown
+        try:
+            drain_shutdown(hub.jobs, on_wait=lambda: hub.broadcast({
+                "type": "job_status", "schema_version": 1,
+                "conv": hub.conv.id, "payload": "結束中：等待資源清理；控制器存活"}))
+        finally:
+            server.shutdown()
+            control_thread.join(timeout=2)
         server.server_close()

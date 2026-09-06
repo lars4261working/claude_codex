@@ -340,11 +340,18 @@ def _cmd_inpaint(ctl, arg):
 
 
 def _cmd_jobs(ctl, arg):
-    ctl.notify_many(ctl.image_job_lines())
+    if getattr(ctl, "jobs", None) is None:
+        ctl.notify_many(ctl.job_lines())
+    else:
+        ctl.show_info(ctl.job_lines())
+
+
+def _cmd_job(ctl, arg):
+    ctl.show_info(ctl.job_lines(arg.strip()))
 
 
 def _cmd_cancel(ctl, arg):
-    ctl.cancel_image_job(arg.strip() or "latest")
+    ctl.cancel_job(arg.strip() or "latest")
 
 
 def _cmd_unload(ctl, arg):
@@ -399,7 +406,7 @@ def _cmd_help(ctl, arg):
 
 
 def _cmd_quit(ctl, arg):
-    ctl.should_quit = True
+    ctl.request_quit()
 
 
 COMMANDS: tuple[Command, ...] = (
@@ -421,8 +428,9 @@ COMMANDS: tuple[Command, ...] = (
             "<描述>", ("/img",)),
     Command("/inpaint", "做事", "Qwen 遮罩局部改圖（白改黑留）", _cmd_inpaint,
             "<原圖> <遮罩> -- <描述>"),
-    Command("/jobs", "做事", "查看本機圖片工作佇列與進度", _cmd_jobs),
-    Command("/cancel", "做事", "取消指定或最近的圖片工作", _cmd_cancel,
+    Command("/jobs", "做事", "查看目前對話的工作佇列與進度", _cmd_jobs),
+    Command("/job", "做事", "查看指定工作的狀態", _cmd_job, "<job-id>"),
+    Command("/cancel", "做事", "取消目前對話的指定或最近工作", _cmd_cancel,
             "[job-id|latest]"),
     Command("/stop", "做事", "停止進行中的回覆", _cmd_stop),
     Command("/new", "做事", "開一個新對話（沿用目前的 AI）", _cmd_new, "",

@@ -18,6 +18,8 @@ from __future__ import annotations
 import difflib
 import re
 import threading
+import time
+import uuid
 from pathlib import Path
 
 from ..agent import checkpoint as checkpoint_mod
@@ -37,19 +39,44 @@ _IMAGE_JOB_ID = re.compile(r"img-[0-9a-f]{12}\Z")
 class TurnControl:
     """讓前端能停止進行中的回合（停止可能早於後端建立）。"""
 
-    def __init__(self):
+    def __init__(self, jobs=None):
         self.stop_requested = False
         self.active_backend = None
         self.events = SafePointQueue()
         # 前端提供的「問使用者」入口（R-H25）；None = 這個回合問不了
         self.ask = None
+        self.jobs = jobs
+        self.job = None
+        self.backend_finished = True
+
+    def bind_job(self, handle) -> None:
+        from ..jobs.manager import ResourceLease
+        self.job = handle
+        handle.attach(ResourceLease("backend", self.cleanup_report, self._stop_backend))
+        if self.stop_requested:
+            handle.manager.cancel(handle.owner, handle.id)
+
+    def cleanup_report(self):
+        from ..jobs.records import CleanupReport
+        backend = self.active_backend
+        report = getattr(backend, "cleanup_report", None)
+        if callable(report):
+            return report()
+        return CleanupReport("backend", handles_released=self.backend_finished,
+                             acquired=backend is not None)
+
+    def _stop_backend(self):
+        backend = self.active_backend
+        if backend:
+            backend.stop()
 
     def stop(self) -> None:
         self.stop_requested = True
         self.events.request_stop("user")
-        backend = self.active_backend
-        if backend:
-            backend.stop()
+        if self.job is not None:
+            self.job.manager.cancel(self.job.owner, self.job.id)
+        else:
+            self._stop_backend()
 
 
 def store_image(images_dir: Path, cid: str, src_path: str) -> str | None:
@@ -242,6 +269,81 @@ def resolve_image(images_dir: Path, rel: str) -> Path | None:
 def run_turn(project: Project, conv: Conversation, images_dir: Path,
              backend_name: str, model: str, text: str, options: dict,
              emit, control: TurnControl) -> dict:
+    from ..jobs.records import TERMINAL
+    from ..jobs.runtime import runtime_for
+    manager = control.jobs or runtime_for(project)
+    if manager is None:
+        return _run_turn(project, conv, images_dir, backend_name, model, text,
+                         options, emit, control)
+    owner = manager.owner(conv.id, "turn-" + uuid.uuid4().hex[:16])
+    handle = manager.begin(owner, "turn")
+    control.bind_job(handle)
+    completed = []
+
+    def forward(event):
+        if event.get("type") == "assistant_done":
+            completed.append(event)
+        else:
+            emit(event)
+
+    def drain(result=None):
+        started = time.monotonic()
+        beat = started
+        while not handle.resources_ready():
+            now = time.monotonic()
+            if now - started >= 2:
+                handle.cleanup_pending()
+            if now - beat >= 1:
+                beat = now
+                try:
+                    emit({"type": "job_status", "schema_version": 1,
+                          "payload": "工作仍在清理資源；控制器存活"})
+                except Exception:
+                    pass
+            time.sleep(.05)
+        if result is not None:
+            if handle.cancelled:
+                result.update(ok=False, error=result.get("error") or "已由使用者停止",
+                              outcome="stopped")
+                result["completion"] = {**(result.get("completion") or {}),
+                                        "task_completed": False, "outcome": "stopped"}
+            snapshot = manager.get(owner, handle.id)
+            if snapshot and snapshot.diagnostics_error:
+                result.update(ok=False, error="工作資源已釋放，但診斷寫入失敗")
+        return result
+
+    result, error = None, None
+    with handle.activate():
+        try:
+            result = _run_turn(project, conv, images_dir, backend_name, model, text,
+                               options, forward, control, before_finalize=drain)
+        except BaseException as exc:
+            error = exc
+        finally:
+            drain()
+            handle.finish(result, error=(error or (RuntimeError("backend_failed")
+                          if result is not None and result.get("ok") is False else None)))
+    while True:
+        snapshot = handle.wait(.1)
+        if snapshot is not None and snapshot.state in TERMINAL:
+            break
+    if error is not None:
+        raise error
+    if snapshot.diagnostics_error and result is not None:
+        result.update(ok=False, error="工作資源已釋放，但診斷寫入失敗")
+        if conv.messages and conv.messages[-1].get("role") == "assistant":
+            conv.messages[-1].update(ok=False, error=result["error"])
+            conv.save()
+        for event in completed:
+            event.update(ok=False, error=result["error"])
+    for event in completed:
+        emit(event)
+    return result
+
+
+def _run_turn(project: Project, conv: Conversation, images_dir: Path,
+              backend_name: str, model: str, text: str, options: dict,
+              emit, control: TurnControl, *, before_finalize=None) -> dict:
     """處理一則使用者訊息。回傳後端結果 dict。過程事件透過 emit 送出。
 
     呼叫端負責 busy 旗標與例外包裝；本函式只做「一回合」的事。
@@ -306,6 +408,9 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
 
     def on_ev(kind, payload):
         nonlocal preview_store_warned
+        if kind in {"image", "image_preview"} and (control.stop_requested or
+                (control.job is not None and control.job.cancelled)):
+            return
         if kind == "agent_status":
             emit({"type": "agent_status",
                   "payload": dict(payload) if isinstance(payload, dict) else {}})
@@ -437,10 +542,16 @@ def run_turn(project: Project, conv: Conversation, images_dir: Path,
             conv.save()
 
         backend_options["qwen"]["checkpoint"] = persist_checkpoint
-    result = backend.run(
-        prompt, model or None, conv.session_id(backend_name),
-        project.root, backend_options, on_ev,
-    )
+    control.backend_finished = False
+    try:
+        result = backend.run(
+            prompt, model or None, conv.session_id(backend_name),
+            project.root, backend_options, on_ev,
+        )
+    finally:
+        control.backend_finished = True
+    if before_finalize is not None:
+        result = before_finalize(result)
     if image_store_failures:
         # 後端只產生了一個本機檔案；要成功複製到對話圖庫，圖片才算
         # 真正交付給使用者。不能讓後端的「生成成功」掩蓋交付失敗。

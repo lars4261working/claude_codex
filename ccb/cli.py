@@ -50,6 +50,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     project = Project()
+    if args.command in {"chat", "tui"} and args.job_runtime is not None:
+        project._job_runtime_override = args.job_runtime
     # status 唯讀，不自動建立；其餘使用指令會自動建立 .ai-shared/（像 claude/codex 一樣即開即用）
     if args.command not in ("init", "status", "tools", "route"):
         _auto_init(project)
@@ -449,10 +451,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("chat", help="統一對話介面（網頁）：隨時切換後端與模型，免複製上下文")
     p.add_argument("-p", "--port", type=int, default=8765, help="埠號（預設 8765）")
     p.add_argument("--no-browser", action="store_true", help="不自動開瀏覽器")
+    p.add_argument("--job-runtime", choices=("legacy", "observe", "enforce"),
+                   help="本次啟動的工作管理模式；不修改專案設定")
 
     p = sub.add_parser("tui", help="統一對話介面（終端）：同 chat 但留在命令列，不開瀏覽器")
     p.add_argument("--no-splash", action="store_true",
                    help="略過啟動畫面，直接載入最近的對話")
+    p.add_argument("--job-runtime", choices=("legacy", "observe", "enforce"),
+                   help="本次啟動的工作管理模式；不修改專案設定")
 
     for tool in ("claude", "codex"):
         p = sub.add_parser(tool, help=f"同步後啟動 {tool}（其餘參數原樣傳入）")

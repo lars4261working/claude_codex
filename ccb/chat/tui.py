@@ -839,7 +839,7 @@ class _View:
         elif self.ctl.busy:
             self.ctl.stop()
         else:
-            self.ctl.should_quit = True
+            self.ctl.request_quit()
         self.dirty.set()
 
     # ------------------------------------------------ 主輸入
@@ -1207,7 +1207,9 @@ def _main(stdscr, project: Project, splash: bool | None = None) -> None:
         # 關閉 TUI 時要同時收掉 running 與 queued 圖片工作；
         # daemon worker 本身不夠，mflux 子行程可能在 Python 離開後繼續吃 GPU。
         from .. import imagejobs
-        imagejobs.shutdown_default_manager(timeout=10)
+        ctl.stop()
+        from ..jobs.shutdown import drain_shutdown
+        drain_shutdown(ctl.jobs)
         set_alt_scroll(False)
         set_bracketed_paste(False)
         set_mouse_reporting(False)

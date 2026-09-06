@@ -21,6 +21,14 @@ run: its fake model server lacked the legitimate `/unload` endpoint. It is
 retained in the backup directory, but its image failure is not a product bug.
 This checked-in report corresponds to the corrected external `baseline-v2`.
 
+Later J2 validation found two additional limits in this v1 corpus: its repair
+oracle checked the repaired file but did not require actual `run_tests`
+execution, and its scripted server reused tool-call IDs across model rounds.
+Consequently its default trajectory metric and repair pass are not evidence for
+those contracts. The immutable report is retained for provenance. Corpus v2
+uses unique call IDs and checks two real test exits plus independent execution
+readback; new baseline and candidate results use that corrected corpus.
+
 ## E foundation validation, 2026-09-06
 
 - Focused evaluation and real-entrypoint checks: 32 passed.

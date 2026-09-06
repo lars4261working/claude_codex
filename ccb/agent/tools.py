@@ -26,14 +26,11 @@ import os
 import re
 import secrets
 import shlex
-import signal
 import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
-from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -55,6 +52,7 @@ from .sandbox import (
     Workspace,
 )
 from .trajectory import TrajectoryError
+from ..jobs.processes import ProcessRequest, run_process
 
 # Writable workers get a deliberately smaller authority set than their parent.
 # This constant is a security boundary, not merely a dynamic-tool hint: the loop
@@ -701,27 +699,26 @@ def _do_run_bash(ctx: ToolContext, args: dict) -> str:
     env = dict(os.environ)
     env["CCB_AGENT"] = "1"          # 讓被呼叫的腳本能認出自己是被代理跑的
     env.pop("CLAUDECODE", None)
-    started = time.time()
     try:
-        proc = subprocess.run(
-            ["/bin/bash", "-c", command],
-            cwd=str(ws.root), env=env, timeout=timeout,
-            stdin=subprocess.DEVNULL, capture_output=True, text=True,
-            errors="replace", start_new_session=True,
-        )
-    except subprocess.TimeoutExpired as exc:
-        ctx.set_event_details(returncode=None, timed_out=True)
-        partial = ((exc.stdout or "") if isinstance(exc.stdout, str)
-                   else (exc.stdout or b"").decode("utf-8", "replace"))
-        return (f"指令逾時（{timeout} 秒）已被中止：{command.strip()[:200]}\n"
-                f"逾時前的輸出：\n{limits.clip(partial, 4000)}")
+        proc = run_process(ProcessRequest(
+            ("/bin/bash", "-c", command), ws.root, env=env,
+            timeout=timeout, producer="shell",
+            output_bytes=limits.BASH_MAX_OUTPUT_CHARS * 4),
+            should_stop=ctx.should_stop)
     except OSError as exc:
         raise ToolError(f"無法執行指令：{exc}") from exc
-
-    elapsed = time.time() - started
+    if not proc.cleanup.released:
+        ctx.set_event_details(returncode=None, timed_out=True)
+        raise ToolError("指令清理尚未確認；工作仍持有資源，不能宣告已停止。")
+    if proc.stopped or proc.timed_out:
+        ctx.set_event_details(returncode=None, timed_out=True)
+        label = ("指令已由使用者停止" if proc.stopped
+                 else f"指令逾時（{timeout} 秒）已被中止")
+        return (f"{label}：{command.strip()[:200]}\n"
+                f"中止前的輸出：\n{limits.clip(proc.stdout + proc.stderr, 4000)}")
     ctx.set_event_details(returncode=proc.returncode, timed_out=False)
     parts = [f"$ {command.strip()}",
-             f"（退出碼 {proc.returncode}，耗時 {elapsed:.1f} 秒）"]
+             f"（退出碼 {proc.returncode}，耗時 {proc.elapsed:.1f} 秒）"]
     stdout = (proc.stdout or "").rstrip()
     stderr = (proc.stderr or "").rstrip()
     if stdout:
@@ -1087,90 +1084,6 @@ def _worker_test_profile(root: Path, scratch: Path) -> str:
     )
 
 
-_TEST_CAPTURE_MAX_BYTES = 16 * 1024
-
-
-def _drain_bounded_pipe(pipe, box: dict[str, object]) -> None:
-    """Drain a child pipe without allowing its output to grow parent RAM."""
-
-    head_limit = _TEST_CAPTURE_MAX_BYTES // 2
-    tail_limit = _TEST_CAPTURE_MAX_BYTES - head_limit
-    head = bytearray()
-    tail: deque[bytes] = deque()
-    tail_size = 0
-    total = 0
-    try:
-        while True:
-            chunk = pipe.read(8192)
-            if not chunk:
-                break
-            total += len(chunk)
-            offset = 0
-            if len(head) < head_limit:
-                take = min(head_limit - len(head), len(chunk))
-                head.extend(chunk[:take])
-                offset = take
-            if offset < len(chunk):
-                piece = chunk[offset:]
-                tail.append(piece)
-                tail_size += len(piece)
-                while tail_size > tail_limit and tail:
-                    excess = tail_size - tail_limit
-                    first = tail[0]
-                    if len(first) <= excess:
-                        tail.popleft()
-                        tail_size -= len(first)
-                    else:
-                        tail[0] = first[excess:]
-                        tail_size -= excess
-    except (OSError, ValueError):
-        pass
-    finally:
-        try:
-            pipe.close()
-        except (OSError, ValueError):
-            pass
-    box["head"] = bytes(head)
-    box["tail"] = b"".join(tail)
-    box["total"] = total
-
-
-def _bounded_pipe_text(box: dict[str, object]) -> str:
-    head = bytes(box.get("head") or b"")
-    tail = bytes(box.get("tail") or b"")
-    total = int(box.get("total") or 0)
-    if total > _TEST_CAPTURE_MAX_BYTES:
-        raw = (head + b"\n...[worker test output truncated by ccb]...\n"
-               + tail)
-    else:
-        raw = head + tail
-    return raw.decode("utf-8", "replace")
-
-
-def _terminate_test_group(proc: subprocess.Popen) -> None:
-    if proc.poll() is not None:
-        return
-    try:
-        if os.name == "posix":
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        else:  # pragma: no cover - worker tests fail closed off macOS
-            proc.terminate()
-    except (OSError, ProcessLookupError):
-        pass
-    try:
-        proc.wait(timeout=0.5)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        if os.name == "posix":
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        else:  # pragma: no cover
-            proc.kill()
-    except (OSError, ProcessLookupError):
-        pass
-
-
 def _do_run_tests(ctx: ToolContext, args: dict) -> str:
     ctx.workspace.require(NEED_EXEC, "執行測試")
     command = _arg(args, "command").strip()
@@ -1212,55 +1125,21 @@ def _do_run_tests(ctx: ToolContext, args: dict) -> str:
     env["CCB_AGENT"] = "1"
     env.pop("CLAUDECODE", None)
     started = time.time()
-    proc: subprocess.Popen | None = None
-    stdout = stderr = ""
-    capture_threads: list[threading.Thread] = []
-    stdout_box: dict[str, object] = {}
-    stderr_box: dict[str, object] = {}
-    stopped = False
-    timed_out = False
+    proc = None
     try:
-        if ctx.should_stop is not None and ctx.should_stop():
-            raise ToolError("測試尚未開始就已由使用者停止。")
-        proc = subprocess.Popen(
-            argv, cwd=str(ctx.workspace.root), env=env,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True)
-        assert proc.stdout is not None and proc.stderr is not None
-        for pipe, box, label in (
-                (proc.stdout, stdout_box, "stdout"),
-                (proc.stderr, stderr_box, "stderr")):
-            thread = threading.Thread(
-                target=_drain_bounded_pipe, args=(pipe, box),
-                name=f"ccb-test-{label}", daemon=True)
-            capture_threads.append(thread)
-            thread.start()
-        deadline = time.monotonic() + timeout
-        while proc.poll() is None:
-            if ctx.should_stop is not None and ctx.should_stop():
-                stopped = True
-                _terminate_test_group(proc)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 and proc.poll() is None:
-                timed_out = True
-                _terminate_test_group(proc)
-            try:
-                proc.wait(timeout=max(0.01, min(0.1, max(0.0, remaining))))
-            except subprocess.TimeoutExpired:
-                continue
+        proc = run_process(ProcessRequest(
+            tuple(argv), ctx.workspace.root, env=env,
+            timeout=timeout, producer="tests", output_bytes=16 * 1024),
+            should_stop=ctx.should_stop,
+            after_cleanup=sandbox_tmp.cleanup if sandbox_tmp is not None else None)
     except OSError as exc:
         raise ToolError(f"無法執行測試：{exc}") from exc
-    finally:
-        if proc is not None and proc.poll() is None:
-            _terminate_test_group(proc)
-        for thread in capture_threads:
-            thread.join(timeout=1.0)
-        stdout = _bounded_pipe_text(stdout_box)
-        stderr = _bounded_pipe_text(stderr_box)
-        if sandbox_tmp is not None:
-            sandbox_tmp.cleanup()
-    returncode = proc.returncode if proc is not None else None
+    stdout, stderr = proc.stdout, proc.stderr
+    stopped, timed_out = proc.stopped, proc.timed_out
+    returncode = proc.returncode
+    if not proc.cleanup.released:
+        ctx.set_event_details(command=command, returncode=None, timed_out=True)
+        raise ToolError("測試清理尚未確認；工作仍持有資源，不能宣告已停止。")
     combined = "\n".join(part for part in (stdout, stderr) if part)
     passed, failed, skipped = _parse_test_counts(combined)
     ctx.set_event_details(command=command, returncode=returncode,

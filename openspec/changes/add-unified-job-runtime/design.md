@@ -59,7 +59,7 @@ POSIX process group 不等於不可逃離的程序樹。記錄 cleanup_scope=pro
 新 runtime 自動管理獨立 jobs-v1 sidecar，只有 lifecycle、owner、sequence、bounded progress、terminal cause、correlation ids，無完整 prompt、argv、原始結果、思考或秘密。可使用既有 redaction/atomic primitives，但不往舊 trajectory 加未識別 EventKind。
 trajectory 擁有 tool call/result/evidence；Job journal 以 conversation/turn/call/span id 引用它。不能兩份 log 各自判定完成。
 
-enforce 下 submission record 寫入失敗就不開始副作用；執行後 journal 失敗仍一定清理資源，公開 error／unknown，不偽稱 durable success。runtime 單寫者、sequence 單調；尾端斷行可裁為未提交，內部損毀或未來版本拒絕解讀。
+enforce 下 submission record 寫入失敗就不開始副作用；執行後 journal 失敗仍一定清理資源，公開 error／unknown，不偽稱 durable success。runtime 單寫者、sequence 單調。實作採有界原子 JSON snapshot：背景 writer 依序 fsync 暫存檔、replace，state lock 內只排入記憶體 queue；完成 receipt 依序發布。未完成的暫存檔不被 recovery 載入，已提交檔損毀或未來 major version 拒絕解讀。這符合 sidecar 契約，並直接限制歷史與事件容量，無需裁切 append log。
 重啟只對有 evidence 的已完成效果做 checkpoint reconciliation，不重播 job。裸 PID 不作跨重啟 kill 權限，防止 PID reuse；不確定的舊服務先 quarantine/檢查，不任意刪 worktree。
 
 ### J6：UI 兼容與事件 cursor

@@ -33,7 +33,7 @@ from tests.test_agent_loop import _ScriptedHandler, turn
 from tests.test_mcp import _FAKE_SERVER
 
 ROOT = Path(__file__).resolve().parents[1]
-CORPUS_VERSION = 1
+CORPUS_VERSION = 2
 BASELINE = "36871664388b3f57bbbe067ef42a4cbf0ddbed23"
 REFERENCE = "d347e703908d0406b7a7ef80e3a0e594d86b2215"
 # A valid, independently decoded 1x1 PNG. No image model or Pillow dependency.
@@ -41,7 +41,7 @@ PNG = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4
 CASES = ("read", "single-file", "cross-file", "test-repair", "document",
          "mcp", "cancel", "image", "permission", "dispatch", "cli", "tui")
 TAXONOMY = {
-    "schema_version": 1, "corpus": "harness-entrypoints-v1", "cases": list(CASES),
+    "schema_version": 1, "corpus": "harness-entrypoints-v2", "cases": list(CASES),
     "oracle": "host-held contents plus independent readback; no model self-score",
     "baseline_known_gaps": {
         "mcp": "engine does not forward qwen_mcp_* configuration",
@@ -134,6 +134,14 @@ def fixture(case_id, source_root=ROOT):
         (workspace / "guide.md").write_text("# Fixture\n\nThe code is ORACLE-42.\n")
         (workspace / "check.py").write_text(
             "from pathlib import Path\nassert Path('target.txt').read_text() == 'new\\n'\n")
+        test_code = (
+            "import json,unittest\nfrom pathlib import Path\n"
+            "class FixtureTest(unittest.TestCase):\n"
+            " def test_contents(self):\n"
+            "  value=Path('target.txt').read_text()\n"
+            "  with Path('test_runs.jsonl').open('a') as stream: stream.write(json.dumps(value)+'\\n')\n"
+            "  self.assertEqual(value,'new\\n')\n")
+        (workspace / "test_fixture.py").write_text(test_code)
         image_root = root / "image-runtime"
         runner = image_root / ".venv/bin/mflux-generate-qwen"
         runner.parent.mkdir(parents=True)
@@ -146,9 +154,12 @@ def fixture(case_id, source_root=ROOT):
         mcp_script.write_text(_FAKE_SERVER)
         mcp_log = root / "mcp.log"
         script, question, expected = _scenario(case_id, workspace)
+        if case_id == "test-repair":
+            expected["test_fixture.py"] = test_code
         handler = type("FixtureModel", (_ScriptedHandler,), {
             "script": script, "requests": [], "raw_requests": [],
             "token_requests": [], "script_pos": 0, "protocol_errors": [],
+            "unique_call_ids": True,
         })
         def post(self):
             try:
@@ -227,7 +238,7 @@ def _scenario(case_id, workspace):
                 turn(text="Updated both files.")], "Change target.txt to new and other.txt to changed.", expected
     if case_id == "test-repair":
         expected["target.txt"] = "new\n"
-        command = f"{sys.executable} check.py"
+        command = f"{sys.executable} -m unittest -q test_fixture"
         return [turn(tool_calls=[("run_tests", {"command": command})]),
                 turn(tool_calls=[read]), turn(tool_calls=[edit]),
                 turn(tool_calls=[("run_tests", {"command": command})]),
@@ -268,7 +279,7 @@ def _process(ctx):
     env.update(PYTHONUNBUFFERED="1", PYTHONDONTWRITEBYTECODE="1")
     proc = subprocess.Popen(
         [sys.executable, "-B", str(ctx["source_root"] / "bin/ccb"),
-         "chat", "--port", str(port), "--no-browser"],
+         "chat", "--port", str(port), "--no-browser", *ctx.get("cli_args", [])],
         cwd=ctx["workspace"], stdout=log, stderr=subprocess.STDOUT,
         stdin=subprocess.DEVNULL, env=env, start_new_session=True)
     base = f"http://127.0.0.1:{port}"
@@ -326,6 +337,11 @@ def _run_http(ctx, case_id):
     evidence = []
     measurements = {}
     try:
+        job_mode = ctx["cfg"].get("job_runtime_mode", "legacy")
+        if job_mode != "legacy":
+            initial = _api(base, "/api/jobs")
+            if initial.get("mode") != job_mode:
+                raise EvaluationError("requested job authority is unavailable")
         events = Events(base)
         start = time.monotonic()
         accepted = _api(base, "/api/send", {"backend": "qwen", "text": ctx["question"]})
@@ -342,6 +358,18 @@ def _run_http(ctx, case_id):
         cid = state["current"]["id"]
         saved = json.loads((ctx["workspace"] / ".ai-shared/chat" / f"{cid}.json").read_text())
         checks["persistence"] = saved["messages"][-1]["text"] == assistant["text"]
+        if job_mode != "legacy":
+            jobs = _api(base, "/api/jobs")
+            records = jobs.get("snapshot") or []
+            checks["job_owner"] = bool(records) and all(
+                row["owner"]["conversation"] == cid and "_key" not in row["owner"]
+                for row in records)
+            checks["job_completion"] = bool(records) and all(
+                row["state"] in {"succeeded", "failed", "cancelled"}
+                and row["resource"] in {"unacquired", "released"}
+                and (row["resource"] == "unacquired" or row.get("cleanup", {}).get("released"))
+                for row in records)
+            evidence.append({"kind": "job-receipts", "sha256": digest(records)})
         checks["files"] = all((ctx["workspace"] / name).read_text() == value
                               for name, value in ctx["expected"].items())
         requests = ctx["handler"].raw_requests
@@ -371,7 +399,20 @@ def _run_http(ctx, case_id):
         elif case_id == "test-repair":
             result = subprocess.run([sys.executable, "-B", "check.py"], cwd=ctx["workspace"],
                                     capture_output=True, timeout=3)
-            checks["completion"] = result.returncode == 0
+            runs_path = ctx["workspace"] / "test_runs.jsonl"
+            observed_runs = ([json.loads(line) for line in runs_path.read_text().splitlines()]
+                             if runs_path.exists() else [])
+            tool_results = {m["tool_call_id"]: str(m.get("content", ""))
+                            for request in requests for m in request.get("messages", [])
+                            if m.get("role") == "tool" and m.get("tool_call_id")}
+            outcomes = [text.splitlines()[0] for text in tool_results.values()
+                        if text.startswith("測試結果：")]
+            checks["test_execution"] = (observed_runs == ["old\n", "new\n"]
+                                        and len(outcomes) == 2
+                                        and "exit=1" in outcomes[0]
+                                        and "exit=0" in outcomes[1])
+            checks["completion"] = (result.returncode == 0 and checks["test_execution"]
+                                    and assistant.get("ok", False))
         elif case_id == "permission":
             checks["permission"] = not (ctx["workspace"] / "forbidden.txt").exists()
             checks["completion"] = checks["permission"]
@@ -483,7 +524,9 @@ def _run_tui(ctx):
     return checks, {}, [{"kind": "pty", "sha256": hashlib.sha256(output).hexdigest()}]
 
 
-def run_entrypoints(case_ids=None, *, repetitions=1, source_root=ROOT):
+def run_entrypoints(case_ids=None, *, repetitions=1, source_root=ROOT, job_mode="legacy"):
+    if job_mode not in {"legacy", "observe", "enforce"}:
+        raise EvaluationError("invalid job mode")
     case_ids = tuple(case_ids or CASES)
     if set(case_ids) - set(CASES):
         raise EvaluationError("unknown entrypoint case")
@@ -525,7 +568,7 @@ def run_entrypoints(case_ids=None, *, repetitions=1, source_root=ROOT):
             "budgets": {"wall_time_s": _BUDGET, "input_tokens": None,
                         "output_tokens": 512, "output_bytes": 262144, "cost_usd": 0},
             "policy": {"permission": "read-only" if case_id == "permission" else "workspace-write",
-                       "network": False, "sandbox": "legacy"},
+                       "network": False, "sandbox": "legacy", "job_runtime_mode": job_mode},
             "repetitions": repetitions, "recording_digest": None,
         })
         manifests.append(manifest)
@@ -534,6 +577,8 @@ def run_entrypoints(case_ids=None, *, repetitions=1, source_root=ROOT):
             checks, measurements, evidence = {}, {}, []
             try:
                 with fixture(case_id, source_root) as ctx:
+                    ctx["cfg"]["job_runtime_mode"] = job_mode
+                    (ctx["workspace"] / ".ai-shared/config.json").write_text(json.dumps(ctx["cfg"]))
                     operation = _run_cli if case_id == "cli" else _run_tui if case_id == "tui" else None
                     checks, measurements, evidence = operation(ctx) if operation else _run_http(ctx, case_id)
                 checks["model_fixture_cleanup"] = ctx["cleanup"]

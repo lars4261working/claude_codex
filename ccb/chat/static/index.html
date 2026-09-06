@@ -181,8 +181,8 @@
   #status { margin-left: auto; font-size: 13px; color: var(--dim); display: flex; gap: 8px; align-items: center; }
   #stopBtn { background: var(--err); color: #fff; border: 0; border-radius: 8px; padding: 6px 12px; cursor: pointer; display: none; }
   #inputRow { display: flex; gap: 8px; align-items: flex-end; }
-  #imageJobs { display: none; gap: 6px; margin: 0 0 8px; flex-direction: column; }
-  #imageJobs.on { display: flex; }
+  #imageJobs, #runtimeJobs { display: none; gap: 6px; margin: 0 0 8px; flex-direction: column; }
+  #imageJobs.on, #runtimeJobs.on { display: flex; }
   .jobCard {
     display: flex; align-items: center; gap: 8px; padding: 6px 9px;
     background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
@@ -226,6 +226,7 @@
   <div id="messages"></div>
   <div id="composer">
     <div id="imageJobs"></div>
+    <div id="runtimeJobs" aria-live="polite"></div>
     <div id="controls">
       <div class="seg" id="backendSeg">
         <button data-b="auto" class="auto">自動</button>
@@ -497,6 +498,7 @@ let pendingBubble = null;                       // 進行中的 assistant 泡泡
 let streamMeta = { backend: "claude", model: "" }; // 進行中串流的真實後端（勿用 UI 選取值）
 let autoScroll = true;                          // 使用者捲上去看歷史時暫停自動捲動
 let imageJobs = new Map();                      // process-local 圖片工作快照
+let runtimeJobs = new Map();
 
 const $ = id => document.getElementById(id);
 
@@ -842,7 +844,8 @@ function setBusy(on, label) {
 }
 
 function hasActiveImageJobs() {
-  return [...imageJobs.values()].some(j => j.state === "queued" || j.state === "running");
+  return [...imageJobs.values()].some(j =>
+    ["queued", "running", "stopping", "cleanup_failed"].includes(j.state));
 }
 
 function jobStateText(job) {
@@ -855,18 +858,21 @@ function jobStateText(job) {
     if (preview) return `執行中${preview} · ${Math.round(job.elapsed || 0)}s`;
     return `執行中 · ${Math.round(job.elapsed || 0)}s`;
   }
-  return ({ succeeded: "完成", failed: "失敗", cancelled: "已取消" })[job.state] || job.state;
+  return ({ succeeded: "完成", failed: "失敗", cancelled: "已取消",
+    stopping: "停止並清理中", cleanup_failed: "清理未確認，仍保留容量" })[job.state] || job.state;
 }
 
 function imageJobIsNewer(previous, next) {
   if (!previous) return true;
+  if (["succeeded", "failed", "cancelled"].includes(previous.state)) return false;
   const previousAt = Number(previous.updated_at || 0);
   const nextAt = Number(next.updated_at || 0);
   if (nextAt !== previousAt) return nextAt > previousAt;
   const previousSeq = Number(previous.preview_seq || 0);
   const nextSeq = Number(next.preview_seq || 0);
   if (nextSeq !== previousSeq) return nextSeq > previousSeq;
-  const rank = { queued: 0, running: 1, succeeded: 2, failed: 2, cancelled: 2 };
+  const rank = { queued: 0, running: 1, stopping: 2, cleanup_failed: 2,
+    succeeded: 3, failed: 3, cancelled: 3 };
   return (rank[next.state] || 0) >= (rank[previous.state] || 0);
 }
 
@@ -903,8 +909,66 @@ function renderImageJobs(rows) {
     tray.appendChild(card);
   });
   tray.classList.toggle("on", jobs.length > 0);
-  const active = jobs.find(j => j.state === "running") || jobs.find(j => j.state === "queued");
+  const active = jobs.find(j => ["stopping", "cleanup_failed"].includes(j.state)) ||
+    jobs.find(j => j.state === "running") || jobs.find(j => j.state === "queued");
   if (active) setBusy(true, `圖片 ${jobStateText(active)}`);
+}
+
+function renderRuntimeJobs(rows, reset = false, heartbeat = null) {
+  if (reset) { runtimeJobs.clear(); runtimeJobs.heartbeatAt = null; }
+  if (heartbeat != null) runtimeJobs.heartbeatAt = heartbeat;
+  (rows || []).forEach(job => {
+    if (!job || job.schema_version !== 1 || job.owner.conversation !== currentId) return;
+    const previous = runtimeJobs.get(job.id);
+    if (previous && ["succeeded", "failed", "cancelled", "interrupted"].includes(previous.state)) return;
+    if (!previous || job.revision > previous.revision) runtimeJobs.set(job.id, job);
+  });
+  const terminal = j => ["succeeded", "failed", "cancelled", "interrupted"].includes(j.state);
+  const sorted = [...runtimeJobs.values()].sort((a, b) =>
+    Number(terminal(a)) - Number(terminal(b)) ||
+    Number(!!a.historical) - Number(!!b.historical) || b.submitted_at - a.submitted_at);
+  sorted.slice(128).filter(terminal).forEach(job => runtimeJobs.delete(job.id));
+  const tray = $("runtimeJobs");
+  if (!tray) return;
+  tray.replaceChildren();
+  const labels = {queued: "排隊", running: "執行中", stopping: "停止並清理中",
+    cleanup_failed: "清理未確認，仍保留容量", succeeded: "完成", failed: "失敗",
+    cancelled: "已取消且資源已釋放", interrupted: "上次執行中斷，資源狀態未知"};
+  const kinds = {turn: "回合", shell: "指令", tests: "測試", qwen: "模型請求",
+    worker: "工作代理", mcp_call: "MCP 工具", mcp_session: "MCP 連線"};
+  const visible = sorted.filter(j => !["image", "image_process"].includes(j.kind)).slice(0, 6);
+  visible.forEach(job => {
+    const card = document.createElement("div");
+    card.className = "jobCard";
+    const text = document.createElement("span");
+    text.className = "jobPrompt";
+    text.textContent = `${kinds[job.kind] || job.kind} · ${labels[job.state] || job.state}`;
+    if (job.historical) text.textContent += " · 上次執行的診斷";
+    if (!terminal(job)) {
+      const now = Date.now() / 1000;
+      text.textContent += ` · 已 ${Math.max(0, Math.floor(now - (job.started_at || job.submitted_at)))}s`;
+      if (runtimeJobs.heartbeatAt != null)
+        text.textContent += ` · 控制器 ${Math.max(0, Math.floor(now - runtimeJobs.heartbeatAt))}s 前回應`;
+      if (job.progress?.[0] != null) text.textContent += ` · 進度 ${job.progress[0]}/${job.progress[1] || "?"}`;
+    }
+    text.title = job.id;
+    card.appendChild(text);
+    if (!terminal(job) && (job.cancel_requested_at == null || job.state === "cleanup_failed")) {
+      const cancel = document.createElement("button");
+      const retry = job.state === "cleanup_failed";
+      cancel.textContent = retry ? "重試清理" : "取消";
+      cancel.onclick = async () => {
+        const action = retry ? "retry-cleanup" : "cancel";
+        const result = await api(`/api/jobs/${encodeURIComponent(job.id)}/${action}`, {});
+        if (result.accepted) { cancel.disabled = true; cancel.textContent = retry ? "已要求清理" : "已要求取消"; }
+      };
+      card.appendChild(cancel);
+    }
+    tray.appendChild(card);
+  });
+  tray.classList.toggle("on", visible.length > 0);
+  const pending = sorted.find(j => ["stopping", "cleanup_failed"].includes(j.state));
+  if (pending) setBusy(true, labels[pending.state]);
 }
 
 // ---------------- API ----------------
@@ -972,6 +1036,7 @@ function renderState(st) {
   scrollBottom(true);
   imageJobs = new Map();
   renderImageJobs(st.image_jobs || []);
+  renderRuntimeJobs([...(st.jobs?.snapshot || []), ...(st.jobs?.historical || [])], true, st.jobs?.heartbeat_at);
   setBusy(st.busy, "回覆中…");
   setBackend(backend);
 }
@@ -1016,6 +1081,21 @@ function connectSSE() {
   };
   es.onmessage = (e) => {
     const ev = JSON.parse(e.data);
+    if (ev.type === "job_heartbeat") {
+      if (ev.conv === currentId) renderRuntimeJobs([], false, ev.heartbeat_at);
+      return;
+    }
+    if (ev.type === "job_status") {
+      if (!ev.conv || ev.conv === currentId) setBusy(true, ev.payload);
+      return;
+    }
+    if (ev.type === "job_event" || ev.type === "job_snapshot") {
+      if (!ev.conv || ev.conv === currentId) {
+        renderRuntimeJobs(ev.type === "job_event" ? [ev.job] : [...(ev.snapshot || []), ...(ev.historical || [])],
+                          ev.type === "job_snapshot", ev.heartbeat_at || Date.now() / 1000);
+      }
+      return;
+    }
     if (ev.type === "conv_changed") {          // 其他分頁切換了對話
       if (!busy) api("/api/state").then(renderState);
       return;

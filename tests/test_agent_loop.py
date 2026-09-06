@@ -110,7 +110,8 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
                                                    "content": spec["text"]},
                                          "finish_reason": None}]})
             calls = [
-                {"type": "function", "id": f"call_{i}", "index": i,
+                {"type": "function", "id": (f"call_{index}_{i}" if
+                    getattr(cls, "unique_call_ids", False) else f"call_{i}"), "index": i,
                  "function": {"name": name,
                               "arguments": json.dumps(args, ensure_ascii=False)}}
                 for i, (name, args) in enumerate(spec["tool_calls"])

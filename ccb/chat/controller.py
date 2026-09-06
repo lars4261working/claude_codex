@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from .. import imagegen, imagejobs
@@ -33,6 +34,7 @@ from . import compact as compact_mod
 from . import skills as skills_mod
 from .conversation import BACKENDS, Conversation
 from .engine import TurnControl, run_turn, store_image, store_preview_image
+from ..jobs.runtime import runtime_for
 
 _MODES = ("auto", *BACKENDS)   # auto / claude / codex / qwen
 
@@ -116,6 +118,8 @@ class TuiController:
 
     def __init__(self, project: Project, on_update=None):
         self.project = project
+        self.jobs = runtime_for(project)
+        self.closing = False
         self.chat_dir = project.shared_dir / "chat"
         self.images_dir = self.chat_dir / "images"
         self.on_update = on_update or (lambda: None)
@@ -143,7 +147,7 @@ class TuiController:
         self.live_agent_status: dict = {}
         self.busy = False
         self.busy_lock = threading.Lock()
-        self.control = TurnControl()
+        self.control = TurnControl(self.jobs)
         self.control.ask = self.ask_user
         # 進行中的提問（R-H25）：{question, options, event, answer}
         self._ask = None
@@ -751,6 +755,9 @@ class TuiController:
 
     def generate_image(self, prompt: str) -> None:
         """`/image`：提交一個可查詢／可取消的 serial FIFO 圖片工作。"""
+        if self.closing:
+            self.notify("程式正在清理，暫停接受新工作")
+            return
         prompt = (prompt or "").strip()
         if not prompt:
             self.notify("用法：/image 一隻貓坐在窗台上，逆光，淺景深")
@@ -808,7 +815,11 @@ class TuiController:
                                           f"{snapshot.preview_total or '?'}")
                 else:
                     self._set_live_status(f"圖片 {snapshot.id} 生成中…")
-            elif not finalized.is_set():
+            elif snapshot.state in {imagejobs.STOPPING, imagejobs.CLEANUP_FAILED}:
+                self._set_live_status(f"圖片 {snapshot.id}：停止並清理中" if
+                                      snapshot.state == imagejobs.STOPPING else
+                                      f"圖片 {snapshot.id}：清理未確認，仍保留容量")
+            elif snapshot.state in imagejobs.TERMINAL_STATES and not finalized.is_set():
                 finalized.set()
                 self._finalize_image_job(conv, prompt, activities, snapshot)
             self._touch()
@@ -816,7 +827,9 @@ class TuiController:
         try:
             submitted = imagejobs.default_manager().submit(
                 mode="generate", prompt=prompt, source_count=0,
-                runner=runner, on_update=updated)
+                runner=runner, on_update=updated, job_manager=self.jobs,
+                job_owner=(self.jobs.owner(conv.id, "turn-" + uuid.uuid4().hex[:16])
+                           if self.jobs else None))
         except Exception as exc:  # noqa: BLE001 — scheduler boundary
             with self.busy_lock:
                 self.busy = bool(self._image_job_ids)
@@ -829,6 +842,9 @@ class TuiController:
 
     def inpaint_image(self, source_raw: str, mask_raw: str, prompt: str) -> None:
         """Submit a Qwen per-step latent-mask edit from source, mask and prompt."""
+        if self.closing:
+            self.notify("程式正在清理，暫停接受新工作")
+            return
         prompt = (prompt or "").strip()
         try:
             source = Path(source_raw).expanduser().resolve()
@@ -900,7 +916,11 @@ class TuiController:
                                           f"{snapshot.total} 步")
                 else:
                     self._set_live_status(f"遮罩重繪 {snapshot.id} 執行中…")
-            elif not finalized.is_set():
+            elif snapshot.state in {imagejobs.STOPPING, imagejobs.CLEANUP_FAILED}:
+                self._set_live_status(f"圖片 {snapshot.id}：停止並清理中" if
+                                      snapshot.state == imagejobs.STOPPING else
+                                      f"圖片 {snapshot.id}：清理未確認，仍保留容量")
+            elif snapshot.state in imagejobs.TERMINAL_STATES and not finalized.is_set():
                 finalized.set()
                 self._finalize_image_job(
                     conv, prompt, activities, snapshot,
@@ -912,7 +932,9 @@ class TuiController:
         try:
             submitted = imagejobs.default_manager().submit(
                 mode="fill", prompt=prompt, source_count=1,
-                runner=runner, on_update=updated)
+                runner=runner, on_update=updated, job_manager=self.jobs,
+                job_owner=(self.jobs.owner(conv.id, "turn-" + uuid.uuid4().hex[:16])
+                           if self.jobs else None))
         except Exception as exc:  # noqa: BLE001 — scheduler boundary
             with self.busy_lock:
                 self.busy = bool(self._image_job_ids)
@@ -983,7 +1005,7 @@ class TuiController:
             self._touch()
 
     def image_job_lines(self) -> list[str]:
-        manager = imagejobs.default_manager()
+        manager = imagejobs.control_manager()
         rows = [manager.get(job_id) for job_id in reversed(self._image_job_owned)]
         rows = [row for row in rows if row is not None]
         if not rows:
@@ -1005,8 +1027,44 @@ class TuiController:
                          f"{row.prompt_summary}{preview}")
         return lines
 
+    def job_lines(self, job_id: str = "") -> list[str]:
+        if self.jobs is None:
+            return self.image_job_lines()
+        owner = self.jobs.owner(self.conv.id)
+        rows = ([self.jobs.get(owner, job_id)] if job_id else self.jobs.list(owner))
+        rows = [row.as_dict() for row in rows if row is not None]
+        rows.extend(row for row in self.jobs.history if
+                    row.get("owner", {}).get("conversation") == self.conv.id and
+                    (not job_id or row["id"] == job_id))
+        labels = {"queued": "排隊", "running": "執行中", "stopping": "停止並清理中",
+                  "cleanup_failed": "清理未確認，仍保留容量", "succeeded": "完成",
+                  "failed": "失敗", "cancelled": "已取消且資源已釋放",
+                  "interrupted": "上次執行中斷，資源狀態未知"}
+        return [f"{row['id']}　{row['kind']}　{labels.get(row['state'], row['state'])}"
+                + ("　上次執行的診斷" if row.get("historical") else "")
+                + (f"　{row['progress'][0]}/{row['progress'][1] or '?'}"
+                   if row.get("progress", [None])[0] is not None else "")
+                + ("　診斷寫入失敗" if row.get("diagnostics_error") else "")
+                for row in rows[:20]] or ["目前對話沒有符合的工作"]
+
+    def cancel_job(self, job_id: str = "latest") -> None:
+        if self.jobs is None:
+            self.cancel_image_job(job_id)
+            return
+        owner = self.jobs.owner(self.conv.id)
+        target = (job_id or "latest").strip()
+        if target == "latest":
+            rows = self.jobs.list(owner, active_only=True)
+            target = next((row.id for row in rows if row.cancel_requested_at is None), "")
+        if target and self.jobs.cancel(owner, target):
+            self.notify(f"已收到取消要求：{target}；等待資源清理")
+        elif target and self.jobs.retry_cleanup(owner, target):
+            self.notify(f"已重新要求釋放資源：{target}")
+        else:
+            self.notify("找不到目前對話的可取消工作，或已在取消中")
+
     def cancel_image_job(self, job_id: str = "latest") -> None:
-        manager = imagejobs.default_manager()
+        manager = imagejobs.control_manager()
         target = (job_id or "latest").strip()
         if target == "latest":
             target = next((value for value in reversed(self._image_job_owned)
@@ -1536,12 +1594,15 @@ class TuiController:
 
     def _run_background(self, status: str, work) -> None:
         """跑一件會花時間的事，期間鎖住 busy（跟送訊息共用同一把鎖）。"""
+        if self.closing:
+            self.notify("程式正在清理，暫停接受新工作")
+            return
         with self.busy_lock:
             if self.busy:
                 self.notify("上一件事還在處理中，請稍候或 /stop")
                 return
             self.busy = True
-            self.control = TurnControl()
+            self.control = TurnControl(self.jobs)
         self.control.ask = self.ask_user
         self.turn_started = time.time()
         self._set_live_status(status)
@@ -1573,13 +1634,16 @@ class TuiController:
     # ------------------------------------------------------------ 送訊息
 
     def submit(self, text: str) -> bool:
+        if self.closing:
+            self.notify("程式正在清理，暫停接受新工作")
+            return False
         with self.busy_lock:
             if self.busy:
                 self.notices.append("上一則還在處理中，請稍候或 /stop")
                 self._touch()
                 return False
             self.busy = True
-            self.control = TurnControl()
+            self.control = TurnControl(self.jobs)
         self.control.ask = self.ask_user
         self.pending_user = text
         # 本回合開始的時刻。本機模型一輪可能要好幾分鐘，畫面上不顯示已經跑多久，
@@ -1668,6 +1732,8 @@ class TuiController:
             self._set_live_status(str(ev["payload"]))
         elif etype == "status":
             self._set_live_status(str(ev.get("payload") or "處理中…"))
+        elif etype == "job_status":
+            self.status = str(ev.get("payload") or "清理中…")
         elif etype == "agent_status":
             payload = ev.get("payload")
             if isinstance(payload, dict):
@@ -1715,10 +1781,12 @@ class TuiController:
     def stop(self) -> None:
         if self.busy:
             if self._image_job_ids:
-                manager = imagejobs.default_manager()
+                manager = imagejobs.control_manager()
                 running = next((job_id for job_id in reversed(self._image_job_owned)
                                 if (manager.get(job_id) is not None and
-                                    manager.get(job_id).state == imagejobs.RUNNING)), "")
+                                    manager.get(job_id).state in {
+                                        imagejobs.RUNNING, imagejobs.STOPPING,
+                                        imagejobs.CLEANUP_FAILED})), "")
                 if running:
                     manager.cancel(running)
                     self.status = f"圖片 {running} 停止並清理中…"
@@ -1735,6 +1803,26 @@ class TuiController:
             self.status = "停止中…"
             self.notices.append("已要求停止")
             self._touch()
+
+    def request_quit(self) -> None:
+        if self.closing:
+            return
+        self.closing = True
+        if not self.busy and (self.jobs is None or not self.jobs.list(
+                self.jobs.owner(self.conv.id), active_only=True)):
+            self.should_quit = True
+            self._touch()
+            return
+        self.stop()
+        from ..jobs.shutdown import drain_shutdown
+        def waiting():
+            self.status = "結束中：等待資源清理；仍可用 /jobs、/cancel 查詢與操作"
+            self._touch()
+        def finish():
+            drain_shutdown(self.jobs, on_wait=waiting)
+            self.should_quit = True
+            self._touch()
+        threading.Thread(target=finish, name="ccb-tui-shutdown", daemon=True).start()
 
     # ------------------------------------------------------------ 模型 / 權限選單
 
@@ -1885,6 +1973,9 @@ class TuiController:
              for job_id in reversed(self._image_job_owned)
              if job_id in self._image_job_ids and job_id in self._image_previews),
             None)
+        jobs = (self.jobs.list(self.jobs.owner(self.conv.id), active_only=True)
+                if self.jobs else [])
+        cleanup_pending = next((row for row in jobs if row.state == "cleanup_failed"), None)
         return {
             "mode": self.mode,
             "model": self.model,
@@ -1892,7 +1983,9 @@ class TuiController:
             "sandbox": self.sandbox,
             "effort": self.status_effort(),
             "busy": self.busy,
-            "status": self.status,
+            "status": (f"{cleanup_pending.kind} 清理未確認，仍保留容量"
+                       if cleanup_pending else self.status),
+            "jobs": [row.as_dict() for row in jobs],
             "title": self.conv.title or "（新對話）",
             # 使用者會在不同專案間切換（claude_codex、mlx-lm…），
             # 標題列只顯示對話標題的話，看不出自己現在在哪個資料夾動手。

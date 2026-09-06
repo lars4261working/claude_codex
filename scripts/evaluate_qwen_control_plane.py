@@ -203,7 +203,7 @@ def command_entrypoints(args) -> int:
     if args.output and Path(args.output).exists():
         raise EvaluationError("experiment output already exists; choose a new path")
     report = run_entrypoints(args.case, repetitions=args.repetitions,
-                             source_root=args.source_root)
+                             source_root=args.source_root, job_mode=args.job_mode)
     if args.output:
         try:
             _atomic_json(args.output, report, overwrite=False)
@@ -273,6 +273,7 @@ def parser() -> argparse.ArgumentParser:
     entries = sub.add_parser("entrypoints", help="run scripted product-entrypoint effects (no model)")
     entries.add_argument("--case", action="append", default=[])
     entries.add_argument("--repetitions", type=int, default=1)
+    entries.add_argument("--job-mode", choices=("legacy", "observe", "enforce"), default="legacy")
     entries.add_argument("--source-root", default=str(REPO_ROOT),
                          help="ccb checkout to execute; fixtures remain runner-owned")
     entries.add_argument("--list", action="store_true")

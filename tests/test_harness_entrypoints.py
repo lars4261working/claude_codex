@@ -33,6 +33,15 @@ class EntrypointEffectsTest(unittest.TestCase):
         self.assertFalse(checks["dispatch"])
         self.assertTrue(ctx["cleanup"])
 
+    def test_repair_without_actual_test_execution_cannot_pass(self):
+        with fixture("test-repair") as ctx:
+            ctx["handler"].script = [step for step in ctx["handler"].script
+                                     if not any(name == "run_tests" for name, _ in step["tool_calls"])]
+            checks, _, _ = _run_http(ctx, "test-repair")
+        self.assertTrue(checks["files"])
+        self.assertFalse(checks["test_execution"])
+        self.assertFalse(checks["completion"])
+
     def test_changed_workspace_expectations_cannot_fool_host_readback(self):
         with fixture("read") as ctx:
             (ctx["workspace"] / "target.txt").write_text("cheated\n")
@@ -74,4 +83,3 @@ class EntrypointEffectsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
