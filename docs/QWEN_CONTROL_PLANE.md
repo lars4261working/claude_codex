@@ -193,7 +193,9 @@ fixture 使用新建暫存專案，不寫目前專案的 .ai-shared，也不自�
 PTY 送訊息、Web DOM／瀏覽器草稿保留、Job／registry／模型能力模式與 S/M 回退。
 `tests.harness_models` 和 `tests.harness_sandbox` 的 `--experiment-output` 匯出同一
 封套，可直接交給上述 `experiment-metrics`。S 的通過案例是「拒絕未完整隔離」，
-原生 sandbox release 與外部框架 live 比較仍未完成。
+這是當時的驗收範圍。2026-09-07 後續加入已驗證的
+[Podman OCI 隔離](PROCESS_SANDBOX.md)及
+[外部框架真模型 runner](HARNESS_COMPARISON.md)；新結果獨立保存，沒有回填舊 baseline。
 
 `replay` 的 acceptable next action 是集合，不要求一模一樣的字串。`metrics` 回報
 routing correctness、trajectory validity、evidence precision/coverage、repeat rate、

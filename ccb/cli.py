@@ -56,6 +56,11 @@ def main(argv: list[str] | None = None) -> int:
         project._tool_registry_override = args.tool_registry
     if args.command in {"chat", "tui"} and args.process_sandbox is not None:
         project._process_sandbox_override = args.process_sandbox
+    if args.command in {"chat", "tui"}:
+        for key in ("provider", "image", "connection"):
+            value = getattr(args, "sandbox_" + key)
+            if value is not None:
+                setattr(project, "_sandbox_" + key + "_override", value)
     if args.command in {"chat", "tui"} and args.model_capabilities is not None:
         project._model_capabilities_override = args.model_capabilities
     # status 唯讀，不自動建立；其餘使用指令會自動建立 .ai-shared/（像 claude/codex 一樣即開即用）
@@ -476,6 +481,9 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="本次啟動的模型能力模式；不改原生設定或載入模型探測")
     p.add_argument("--process-sandbox", choices=("legacy", "required"),
                    help="程序隔離要求；原生限制未通過時 required 拒絕執行")
+    p.add_argument("--sandbox-provider", choices=("native", "podman"), help="隔離 provider；podman 使用明示 Linux runtime")
+    p.add_argument("--sandbox-image", help="已安裝的 ccb sandbox ABI image；不自動下載")
+    p.add_argument("--sandbox-connection", help="既有本機 Podman connection 名稱")
     p.add_argument("--tool-registry", choices=("legacy", "observe", "enforce"),
                    help="本次啟動的工具註冊模式；enforce 需要 --job-runtime enforce")
     p.add_argument("--job-runtime", choices=("legacy", "observe", "enforce"),
@@ -486,6 +494,9 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="本次啟動的模型能力模式；不改原生設定或載入模型探測")
     p.add_argument("--process-sandbox", choices=("legacy", "required"),
                    help="程序隔離要求；原生限制未通過時 required 拒絕執行")
+    p.add_argument("--sandbox-provider", choices=("native", "podman"), help="隔離 provider；podman 使用明示 Linux runtime")
+    p.add_argument("--sandbox-image", help="已安裝的 ccb sandbox ABI image；不自動下載")
+    p.add_argument("--sandbox-connection", help="既有本機 Podman connection 名稱")
     p.add_argument("--tool-registry", choices=("legacy", "observe", "enforce"),
                    help="本次啟動的工具註冊模式；enforce 需要 --job-runtime enforce")
     p.add_argument("--no-splash", action="store_true",

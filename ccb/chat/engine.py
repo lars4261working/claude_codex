@@ -492,6 +492,7 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
                 "qwen_tool_names", "qwen_dynamic_tools", "qwen_bash_denylist",
                 "qwen_tool_registry_mode",
                 "qwen_process_sandbox",
+                "qwen_sandbox_provider", "qwen_sandbox_image", "qwen_sandbox_connection",
                 "qwen_extra_roots",
                 "qwen_project_memory", "qwen_max_iterations",
                 "qwen_turn_timeout", "qwen_tool_output_chars",
@@ -524,6 +525,10 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
         sandbox_override = getattr(project, "_process_sandbox_override", None)
         if sandbox_override is not None:
             backend_options["qwen"]["qwen_process_sandbox"] = sandbox_override
+        for key in ("provider", "image", "connection"):
+            value = getattr(project, "_sandbox_" + key + "_override", None)
+            if value is not None:
+                backend_options["qwen"]["qwen_sandbox_" + key] = value
         # Qwen 的 generate_image 工具是同一套設定，不該只屬於其中一邊。
         backend_options["image"] = {
             key: cfg.get(key) for key in (

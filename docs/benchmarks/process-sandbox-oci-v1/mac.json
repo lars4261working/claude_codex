@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "kind": "native-oci-release-gates",
+  "execution_mode": "scripted",
+  "model_trials": 0,
+  "platform": {
+    "os": "Darwin",
+    "release": "25.4.0",
+    "arch": "arm64"
+  },
+  "engine": "{\"Client\":{\"APIVersion\":\"6.1.0\",\"Version\":\"6.1.0\",\"GoVersion\":\"go1.26.5\",\"GitCommit\":\"\",\"BuiltTime\":\"Thu Aug 13 01:04:26 2026\",\"Built\":1786554266,\"BuildOrigin\":\"brew\",\"OsArch\":\"darwin/arm64\",\"Os\":\"darwin\"},\"Server\":{\"APIVersion\":\"6.1.0\",\"Version\":\"6.1.0\",\"GoVersion\":\"go1.26.5-X:nodwarf5\",\"GitCommit\":\"cade97a52ebdf9dbf9e81de8009015776837a074\",\"BuiltTime\":\"Wed Aug 12 08:00:00 2026\",\"Built\":1786492800,\"OsArch\":\"linux/arm64\",\"Os\":\"linux\"}}\n",
+  "image_id": "7b7af1b68e695b44f35cee0d294dde328ea5e316577a6a3b38818c814442bfaf",
+  "checks": {
+    "python-node-cache-fork-exec": true,
+    "outside-and-protected-denied": true,
+    "ipv4-ipv6-tcp-udp-unix-socketpair-denied": true,
+    "env-fd-pid-privilege-isolation": true,
+    "root-exits-setsid-closed-pipe-daemon-drained": true,
+    "nonzero-once-and-published": true,
+    "symlink-output-rejected": true,
+    "timeout-no-publication": true,
+    "cancel-no-publication": true,
+    "run-tests-shares-sandbox": true,
+    "extra-root-readable-not-writable": true,
+    "external-gitdir-in-extra-root-excluded": true,
+    "inheritable-host-fd-and-secret-excluded": true,
+    "concurrent-host-hardlink-refuses-publication": true,
+    "cli-http-sse-required": true,
+    "cli-jobs-drained": true,
+    "rollback-reads-conversation": true,
+    "rollback-runs-once-after-drain": true,
+    "tui-required": true
+  },
+  "gate_pass": true,
+  "receipt_digest": "e0465b00781d7151696e4199098f6554b958ffc011c0bcdc9e0a4ae24398fb57",
+  "raw_sha256": "2377987323cad93bde3451d5559994b8a59f165d32415630b4c70db9ba06e5fe"
+}

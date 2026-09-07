@@ -496,6 +496,14 @@ class MlxClient:
                 raise ClientError("已由使用者停止") from exc
             raise ClientError(f"串流中斷：{exc}") from exc
 
+        if self.closed:
+            raise ClientError("已由使用者停止")
+        if not result.saw_done and result.finish_reason not in {
+                "stop", "length", "tool_calls", "function_call", "content_filter"}:
+            # EOF after HTTP 200 can be a disconnected proxy/server, including
+            # a stream that never produced a single token. Do not dispatch
+            # buffered calls or treat an earlier planning message as completion.
+            raise ClientError("串流中斷：尚未收到完成標記（finish_reason 或 [DONE]）")
         text = "".join(chunks)
         result.reasoning = "".join(reasoning)
         if native_calls:

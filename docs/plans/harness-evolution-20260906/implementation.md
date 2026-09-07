@@ -1,5 +1,11 @@
 # Harness 實作交付紀錄
 
+2026-09-07 更新：S 已加入明示 Podman/Linux execution-copy provider，Mac client
+與 Linux VM 內原生 runner 各通過 19 項 gate；E 完成 pinned dsh 的協定、重播與
+24 次真模型比較。最新結果見 [shell 驗收](../../benchmarks/process-sandbox-oci-v1/README.md)
+及 [live 比較](../../benchmarks/harness-live-v1/README.md)。下方 2026-09-06 表格是
+前一階段的歷史狀態；先前失敗與未執行紀錄保留。
+
 日期：2026-09-06。使用者在規劃後已授權開始實作。本機隔離分支為
 `impl/harness-evolution-20260906`；驗收後以 fast-forward 整合主專案，未推送遠端。
 

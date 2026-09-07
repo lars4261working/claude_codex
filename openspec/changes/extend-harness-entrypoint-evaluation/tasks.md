@@ -25,12 +25,12 @@
 
 ## 4. 外部 adapter 與 live 比較；不阻塞以上基礎
 
-- [ ] 4.1 在實作當時核對並 pin dsh commit/runtime 與相容 provider；建立可選 adapter，缺席時維持 ccb runner 可用。（E4）
-- [ ] 4.2 用現有測試 endpoint 驗證文字、tool-call/result、error、cancel 協定；MLX/parser 不相容時保留 unsupported 並記 root cause。（E4）
+- [x] 4.1 在實作當時核對並 pin dsh commit/runtime 與相容 provider；建立可選 adapter，缺席時維持 ccb runner 可用。（E4）
+- [x] 4.2 用現有測試 endpoint 驗證文字、tool-call/result、error、cancel 協定；MLX/parser 不相容時保留 unsupported 並記 root cause。（E4）
 - [x] 4.3 實作 manifest admission：同模型、policy、預算和效果對齊；產品預設與共同工具介面兩種實驗分組。（E4）
-- [ ] 4.4 驗證 replay 記錄可重跑且不計為新模型樣本；錄製來源與 adapter identity 可追溯。（E2）
-- [ ] 4.5 在有明確 live 設定、現有可用模型與預算後執行配對 trial；不具備條件時此 task 保持未完成，不以 scripted 替代。（E2/E4）
-- [ ] 4.6 依足夠重複次數與交錯順序產出對照結論，缺 seed/token/cost 明示；live gate 不回填到舊 2×2 gate，除非契約完全相符。（E4/E5）
+- [x] 4.4 驗證 replay 記錄可重跑且不計為新模型樣本；錄製來源與 adapter identity 可追溯。（E2）
+- [x] 4.5 在有明確 live 設定、現有可用模型與預算後執行配對 trial；不具備條件時此 task 保持未完成，不以 scripted 替代。（E2/E4）
+- [x] 4.6 依足夠重複次數與交錯順序產出對照結論，缺 seed/token/cost 明示；live gate 不回填到舊 2×2 gate，除非契約完全相符。（E4/E5）
 
 ## 5. 相容、文件與結案
 

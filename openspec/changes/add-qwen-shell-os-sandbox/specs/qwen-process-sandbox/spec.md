@@ -45,12 +45,22 @@ Required SHALL 要求對應 J/T enforce 路徑已驗收且啟用；初始 filesy
 
 ### Requirement: S3 Platform support requires native capability verification
 
-系統 SHALL 先實作並以原生 fixture 驗證 macOS Seatbelt provider。Linux provider SHALL 使用明確且可信的 bwrap 與實際 namespace probe，通過 native gates 後才可宣稱支援；首版 Landlock fallback 與 Windows SHALL 回報 unavailable。既有 worker 的嚴格 Seatbelt 政策 MUST 保留。
+系統 SHALL 保留 macOS Seatbelt 的實測限制，並提供由 host 明確指定的 Podman OCI provider 作完整隔離路線。Mac 的 OCI provider SHALL 使用已存在的本機 Linux VM，Linux SHALL 使用本機 engine；只有在真實 kernel/file/network/process gates 通過後才可宣稱支援。未通過 gate 的原生 bwrap、Landlock fallback 與 Windows SHALL 回報 unavailable。既有 worker 的嚴格 Seatbelt 政策 MUST 保留。
 
 #### Scenario: Generic Mac tests need fork and runtime files
 
 - **WHEN** 在受支援的 macOS 以 required 執行已授權的小型 Python 或 npm 測試
-- **THEN** 僅開放該 policy 所需 runtime、workspace、scratch，合法工作可完成且受保護路徑仍被拒絕；worker 政策不因此放寬。
+- **THEN** 僅開放所選 image 的已宣告 Linux runtime、workspace copy 與 scratch，合法工作可完成且受保護路徑仍被拒絕；介面明示 Linux ABI，worker 政策不因此放寬。
+
+#### Scenario: Execution copy returns a workspace change
+
+- **WHEN** OCI 命令結束並準備回寫其檔案效果
+- **THEN** host 先確認 warden 已清除 namespace 後代、驗證有界 archive 與 baseline／current identities，再以安全的 atomic replace 發布；遇到 concurrent edit、alias 或 protected path 時拒絕發布，取消或 timeout 不發布。
+
+#### Scenario: A detached descendant closes all pipes
+
+- **WHEN** OCI 內子程序 setsid/reparent 並關閉所有傳輸 pipe
+- **THEN** container namespace/cgroup 的移除仍回收該子程序；engine 無法確認移除時 Job 保持 cleanup_failed，不以 client 程序退出代替證據。
 
 #### Scenario: Linux binary exists but namespaces are disabled
 

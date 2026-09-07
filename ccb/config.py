@@ -111,6 +111,9 @@ DEFAULTS = {
     "job_runtime_mode": "legacy",
     "qwen_tool_registry_mode": "legacy",
     "qwen_process_sandbox": "legacy",
+    "qwen_sandbox_provider": "native",
+    "qwen_sandbox_image": "localhost/ccb-shell:1",
+    "qwen_sandbox_connection": "",
     "model_capabilities_mode": "legacy",
     "model_capability_metadata": "",
     # 預設離線——這是「對話不離開這台 Mac」承諾的一部分。開啟後 curl / git

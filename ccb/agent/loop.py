@@ -190,6 +190,9 @@ class LoopConfig:
     task_ownership: TaskOwnership | None = None
     tool_registry_mode: str = "legacy"
     process_sandbox_mode: str = "legacy"
+    process_sandbox_provider: str = "native"
+    process_sandbox_image: str = "localhost/ccb-shell:1"
+    process_sandbox_connection: str = ""
 
 
 @dataclass
@@ -374,6 +377,9 @@ def _run_agent_loop(client, workspace, messages, specs, config, emit, is_stopped
                       read_version_ledger=config.read_version_ledger,
                       task_ownership=config.task_ownership)
     ctx.process_sandbox_mode = config.process_sandbox_mode
+    ctx.process_sandbox_provider = config.process_sandbox_provider
+    ctx.process_sandbox_image = config.process_sandbox_image
+    ctx.process_sandbox_connection = config.process_sandbox_connection
     tool_runtime.bind(ctx, specs)
     deadline = time.time() + config.turn_timeout
     explore_calls = 0

@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "kind": "native-oci-release-gates",
+  "execution_mode": "scripted",
+  "model_trials": 0,
+  "platform": {
+    "os": "Linux",
+    "release": "7.1.4-200.fc44.aarch64",
+    "arch": "aarch64"
+  },
+  "engine": "{\"Client\":{\"APIVersion\":\"6.1.0\",\"Version\":\"6.1.0\",\"GoVersion\":\"go1.26.5-X:nodwarf5\",\"GitCommit\":\"cade97a52ebdf9dbf9e81de8009015776837a074\",\"BuiltTime\":\"Wed Aug 12 08:00:00 2026\",\"Built\":1786492800,\"BuildOrigin\":\"Copr: packit/podman-container-tools-podman-29481\",\"OsArch\":\"linux/arm64\",\"Os\":\"linux\"}}\n",
+  "image_id": "7b7af1b68e695b44f35cee0d294dde328ea5e316577a6a3b38818c814442bfaf",
+  "checks": {
+    "python-node-cache-fork-exec": true,
+    "outside-and-protected-denied": true,
+    "ipv4-ipv6-tcp-udp-unix-socketpair-denied": true,
+    "env-fd-pid-privilege-isolation": true,
+    "root-exits-setsid-closed-pipe-daemon-drained": true,
+    "nonzero-once-and-published": true,
+    "symlink-output-rejected": true,
+    "timeout-no-publication": true,
+    "cancel-no-publication": true,
+    "run-tests-shares-sandbox": true,
+    "extra-root-readable-not-writable": true,
+    "external-gitdir-in-extra-root-excluded": true,
+    "inheritable-host-fd-and-secret-excluded": true,
+    "concurrent-host-hardlink-refuses-publication": true,
+    "cli-http-sse-required": true,
+    "cli-jobs-drained": true,
+    "rollback-reads-conversation": true,
+    "rollback-runs-once-after-drain": true,
+    "tui-required": true
+  },
+  "gate_pass": true,
+  "receipt_digest": "0b73627e77cbe6bd86b5486401a42307476d49e61eb6acc2022038254b760bc5",
+  "raw_sha256": "aaa9c5607025efe11d5655f3c6524884e33e0528cbb217a59976c0129cc2e83c"
+}

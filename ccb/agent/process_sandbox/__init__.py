@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import tempfile
+import threading
 from dataclasses import replace
 from pathlib import Path
 
@@ -19,7 +20,8 @@ from .providers import provider_for, runtime_roots, unconfined_report
 
 _POLICY_ARGS = frozenset({"sandbox", "profile", "sandbox_profile", "wrapper", "argv",
                           "mounts", "env", "environment", "runtime_roots", "read_roots",
-                          "network", "allow_network", "permission", "owner"})
+                          "network", "allow_network", "permission", "owner",
+                          "sandbox_provider", "sandbox_image", "sandbox_connection"})
 
 
 def validate_mode(mode, registry_mode):
@@ -42,28 +44,46 @@ class ScratchLease:
         self.path = None
         self._acquired = False
         self._issues = ()
+        self._lock = threading.RLock()
+        self._worker = None
 
-    def acquire(self):
-        self.path = Path(tempfile.mkdtemp(prefix="ccb-process-sandbox-")).resolve()
+    def acquire(self, *, parent=None):
+        self.path = Path(tempfile.mkdtemp(prefix="ccb-process-sandbox-", dir=parent)).resolve()
         self._acquired = True
         for name in ("cache", "tmp", "home"):
             (self.path / name).mkdir(mode=0o700)
         return self.path
 
     def cleanup(self):
-        if self.path is not None:
+        with self._lock:
+            if self.path is not None:
+                try:
+                    shutil.rmtree(self.path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    self._issues = ("scratch_cleanup_failed",)
+                    raise
+            self._issues = ()
+
+    def release_after(self, job):
+        """Child settlement is asynchronous; own the deferred cleanup worker."""
+        def release():
+            while not job.children_ready():
+                threading.Event().wait(.02)
             try:
-                shutil.rmtree(self.path)
-            except FileNotFoundError:
-                pass
+                self.cleanup()
             except OSError:
-                self._issues = ("scratch_cleanup_failed",)
-                raise
-        self._issues = ()
+                pass  # The held lease remains visible and supports retry.
+        with self._lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(target=release, name="sandbox-scratch-cleanup", daemon=True)
+                self._worker.start()
 
     def report(self):
         return CleanupReport("sandbox-scratch", acquired=self._acquired,
-            handles_released=self.path is None or not self.path.exists(), issues=self._issues)
+            handles_released=self.path is None or not self.path.exists(),
+            threads_quiescent=self._worker is None or not self._worker.is_alive(), issues=self._issues)
 
 
 def _protected(root):
@@ -106,7 +126,7 @@ def _validate_roots(root, readonly, runtimes):
 
 
 def _request(ctx, process, scratch):
-    roots = runtime_roots()
+    roots = () if ctx.process_sandbox_provider == "podman" else runtime_roots()
     workspace = ctx.workspace
     _validate_roots(workspace.root, workspace.extra_roots, roots)
     env = {key: os.environ[key] for key in ("LANG", "LC_ALL", "LC_CTYPE", "TZ") if key in os.environ}
@@ -142,21 +162,40 @@ def run_sandboxed(ctx, process, *, env_updates=None):
     if env_updates:
         raise SandboxError(ErrorCode.DENIED, "required 測試不得以命令前綴覆寫 host 環境")
     with child_job("sandbox") as job:
+        plan = None
         scratch = ScratchLease()
         body_returned = False
         def retry_scratch():
-            if body_returned and job.children_ready():
-                scratch.cleanup()
+            if body_returned:
+                scratch.release_after(job)
         job.attach(ResourceLease("sandbox-scratch", scratch.report, retry_scratch))
-        handed_to_process = False
         try:
-            request = _request(ctx, process, scratch.acquire())
-            plan = provider_for().plan(request)
+            # OCI publication stages must share the workspace filesystem and
+            # remain under this already-registered lease even if stage deletion
+            # fails. Native providers retain their existing scratch placement.
+            parent = ctx.workspace.root.parent if ctx.process_sandbox_provider == "podman" else None
+            request = _request(ctx, process, scratch.acquire(parent=parent))
+            if ctx.process_sandbox_provider == "podman":
+                from .oci import PodmanProvider
+                provider = PodmanProvider(image=ctx.process_sandbox_image, connection=ctx.process_sandbox_connection)
+            elif ctx.process_sandbox_provider == "native":
+                provider = provider_for()
+            else:
+                raise SandboxError(ErrorCode.DEPENDENCY, "qwen_sandbox_provider 必須是 native 或 podman")
+            plan = provider.plan(request)
             job.correlate(policy_digest=plan.report.policy_digest, sandbox_backend=plan.report.backend)
             _record(ctx, plan.report)
             plan.admit()
             if job.cancelled or (ctx.should_stop and ctx.should_stop()):
                 raise SandboxError(ErrorCode.DENIED, "sandbox 已於 spawn 前取消", plan.report)
+            if callable(getattr(type(provider), "execute", None)):
+                result = provider.execute(plan, process, ctx.should_stop)
+                if not result.cleanup.released:
+                    raise SandboxError(ErrorCode.CLEANUP, "OCI control process 尚未釋放", plan.report)
+                status = "stopped" if result.stopped else "timed-out" if result.timed_out else (
+                    "command-failed" if result.returncode else "completed")
+                _record(ctx, replace(plan.report, status=status))
+                return result
             wrapped = replace(process, argv=plan.argv, env=dict(request.environment))
             startup = {"confirmed": False}
             def after_cleanup():
@@ -171,7 +210,6 @@ def run_sandboxed(ctx, process, *, env_updates=None):
                     except OSError:
                         pass
                 scratch.cleanup()
-            handed_to_process = True
             try:
                 result = run_process(wrapped, should_stop=ctx.should_stop,
                                      after_cleanup=after_cleanup)
@@ -189,6 +227,8 @@ def run_sandboxed(ctx, process, *, env_updates=None):
             _record(ctx, replace(plan.report, status=status))
             return result
         except SandboxError as exc:
+            if exc.report is None and plan is not None:
+                exc.report = plan.report
             if exc.report is None:
                 fallback = replace(unconfined_report(), mode="required", required=("fs_read", "fs_write"),
                                    status=str(exc.code), issues=(str(exc),))
@@ -198,5 +238,4 @@ def run_sandboxed(ctx, process, *, env_updates=None):
             raise
         finally:
             body_returned = True
-            if not handed_to_process or job.children_ready():
-                scratch.cleanup()
+            scratch.release_after(job)

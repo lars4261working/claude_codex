@@ -1,107 +1,128 @@
 # Parent shell and test isolation
 
-The common sandbox interface is implemented; **native `required` execution is
-not released**. On the tested macOS 26.4.1 host, a concurrent hardlink replacement
-can expose an external inode through a writable workspace path. The OS policy
-does not close this race even with the sandbox's own `file-link` operation
-denied. Read/write axes remain partial and required admission rejects the
-command before spawn. A preflight scan is explicitly not considered a fix.
+`podman` is the complete, opt-in provider for parent `run_bash` and `run_tests`.
+It was validated on macOS arm64 with a local Linux VM and directly inside that
+Linux VM with its local engine. Commands run with a **Linux Python/Node runtime**.
+The native Seatbelt and bubblewrap candidates retain their earlier refusal;
+Windows and untested image architectures remain unavailable.
 
-The default `qwen_process_sandbox=legacy` preserves the existing command/path
-rules. This is a soft boundary. J process supervision and T tool permissions
-remain useful independently of native file isolation.
+## Enable it
 
-## Modes and scope
+The default remains `legacy`. Install Podman, start an existing local machine
+(on macOS), and build the supplied image explicitly:
 
 ```sh
-bin/ccb chat --job-runtime enforce --tool-registry enforce --process-sandbox required
-bin/ccb tui --job-runtime enforce --tool-registry enforce --process-sandbox required
+podman machine start podman-machine-default  # macOS, only if stopped
+podman build -t localhost/ccb-shell:1 -f scripts/sandbox/Containerfile scripts/sandbox
+bin/ccb chat --job-runtime enforce --tool-registry enforce \
+  --process-sandbox required --sandbox-provider podman \
+  --sandbox-image localhost/ccb-shell:1
 ```
 
-These startup overrides do not rewrite project settings. `required` needs both
-J and T enforcement. Missing dependencies fail before backend startup; missing
-or incomplete native requirements fail before the user command. The current
-Mac candidate and experimental Linux adapter cannot admit workspace commands.
-Use `legacy` only as an explicit choice when the existing soft boundary is
-appropriate. A wrapper error never triggers an unwrapped retry.
+The same flags work with `bin/ccb tui`. For a named local connection, add
+`--sandbox-connection podman-machine-default-root` to ccb and use the same
+`podman --connection ...` prefix for the build. The integration does not change
+the default connection, start a VM, install packages, or pull an image.
 
-Only parent `run_bash` and `run_tests` use this interface. Workers retain their
-original strict Python-only Seatbelt policy. MCP, image generation, MLX services
-and native Claude/Codex CLIs keep their own existing authorities. A read-only
-workspace still cannot execute commands. Explicit full-access uses the existing
-confirmation flow and reports `bypassed`, with no claim of OS confinement.
-Controlled Web permission does not grant shell network access.
+Equivalent project configuration keys are `job_runtime_mode=enforce`,
+`qwen_tool_registry_mode=enforce`, `qwen_process_sandbox=required`,
+`qwen_sandbox_provider=podman`, `qwen_sandbox_image=localhost/ccb-shell:1` and
+optional `qwen_sandbox_connection`. CLI flags affect that startup without rewriting
+configuration. Missing J/T prerequisites or an unavailable provider fail closed.
 
-## Plans and visible evidence
+## What is isolated
 
-Host code creates immutable `SandboxRequest`, `SandboxPlan` and
-`EnforcementReport` values. The model can supply its command, but cannot supply
-profile text, mounts, environment policy, wrapper argv or a different owner.
-Reports expose five independent axes:
+| Axis | OCI scope |
+|---|---|
+| File reads | Immutable image runtime and copies of the declared data roots |
+| File writes | Private bounded tmpfs; conflict-checked host publication |
+| Network | With `qwen_allow_network=false`, TCP/UDP IPv4/IPv6, Unix sockets, socketpair, socketcall and io_uring socket creation are denied |
+| Process visibility | Private Linux PID and IPC namespaces |
+| Descendants | Root PID 1 drains the namespace, then the engine confirms removal of the owned container |
 
-| Axis | Initial required policy | Current Mac candidate |
-|---|---|---|
-| `fs_read` | Complete declared read boundary | partial: workspace alias race |
-| `fs_write` | Complete workspace/scratch write boundary | partial: external hardlink injection |
-| `network` | Required when shell networking is disabled | unavailable: complete socket gate pending |
-| `process_visibility` | Reported, not required by default | partial: no PID namespace |
-| `descendant_cleanup` | Reported, not required by default | partial: PGID cannot prove closed-pipe session escape cleanup |
+Each request resolves the image to an immutable ID. The image warden is root in
+its private namespace; the user command is UID 65532 with no permitted,
+effective or ambient capabilities and no-new-privileges. The root filesystem
+is read-only. No host workspace or engine socket is writable inside the guest.
+The command receives no host secrets or inherited non-stdio descriptors.
 
-`full` is reserved for the stated, natively verified scope; it would not mean a
-general security audit. Each report includes provider/version, requirements,
-policy digest, status and gaps. Enforced sandbox Jobs correlate the digest and
-provider; the complete bounded reports travel in `assistant_done` SSE, and
-failure reasons appear in tool results and persisted activities.
+The guest cannot modify or signal the warden. After a normal command exit,
+including a nonzero exit, the warden kills/reaps detached descendants and writes
+a root-only drain receipt. A fixed exporter then streams regular files. The
+host validates paths, types, sizes and protected exclusions, verifies container
+removal, and publishes changes. Cancellation and timeout discard the copy.
+A lost engine connection or cleanup failure leaves the Job owned and retryable;
+client exit alone never certifies container release.
 
-Known multi-link files, ambiguous roots, overlapping writable/runtime trees and
-unparseable external Git metadata are refused. Existing protected aliases and
-external git/common directories are resolved, not only matched by their spelling.
-The bounded scan rejects unknown large workspaces rather than certifying them.
-Execution rechecks root/executable identities. None of these checks upgrades the
-known concurrent alias gap to full.
+The scratch cleanup worker is itself part of the resource lease. It waits for
+asynchronous child settlement before deleting control files. This avoids both
+premature deletion and a Job that remains running after an already removed
+container. Engine operations use owner labels and container IDs; journal PIDs
+are never used as authority to kill processes after a restart.
 
-The proposed child environment allows locale values and fixed tool/cache
-settings, excludes unrelated host variables, and uses a Job-owned temporary
-home/cache/scratch. Non-stdio inherited descriptors are closed by the J
-supervisor. Scratch is registered before allocation and kept until the process
-scope confirms cleanup. It is never a change to the host's environment.
-An owned startup marker distinguishes wrapper startup failure from a real
-command's nonzero exit. Cleanup uncertainty stays owned; no result is delivered
-as completed while descendants or cleanup callbacks remain.
+## File publication and limits
 
-## Native release gates
+The host reads regular files through no-follow directory descriptors. It rejects
+symlinks, multi-link files, devices, sockets, FIFOs, unstable snapshots and
+oversized inputs. `.git`, `.ai-shared`, `.claude`, `.codex`, external gitdirs and
+canonical protected aliases are excluded. The guest receives copied bytes, so a
+concurrent host hardlink cannot expose an outside inode to guest writes.
 
-The Seatbelt executable is fixed to `/usr/bin/sandbox-exec`; the host builds the
-policy. Its native executable smoke probe is cached by OS, policy and executable
-identity. That probe establishes availability only. Generic npm runtime roots,
-the full TCP/UDP/Unix socket scope, alias containment and complete process
-escape cases remain release gates. The provider currently declares those gaps
-and rejects required admission instead of overstating support.
+Before publication, the original directory/file identities must still match.
+Each changed regular file is staged in the Job-owned scratch outside the workspace
+(on the same filesystem), and atomically replaces
+a directory entry; existing file contents are never modified in place. Conflicts
+fail rather than silently overwriting a detected host edit. A later publication
+failure attempts rollback and preserves newer host edits. Multi-file publication
+is not a filesystem transaction: concurrent changes during publication may leave
+partial effects, which are reported as errors. An unrestricted host user who can
+replace ccb, its private staging tree, the engine or kernel is outside this scope.
 
-The Linux adapter constructs a separate root using declared binds, PID/network
-namespaces and a new session, with fixed `/usr/bin/bwrap` and an actual namespace
-probe. It remains experimental/unavailable until the native Linux suite passes;
-this Mac does not provide that host. The official
-[bubblewrap documentation](https://github.com/containers/bubblewrap/blob/main/README.md)
-also makes policy construction the caller's responsibility. No binary is
-installed automatically, and neither Windows nor Landlock is a fallback.
+Limits per copied data root: 10,000 entries, 64 MiB data, 16 MiB per file, 64 path levels;
+256 MiB workspace tmpfs, 32 MiB temporary storage, 128 processes, 1 GiB memory,
+2 CPUs and 256 descriptors. File/directory type swaps are refused. Extra read
+roots are copied read-only and cannot overlap the workspace, image control/runtime
+paths or guest temporary mounts. Paths with mount-delimiter characters are refused.
 
-An isolated execution copy with validated publication is a possible future
-design for the alias problem. It has not been substituted into this change:
-that changes command paths, Git behavior and publication semantics and needs its
-own reviewed specification and gates.
+This mode suits small Python/Node projects and installed image dependencies.
+Git administrative metadata, macOS executables, MLX, workspace symlinks and large
+node_modules trees are deliberately outside this first ABI. A command needing a
+missing dependency fails inside the image; it is never rerun on the host.
+Explicit shell networking allows a private container network, not host networking.
+Controlled Web access does not grant shell networking.
 
-## Validation and rollback
+## Boundaries and diagnostics
 
-The [native/admission receipts](benchmarks/process-sandbox-v1/README.md) include
-the reproduced hardlink race and a real CLI/HTTP/SSE test. Required refusal
-leaves the command marker absent; after drain, the independently restored T
-checkpoint reads the conversation and executes it once in explicit legacy mode.
-This verifies safe refusal and compatibility, not successful native confinement.
+Reports expose all five axes, provider/version, policy digest, required axes and
+status through Job correlation and `assistant_done` SSE. Full means the stated,
+tested scope, not a general security audit. See the
+[release evidence](benchmarks/process-sandbox-oci-v1/README.md).
 
-The full suite ran 1262 tests: 1258 passed, 4 environment skips. A subsequent
-canonical protected-alias guard and its native regression passed the 22 focused
-sandbox/worker tests. OS-positive release tasks remain unchecked in OpenSpec.
-Keep the previous checkpoint/bundle; drain all owned Jobs before changing code.
-The initial default remains legacy, and no production conversation, model,
-credential or native CLI session is migrated.
+Read-only permission still refuses shell execution. Explicit full-access follows
+the existing confirmation flow and reports `bypassed`. Workers retain the strict
+Python Seatbelt policy. MCP, images, MLX services and native Claude/Codex CLIs keep
+their own authorities; this provider does not silently place them in the Linux ABI.
+
+The original [Seatbelt race evidence](benchmarks/process-sandbox-v1/README.md)
+remains valid. Its direct writable workspace design is not promoted by the OCI
+results. The tested VM contained bubblewrap 0.11.0; the upstream
+[security advisory](https://github.com/containers/bubblewrap/security/advisories/GHSA-pxhw-h44j-8pfx)
+identifies 0.12.0 as the patched version. Neither presence nor an availability
+probe is a release gate for native bubblewrap.
+
+## Validate and roll back
+
+```sh
+python3 -B -m unittest tests.test_process_sandbox tests.test_sandbox_snapshot -q
+python3 -B -m tests.harness_oci --connection podman-machine-default-root --output /tmp/new-oci-receipt.json
+```
+
+The native suite performs actual CLI/HTTP/SSE and PTY/TUI execution, Python/Node,
+network, file alias, detached daemon, cancellation, test-runner and rollback gates.
+On Linux run the same command without the connection option. It uses no model.
+
+Stop accepting new work, cancel or finish active Jobs, and confirm their cleanup.
+Then restart with `--process-sandbox legacy` to use the previous behavior. Existing
+work is never moved to an unconfined process or executed twice. The new receipt
+format does not migrate conversations. Keep `baseline/pre-shell-live-20260907`
+and its bundle when returning to the previous implementation.

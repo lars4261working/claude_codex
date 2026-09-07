@@ -1,0 +1,7 @@
+{
+  "source_snapshot": "ccb-oci-native-source-v4-20260907.tar",
+  "source_snapshot_sha256": "438616b1c5d0aa3de558c978a81a2be5899346e59dd8494e2a583e14d94efd7b",
+  "later_change": "After native v4 receipts, inventory rejects a read root nested inside a protected directory before opening files; separate host unit regression verifies this stricter admission. OCI engine, warden, mounts and cleanup were unchanged.",
+  "vm_restored": "stopped",
+  "owned_model_port_closed": 50554
+}

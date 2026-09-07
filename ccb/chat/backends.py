@@ -1535,6 +1535,9 @@ class QwenBackend:
         loop_config = LoopConfig(
             tool_registry_mode=cfg.get("qwen_tool_registry_mode") or "legacy",
             process_sandbox_mode=cfg.get("qwen_process_sandbox") or "legacy",
+            process_sandbox_provider=cfg.get("qwen_sandbox_provider") or "native",
+            process_sandbox_image=cfg.get("qwen_sandbox_image") or "localhost/ccb-shell:1",
+            process_sandbox_connection=cfg.get("qwen_sandbox_connection") or "",
             # 下限是 0（不限輪數），不是 1——寫 1 的話 0 會被夾成 1，
             # 「不限」變成「只跑一輪」
             max_iterations=_cfg_int(cfg.get("qwen_max_iterations"),

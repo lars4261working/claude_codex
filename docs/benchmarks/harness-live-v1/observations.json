@@ -1,0 +1,72 @@
+{
+  "ccb": {
+    "samples": 12,
+    "passed": 11,
+    "failed": 1,
+    "total_ms": {
+      "samples": 12,
+      "missing": 0,
+      "mean": 61722.32135758774,
+      "median": 55170.59914552374
+    },
+    "ttft_ms": {
+      "samples": 12,
+      "missing": 0,
+      "mean": 13007.428649415184,
+      "median": 13408.887145487824
+    },
+    "input_tokens": {
+      "samples": 11,
+      "missing": 1,
+      "mean": 22821.272727272728,
+      "median": 19553
+    },
+    "output_tokens": {
+      "samples": 11,
+      "missing": 1,
+      "mean": 169.45454545454547,
+      "median": 133
+    },
+    "tool_calls": {
+      "samples": 12,
+      "missing": 0,
+      "mean": 3,
+      "median": 2.5
+    }
+  },
+  "dsh": {
+    "samples": 12,
+    "passed": 12,
+    "failed": 0,
+    "total_ms": {
+      "samples": 12,
+      "missing": 0,
+      "mean": 65656.15220133138,
+      "median": 71485.52360400208
+    },
+    "ttft_ms": {
+      "samples": 12,
+      "missing": 0,
+      "mean": 17247.143593844765,
+      "median": 16136.247104499489
+    },
+    "input_tokens": {
+      "samples": 12,
+      "missing": 0,
+      "mean": 18468.5,
+      "median": 16328.0
+    },
+    "output_tokens": {
+      "samples": 12,
+      "missing": 0,
+      "mean": 268.1666666666667,
+      "median": 244.0
+    },
+    "tool_calls": {
+      "samples": 12,
+      "missing": 0,
+      "mean": 3,
+      "median": 3.0
+    }
+  }
+}

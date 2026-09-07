@@ -515,12 +515,17 @@ user 訊息。
   per-turn `ToolContext.allowed_tools` 與預設首次確認。execution session lazy 啟動，
   呼叫前重新驗證 schema，timeout/stop/protocol error 會清掉該 process group，回合
   結束再關閉其餘 session。annotations 不受信任，binary/base64 不進模型 context。
-- **路徑邊界是硬邊界、指令黑名單是軟邊界**（`ccb/agent/sandbox.py`）：
+- **工具路徑檢查與 shell OS 隔離分開管理**（`ccb/agent/sandbox.py`）：
   所有工具拿到的路徑都經 `Workspace.resolve()` 解 symlink 後比對是否仍
-  在專案根目錄底下；parent 的 generic `run_bash` 指令黑名單擋得住「模型手滑」，
+  在專案根目錄底下；legacy parent `run_bash` 指令黑名單擋得住「模型手滑」，
   擋不住蓄意繞過，所以 `full-access` 等於把 shell 交給模型，只該在你信任的
   專案裡開。這不等同 worker 測試：worker 沒有 generic shell，且只在 macOS
   透過 Seatbelt 執行辨識出的 Python runner；sandbox 不存在時 fail closed。
+  parent 可明確選用 `required + podman`，在 Linux image 的私有 namespace 與
+  tmpfs 副本執行，清除後代、驗證 container 移除後才回寫一般檔案。工作區與
+  host inode 沒有可寫 bind；遇到 alias、concurrent edit、取消或 timeout 拒絕
+  發布。macOS 與 Linux arm64 的真 CLI/HTTP/TUI gates 已通過，完整範圍、
+  Linux ABI／大小限制與回退方式見 [PROCESS_SANDBOX.md](PROCESS_SANDBOX.md)。
 - **可寫 worker 的權力小於 parent**（`ccb/agent/workers.py`）：只有乾淨 Git
   checkout 可進入；每個 assignment 固定 base、獨立 detached worktree 與 normalized
   scope；`.git`、`.gitattributes`、`.gitignore` 與 `.ai-shared` 都是 protected，

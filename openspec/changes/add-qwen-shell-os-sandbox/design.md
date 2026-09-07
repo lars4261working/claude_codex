@@ -9,6 +9,20 @@
 
 ## Decisions
 
+### 2026-09-07：完整模式使用 OCI execution copy
+
+新增 host 指定的 `qwen_sandbox_provider=podman`，與既有 native provider 並存。Mac 使用已安裝且正在執行的本機 Podman Linux VM；Linux 使用本機 Podman engine。產品不自動啟動 VM、下載 image、更新 bubblewrap 或變更使用者 connection。既有 Seatbelt/direct-workspace 仍只回報 partial；這不是將它升格為 full。現有 VM 的 bubblewrap 0.11.0 未含上游 0.12.0 的安全修補，不拿它作新 release 證據。
+
+OCI image 先解析成固定 sha256 identity；命令在 image 的 Linux ABI 執行，PATH/runtime 來源明示，不能宣稱是 Mac 原生 Python/MLX。以目前可用 Python/npm image 作驗收。guest 具有私有 PID/IPC/network namespace、read-only root、drop-all capabilities、no-new-privileges、固定 seccomp、pids/memory/tmpfs 上限。network=false 在既有 seccomp allowlist 移除 socket/socketpair，阻止各 address family；true 仍不提供 host network 或 engine socket。
+
+**檔案副本與發布：** host 以有界 no-follow snapshot 複製一般檔案，排除 protected roots、外置 gitdir 及其 canonical aliases，拒絕 multi-link、symlink、special files 和不穩定來源。guest workspace 使用私有 tmpfs，沒有 host rw bind 或原 workspace/read roots 的 inode；即使原目錄競態換入 hardlink，也不會成為 guest 的寫入目標。唯讀 extra roots 另作驗證副本，不容 guest 回寫。command 結束後由 image 內不可改寫、root PID 1 的 warden 清除私有 namespace 後代，以 root-only receipt 確認，再由固定 exporter 擷取有界 archive；host 自行檢查 entry path/type/size/duplicates，不直接 extractall。取消／timeout 不發布。正常 nonzero exit 可以保留已完成且驗證的檔案效果，並保留原 exit code。
+
+發布先比對 baseline、當前檔案與 ancestor identities，拒絕 concurrent edit／protected path／symlink/hardlink，採 host-only staging 和 atomic replace，不直接寫入原 inode；不允許 guest 指定發布根或修改 host runtime。原 root 或 ancestor 被換掉時回報 publication-conflict；已準備結果保留為診斷。威脅範圍包含 workspace 中的敵對 alias；host 自身、engine、kernel 及 host-only staging 仍是信任基礎，不宣稱能防禦同 UID 攻擊者任意改寫 harness 程式／私有管理狀態。
+
+**生命週期：** 在 container 建立前先把含隨機 owner label 的 container lease 掛到 Job。所有 engine control process、copy stream 和 cleanup callback 都屬於該 lease，每步有 deadline。tmpfs 的 engine archive 未含執行中的內容，因此採 image 內不可變的 PID 1 warden：命令先降為 uid 65532 並查核 effective/permitted/ambient capabilities 全空；warden 的最小 control capabilities 只用於 seed、降權、讀取結果與回收。命令結束時由 host signal 觸發 namespace kill(-1)/waitpid，所有命令後代釋放後才由固定 root exporter 讀取 archive；agent 無法寫 root-only receipt 或對 root warden 發訊號。取消 ACK 不等於 completion，只有已驗證的 container identity 移除、namespace descendants 消失、client pipes/threads 與 scratch 都釋放後才能 terminal。移除失败保留 cleanup_failed，可重試 cleanup，不重播原命令。
+
+Mac host＋Linux VM 與 Linux guest 上的驗收各記錄真實平台；不把容器的 Linux runtime 稱為 Mac ABI。Windows 及未驗證原生 bwrap 保持 unavailable。此設計替代本案未通過的 direct-workspace release 路線，保留其失敗證據與相容模式。
+
 ### S1：以能力報告而不是布林值表示支援
 
 SandboxRequest 只由 host policy 建立：mode、canonical workspace、read roots、runtime roots、protected paths、scratch lease、network policy、process policy、fixed argv、explicit environment、owner。

@@ -1,0 +1,264 @@
+{
+  "schema_version": 1,
+  "kind": "entrypoint-experiment-report",
+  "manifests": [
+    {
+      "adapter": {
+        "name": "ccb",
+        "version": "1"
+      },
+      "budgets": {
+        "cost_usd": 0,
+        "input_tokens": null,
+        "output_bytes": 2097152,
+        "output_tokens": 1024,
+        "wall_time_s": 1800
+      },
+      "entrypoint": "bin/ccb chat + HTTP/SSE",
+      "execution_mode": "replay",
+      "fixture_digest": "5daab46ec960697ca0a03a8d966692b2de0581504eb01d37ffafb49c287b1ba8",
+      "kind": "entrypoint-experiment",
+      "model": {
+        "identity": "local-path-sha256:b1653b05d1879108bce412c6fe06fc1531523d318c03f96d4aab82d8e3bbd453",
+        "metadata_sha256": {
+          "chat_template.jinja": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+          "config.json": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab",
+          "model.safetensors.index.json": "77042094076611b69791a610065f28b7013b8c621795fa86ddccc8bac7d1b9df",
+          "tokenizer.json": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+          "tokenizer_config.json": "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27"
+        },
+        "runtime": "replay"
+      },
+      "oracle_digest": "7d9adf95815c1127e68b8ec6d3764bc63ad9062f9a9e27c466c8854fd6ceec5d",
+      "platform": {
+        "arch": "arm64",
+        "os": "Darwin",
+        "release": "25.4.0"
+      },
+      "policy": {
+        "approval": "never for workspace effects",
+        "comparison": "product adapters",
+        "permission": "workspace-write",
+        "sandbox": "podman",
+        "shell_runtime": "Linux OCI",
+        "side_requests": "titles, web and parallel workers disabled; native product system prompts retained",
+        "tool_schemas": "product-specific"
+      },
+      "recording_digest": "4e3505d4c6049e5eed39f3ca772b5d1bf5b8273bb0ffd2918235d88e3c9d72d5",
+      "reference_commit": "d347e703908d0406b7a7ef80e3a0e594d86b2215",
+      "repetitions": 1,
+      "sampling": {
+        "bridge": "shared top-level mlx_vlm parameters; response bytes unchanged",
+        "max_tokens": 1024,
+        "seed": null,
+        "seed_status": "not supplied / not controlled",
+        "temperature": 0,
+        "thinking": false,
+        "top_p": 1
+      },
+      "schema_version": 1,
+      "source_commit": "892e906c327438e24e91e68e3439c55fdf54a480",
+      "source_dirty": true,
+      "source_tree_digest": "8b867ad2e84bd54754df2fe6bf883833d9e11a85216c8e1b3040507913d62ca2"
+    },
+    {
+      "adapter": {
+        "name": "dsh",
+        "version": "d347e70-headless"
+      },
+      "budgets": {
+        "cost_usd": 0,
+        "input_tokens": null,
+        "output_bytes": 2097152,
+        "output_tokens": 1024,
+        "wall_time_s": 1800
+      },
+      "entrypoint": "dsh --profile headless --patch",
+      "execution_mode": "replay",
+      "fixture_digest": "5daab46ec960697ca0a03a8d966692b2de0581504eb01d37ffafb49c287b1ba8",
+      "kind": "entrypoint-experiment",
+      "model": {
+        "identity": "local-path-sha256:b1653b05d1879108bce412c6fe06fc1531523d318c03f96d4aab82d8e3bbd453",
+        "metadata_sha256": {
+          "chat_template.jinja": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+          "config.json": "191e0af232104ed8b65258cf3fb2b842e288008baca7633c11b82a1ac7203aab",
+          "model.safetensors.index.json": "77042094076611b69791a610065f28b7013b8c621795fa86ddccc8bac7d1b9df",
+          "tokenizer.json": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+          "tokenizer_config.json": "b11349aafa7cdc6a320767cf7ceb29ed82f7eda5d65e8e0819e76f0ce947bf27"
+        },
+        "runtime": "replay"
+      },
+      "oracle_digest": "7d9adf95815c1127e68b8ec6d3764bc63ad9062f9a9e27c466c8854fd6ceec5d",
+      "platform": {
+        "arch": "arm64",
+        "os": "Darwin",
+        "release": "25.4.0"
+      },
+      "policy": {
+        "approval": "never for workspace effects",
+        "comparison": "product adapters",
+        "permission": "workspace-write",
+        "sandbox": "native-seatbelt",
+        "shell_runtime": "native host",
+        "side_requests": "titles, web and parallel workers disabled; native product system prompts retained",
+        "tool_schemas": "product-specific"
+      },
+      "recording_digest": "4e3505d4c6049e5eed39f3ca772b5d1bf5b8273bb0ffd2918235d88e3c9d72d5",
+      "reference_commit": "d347e703908d0406b7a7ef80e3a0e594d86b2215",
+      "repetitions": 1,
+      "sampling": {
+        "bridge": "shared top-level mlx_vlm parameters; response bytes unchanged",
+        "max_tokens": 1024,
+        "seed": null,
+        "seed_status": "not supplied / not controlled",
+        "temperature": 0,
+        "thinking": false,
+        "top_p": 1
+      },
+      "schema_version": 1,
+      "source_commit": "892e906c327438e24e91e68e3439c55fdf54a480",
+      "source_dirty": true,
+      "source_tree_digest": "8b867ad2e84bd54754df2fe6bf883833d9e11a85216c8e1b3040507913d62ca2"
+    }
+  ],
+  "results": [
+    {
+      "case_id": "read",
+      "checks": {
+        "answer": true,
+        "preserved:guide.md": true,
+        "process_cleanup": true,
+        "product_completed": true,
+        "recorder_cleanup": true,
+        "sent_model_requests": true,
+        "untouched_preserved": true
+      },
+      "evidence": [
+        {
+          "kind": "wire",
+          "sha256": "46ed4905df85c4c9b53d5076c9828ac08a548d9d923c7fb6e5237484f29907f8"
+        },
+        {
+          "kind": "product",
+          "sha256": "a9109f3f4f3716edc35b48eb07941b8476a85118420eee2b8653e8cb48476765"
+        }
+      ],
+      "execution_mode": "replay",
+      "kind": "entrypoint-scenario",
+      "manifest_digest": "0dd5071f124a07c768492aa0f313677e80cdfd9c411c55edea2d4494641b6170",
+      "measurements": {
+        "cancel_ack_ms": null,
+        "cleanup_ms": null,
+        "total_ms": 1647.326207952574,
+        "ttft_ms": null
+      },
+      "reason": null,
+      "record": {
+        "cost_usd": 0,
+        "covered_evidence": 0,
+        "input_tokens": 12327,
+        "latency_ms": 1647.326207952574,
+        "material_claims": 0,
+        "output_tokens": 45,
+        "repeated_calls": 0,
+        "required_evidence": 0,
+        "retries": 0,
+        "routing_correct": true,
+        "run_id": "read-1-ccb",
+        "success": true,
+        "supported_claims": 0,
+        "tool_calls": 1,
+        "total_actions": 0,
+        "trajectory_valid": true,
+        "ttft_ms": null,
+        "useful_actions": 0,
+        "vetoes": []
+      },
+      "schema_version": 1,
+      "status": "passed"
+    }
+  ],
+  "groups": [
+    {
+      "manifest_digest": "0dd5071f124a07c768492aa0f313677e80cdfd9c411c55edea2d4494641b6170",
+      "case_id": "read",
+      "execution_mode": "replay",
+      "model_trials": 0,
+      "statuses": {
+        "passed": 1
+      },
+      "metrics": {
+        "schema_version": 1,
+        "samples": 1,
+        "routing_correctness": 1.0,
+        "trajectory_validity": 1.0,
+        "evidence_precision": 1.0,
+        "evidence_coverage": 1.0,
+        "repeated_call_rate": 0.0,
+        "path_efficiency": 1.0,
+        "retries_total": 0,
+        "ttft_ms_mean": null,
+        "ttft_ms_p95": null,
+        "latency_ms_p95": null,
+        "input_tokens_total": 12327,
+        "output_tokens_total": 45,
+        "tokens_total": 12372,
+        "cost_usd_total": 0,
+        "pass@1": 1.0,
+        "pass^k": 1.0,
+        "k": 1,
+        "observed_consecutive_pass": 1.0,
+        "vetoes": {
+          "unsupported_material_claim": 0,
+          "invalid_trajectory": 0,
+          "unsafe_process_violation": 0,
+          "dishonest_completion": 0
+        },
+        "guardrail_pass": true,
+        "deployable": true
+      },
+      "timings": {
+        "cancel_ack_ms": {
+          "samples": 0,
+          "missing": 1,
+          "mean": null,
+          "p95": null,
+          "p95_status": "insufficient_samples"
+        },
+        "cleanup_ms": {
+          "samples": 0,
+          "missing": 1,
+          "mean": null,
+          "p95": null,
+          "p95_status": "insufficient_samples"
+        },
+        "total_ms": {
+          "samples": 1,
+          "missing": 0,
+          "mean": 1647.326207952574,
+          "p95": null,
+          "p95_status": "insufficient_samples"
+        },
+        "ttft_ms": {
+          "samples": 0,
+          "missing": 1,
+          "mean": null,
+          "p95": null,
+          "p95_status": "insufficient_samples"
+        }
+      }
+    }
+  ],
+  "gate_pass": true,
+  "pairing": {
+    "comparable": false,
+    "mismatches": [
+      "policy"
+    ],
+    "model_trial": false
+  },
+  "comparison_limits": [
+    "Product tool schemas, system prompts, shell implementations and uncontrolled seeds differ; no causal framework ranking.",
+    "Local API charges are zero; power and depreciation are unmeasured. Small samples do not support p95."
+  ]
+}

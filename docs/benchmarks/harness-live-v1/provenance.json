@@ -1,0 +1,135 @@
+{
+  "runner_sha256": "d0cb636033a0c461e8eba0fa27082667aaf41619de38528954770bd369a5af06",
+  "lockfile_sha256": "2c903ab870f821ee2db62fa9417d11b1c2b9c65fbeec30e851ddc53c4cc8c383",
+  "dsh_commit": "d347e703908d0406b7a7ef80e3a0e594d86b2215",
+  "dsh_dirty": false,
+  "node": "v26.0.0",
+  "pnpm": "10.6.3",
+  "model_weight_files": [
+    {
+      "name": "model-00001-of-00018.safetensors",
+      "bytes": 3966730552,
+      "mtime_ns": 1787371085010150009
+    },
+    {
+      "name": "model-00002-of-00018.safetensors",
+      "bytes": 3043080328,
+      "mtime_ns": 1787370935444241491
+    },
+    {
+      "name": "model-00003-of-00018.safetensors",
+      "bytes": 2542796952,
+      "mtime_ns": 1787370854446743437
+    },
+    {
+      "name": "model-00004-of-00018.safetensors",
+      "bytes": 3988973152,
+      "mtime_ns": 1787371018195103301
+    },
+    {
+      "name": "model-00005-of-00018.safetensors",
+      "bytes": 2099339864,
+      "mtime_ns": 1787370769192354407
+    },
+    {
+      "name": "model-00006-of-00018.safetensors",
+      "bytes": 3979553696,
+      "mtime_ns": 1787371055547481520
+    },
+    {
+      "name": "model-00007-of-00018.safetensors",
+      "bytes": 2108759344,
+      "mtime_ns": 1787371348333842431
+    },
+    {
+      "name": "model-00008-of-00018.safetensors",
+      "bytes": 3979553696,
+      "mtime_ns": 1787371336875763929
+    },
+    {
+      "name": "model-00009-of-00018.safetensors",
+      "bytes": 2108759344,
+      "mtime_ns": 1787371112890583455
+    },
+    {
+      "name": "model-00010-of-00018.safetensors",
+      "bytes": 3979553696,
+      "mtime_ns": 1787371715896264279
+    },
+    {
+      "name": "model-00011-of-00018.safetensors",
+      "bytes": 2108759344,
+      "mtime_ns": 1787371520081983940
+    },
+    {
+      "name": "model-00012-of-00018.safetensors",
+      "bytes": 3979553696,
+      "mtime_ns": 1787371764688013196
+    },
+    {
+      "name": "model-00013-of-00018.safetensors",
+      "bytes": 2108759344,
+      "mtime_ns": 1787371815910199369
+    },
+    {
+      "name": "model-00014-of-00018.safetensors",
+      "bytes": 3979553696,
+      "mtime_ns": 1787371817437822717
+    },
+    {
+      "name": "model-00015-of-00018.safetensors",
+      "bytes": 2108759344,
+      "mtime_ns": 1787371735152848346
+    },
+    {
+      "name": "model-00016-of-00018.safetensors",
+      "bytes": 3979564040,
+      "mtime_ns": 1787371902080575150
+    },
+    {
+      "name": "model-00017-of-00018.safetensors",
+      "bytes": 2108759344,
+      "mtime_ns": 1787371755785170109
+    },
+    {
+      "name": "model-00018-of-00018.safetensors",
+      "bytes": 3392197344,
+      "mtime_ns": 1787371899452817228
+    }
+  ],
+  "model_weight_identity_note": "Same preloaded service for both adapters; file size/mtime identity recorded, not a content checksum of all weights.",
+  "memory": {
+    "host_bytes": 137438953472,
+    "vm_bytes": 25769803776,
+    "model_rss_observed_kib": 49124080,
+    "inference_concurrency": 1
+  },
+  "setup": [
+    "pnpm install --frozen-lockfile --ignore-scripts",
+    "pnpm run build:lib:host",
+    "explicit fs-ext and node-pty native install scripts"
+  ],
+  "sampling_notes": [
+    "4 live canary trials excluded from primary comparison",
+    "Warm preloaded server; alternating framework order",
+    "No simultaneous benchmark inference. A short unit check occurred during the first block; no full-suite or image builds during primary trials."
+  ],
+  "recorded_at": 1788752637.2817369,
+  "runtime_packages": {
+    "mlx": "0.32.1",
+    "mlx-vlm": "0.6.17",
+    "transformers": "5.15.1",
+    "tokenizers": "0.22.2"
+  },
+  "model_display_name": "Qwen3.8-27B BF16",
+  "macos_product_version": "26.4.1",
+  "host_python": "3.14.6",
+  "source_archive_sha256": "3f352bd875f2c718c088d587d6a7a74db7155c68a96bf205365bae08ef01c2b0",
+  "hashes": {
+    "harness-live-20260907/report.json": "ab8bec145ad7ae72b18dc051ece9d468e9c143bdcad7688e281f08acec8bf8c1",
+    "harness-live-20260907/trials.json": "841f8e8630ac273a0fdf2cb0b71e707e894eaf211f4d988a96d7e900619ec906",
+    "harness-live-continuation-20260907/report.json": "5e6ae3a2712c5290002ae36fa3cfdcdf1b7beb8b74a64669175b7a25c77bcaf3",
+    "harness-live-continuation-20260907/trials.json": "e3af39f21e9e0949b93acec61404188ca443dc988cfe98da08cb81d689fb7ec9"
+  },
+  "final_source_live_rerun": false
+}

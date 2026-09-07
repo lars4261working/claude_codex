@@ -9,6 +9,10 @@
 
 ## Decisions
 
+### 2026-09-07 live 執行範圍
+
+使用者已要求完成外部真模型比較。第一組固定現有 Qwen3.8-27B 權重與專用本機 MLX-VLM endpoint，最多 30 分鐘推論、串行請求、零付費 API；先驗證 dsh d347e703908d0406b7a7ef80e3a0e594d86b2215 的官方 CLI profile 與相同 endpoint 之文字、tool result、error/cancel 協定。兩框架使用同一 host oracle 的獨立工作區、記錄實際 wire 與缺少的量值；不接使用者真實專案／憑證。若操作人指定另一模型或預算，以其最新選擇更新 run manifest 後才執行相依 trial。
+
 ### E1：加實驗封套，不改壞既有 RunRecord
 
 新增 versioned ExperimentManifest 與 ScenarioResult envelope。manifest 參照原 RunRecord，adapter 明確轉換到現有 aggregator；metrics/replay/ablation/matrix 舊 JSON 輸入仍有回歸測試。未知新 major version 拒絕；不憑空填 zero tokens、zero cost 或 succeeded。
@@ -61,6 +65,10 @@ TTFT、total time、cancel_ack_ms、cleanup_ms 各自有定義；清理未完成
 
 ## Open Questions
 
-O-E1：dsh 對這個 MLX 的 tool/parser/role 相容未跑；需 smoke，不通過則停止外部 live 比較。
+O-E1（已驗證）：固定 dsh revision 的文字、tool/result、error、cancel 共 8 項 scripted 協定通過；完成同一 Qwen 服務的 24 次 live，以及兩套真入口的錄製重播。結果與限制見 `docs/benchmarks/harness-live-v1/`。
 O-E2：新版 sidecar 與既有對話格式需由 baseline checkout 實際回讀；不通過就阻擋持久化格式變更。Linux 原生證據另依 O-S3，Windows 尚未支援。
 O-M1：雲端模型某些 tokens／cost／effort 無法直接觀察；只記已提供值與來源。
+
+### 2026-09-07 執行結果與修補
+
+完成 6 情境 × 2 輪 × 2 框架。第一個 1200 秒 batch 實跑 19 次；僅未執行的 5 格在獨立 600 秒預算下接續，原本 ccb 失敗未重跑。原始 23/24 成功、兩份不同 budget manifest、runner/source snapshot 與缺值保留。一次 batch 邊界的空 HTTP 200 SSE 揭露 ccb 將 EOF 誤作完成；新增明確終止標記要求，5 項 client/工具副作用/真 HTTP 入口回歸驗證失敗與清理。這些修補後的 scripted/replay/native 證據不改寫先前 live 分數。新 runner 不在不足完整 trial 的剩餘窗口中啟動工作，部分 usage 保持 unknown。

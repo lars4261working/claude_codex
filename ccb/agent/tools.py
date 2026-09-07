@@ -109,6 +109,9 @@ class ToolContext:
     hook_diagnostics: list[dict] = field(default_factory=list, repr=False)
     last_tool_outcome: object | None = field(default=None, repr=False)
     process_sandbox_mode: str = "legacy"
+    process_sandbox_provider: str = "native"
+    process_sandbox_image: str = "localhost/ccb-shell:1"
+    process_sandbox_connection: str = ""
     enforcement_reports: list[dict] = field(default_factory=list, repr=False)
     # Parent-only writable-worker hooks.  launcher(args) returns
     # (opaque_bundle, bounded_summary); merger(bundle) returns a bounded summary

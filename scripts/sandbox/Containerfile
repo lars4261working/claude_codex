@@ -1,0 +1,9 @@
+FROM docker.io/library/node@sha256:e9b5516b06baeaea9a8e65a7aec6a85fbb960a30b52b66968f2c8092b3e2a3eb AS node
+FROM docker.io/library/python@sha256:a3395d4e4f79658075e0515be02b301b2340ab8061b44e109d6e3a421cdb31ca
+RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 git && rm -rf /var/lib/apt/lists/*
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+COPY warden.py /usr/local/lib/ccb/warden.py
+LABEL io.ccb.sandbox.abi="1"
+ENTRYPOINT ["/usr/local/bin/python3", "-I", "/usr/local/lib/ccb/warden.py"]
