@@ -86,7 +86,7 @@ Live 成績對應的是備份中的 `executed-runner.py` 與 `executed-ccb-sourc
 - [protocol.json](protocol.json)：兩套各跑文字、tool/result、HTTP error、取消，**8/8**；scripted、model_trials=0。
 - [replay-ccb.json](replay-ccb.json)、[replay-dsh.json](replay-dsh.json)：分別以錄製的讀檔 trial 經真產品入口重播，**2/2**；replay、model_trials=0。內含 usage 是錄製值的回放。
 - [OCI 原生驗收](../process-sandbox-oci-v1/README.md)：macOS client 與 Linux VM 內原生 runner **各 19/19**，驗證 OCI 執行與清理；後續 protected 子目錄的 admission 補強另有開檔前拒絕回歸。
-- 最終全套 `python3 -B tests/run_all.py`：**1315 項，1311 通過、4 項既有圖片環境 skip，0 失敗**，完整紀錄見本次回歸日誌。
+- 最終全套 `python3 -B tests/run_all.py`：**1315 項，1311 通過、4 項既有圖片環境 skip，0 失敗**，222.186 秒；[驗證紀錄](../process-sandbox-oci-v1/verification.json)。
 
 既有 `experiment-metrics` 能回讀兩種報告。Live 匯入保留失敗與
 `dishonest_completion` veto，exit 2 是預期驗收結果；重播報告 exit 0，新增模型樣本數為 0。

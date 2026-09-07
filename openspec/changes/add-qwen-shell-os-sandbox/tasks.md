@@ -46,6 +46,6 @@
 - [x] 6.2 實作 no-follow snapshot、有界 archive、protected exclusions、conflict-checked atomic replacement 與取消不發布。
 - [x] 6.3 以 owned label/container ID 驗證清理；scratch worker 等待 child settlement，cleanup_failed 支援明示 retry。
 - [x] 6.4 保留 native Seatbelt/bwrap 拒絕，未驗收 architecture unavailable；不自動啟動 VM／下載 image／變更 connection。
-- [ ] 6.5 保存兩個平台完整 receipts、更新操作文件、跑最後回歸、strict validation 與 bundle 回退演練。
+- [x] 6.5 保存兩個平台完整 receipts、更新操作文件、跑最後回歸、strict validation 與 bundle 回退演練。
 
 本次 19 項原生 gates 及兩個平台摘要見 `docs/benchmarks/process-sandbox-oci-v1/`。此前 direct-workspace Seatbelt race 結果保留，沒有以 OCI 結果覆寫。

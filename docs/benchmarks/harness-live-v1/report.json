@@ -2777,5 +2777,11 @@
       "campaign budget/time window"
     ],
     "model_trial": true
+  },
+  "derivation": {
+    "original_reports_unchanged": true,
+    "corrected_metrics": "Any unfinished or missing per-request SSE usage makes both trial token totals unknown. The failed trial also gets an explicit completion=false assessment for the existing veto.",
+    "live_results_after_fix": false,
+    "raw_source_hashes": "provenance.json"
   }
 }

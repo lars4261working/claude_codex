@@ -37,4 +37,4 @@
 - [x] 5.1 在獨立 clone 演練停用新 runner 和舊 evaluator 回讀；新結果不被當成 production conversation 自動載入。（E1/E6）
 - [x] 5.2 更新 QWEN_CONTROL_PLANE 與評估操作文件，校正 openspec/project.md 已過時的多代理／圖片／sandbox Non-goals，將純文件校正獨立 commit。
 - [x] 5.3 執行相關入口／評估測試、全套既有測試與 openspec strict validation；記錄環境 skips 和未執行 live/native gates。
-- [ ] 5.4 保存新實驗結果 manifest、驗收紀錄與階段 checkpoint；僅在所有必要 tasks 的真實證據齊備後結案。
+- [x] 5.4 保存新實驗結果 manifest、驗收紀錄與階段 checkpoint；僅在所有必要 tasks 的真實證據齊備後結案。

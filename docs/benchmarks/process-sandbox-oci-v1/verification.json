@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "date": "2026-09-07",
+  "runtime_commit": "6a09a21c61f7bf341462d94ae1b2a1ecc6e8ea90",
+  "runtime_source_digest": "5ffc76da3de05faa98bb278a61090b3036e739b4ea9fefc9f85af675b536bc11",
+  "tests": {
+    "command": "python3 -B tests/run_all.py",
+    "total": 1315,
+    "passed": 1311,
+    "skipped": 4,
+    "failed": 0,
+    "seconds": 222.186,
+    "log_sha256": "3e9a775491df331435e3175a51f04eb21c423db13046bb883ea07540a68064ed",
+    "skips": "3 Pillow + 1 Qwen/mflux external image runtime unavailable"
+  },
+  "native_gates": {
+    "macos": {
+      "passed": 19,
+      "total": 19
+    },
+    "linux_vm_native": {
+      "passed": 19,
+      "total": 19
+    },
+    "context": "source-context.json"
+  },
+  "protocol": {
+    "passed": 8,
+    "total": 8,
+    "mode": "scripted",
+    "model_trials": 0
+  },
+  "replay": {
+    "passed": 2,
+    "total": 2,
+    "mode": "replay",
+    "model_trials": 0
+  },
+  "live": {
+    "trials": 24,
+    "passed": 23,
+    "failed": 1,
+    "ccb": "11/12",
+    "dsh": "12/12",
+    "failed_trial_retried": false,
+    "final_source_live_rerun": false
+  },
+  "rollback": {
+    "candidate_commit": "6a09a21c61f7bf341462d94ae1b2a1ecc6e8ea90",
+    "candidate_tree": "e5399f5655ab4bc5c82d812f689fd536709fd8db",
+    "baseline_commit": "892e906c327438e24e91e68e3439c55fdf54a480",
+    "bundle": "shell-live-runtime-20260907.bundle",
+    "bundle_sha256": "e772be6e166cc18676d7132d8c8595d9e88ac4bc30bc4198df1b0f4d320e7f72",
+    "independent_restore": true,
+    "candidate_regression_tests": 30,
+    "baseline_new_report_readback": "accepted schema; expected failed live gate exit 2",
+    "checked_out_baseline": true
+  },
+  "resources": {
+    "owned_model_service": "stopped; port 50554 closed",
+    "owned_containers": "none before VM stop",
+    "vm": "restored to stopped; owner exited successfully"
+  },
+  "openspec": {
+    "add-qwen-shell-os-sandbox": "strict passed; 32/32 tasks",
+    "extend-harness-entrypoint-evaluation": "strict passed; 26/26 tasks"
+  }
+}

@@ -48,3 +48,8 @@ Native source snapshot identity and the subsequent protected-descendant admissio
 regression are recorded in [source-context.json](source-context.json). The final
 additional guard rejects these data roots before opening any files; it does not
 change guest execution, namespaces, export or cleanup.
+
+Final regression, resource cleanup and independent runtime/baseline bundle restore
+are recorded in [verification.json](verification.json). Runtime checkpoint:
+`checkpoint/shell-live-runtime-20260907`; rollback baseline:
+`baseline/pre-shell-live-20260907`.
