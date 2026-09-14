@@ -291,7 +291,33 @@ def auto_compact_state(project, conv, *, blocking: bool = True) -> dict:
         at = 0.75
     stats = context_stats(conv, config=cfg, blocking=blocking)
     used = stats["tokens"]
+    image_aware = bool(stats.get("includes_images"))
+    # 含圖請求的伺服器觀測值把視覺 prefill 算進去了；純文字重算一定系統性偏低，
+    # 拿它做壓縮判斷等於用一個已知錯誤的數字。有觀測值就改用
+    # 「觀測值 ＋ 之後新增訊息的文字」。
+    ui = conv.ui or {}
+    observed = ui.get("last_qwen_request_tokens")
+    if observed and ui.get("last_qwen_request_had_images"):
+        try:
+            base = int(observed)
+        except (TypeError, ValueError):
+            base = 0
+        if base > 0:
+            mark = ui.get("last_qwen_request_upto")
+            newer = []
+            if isinstance(mark, int) and 0 < mark <= len(conv.messages):
+                newer = conv.messages[mark:]
+            elif not isinstance(mark, int):
+                newer = []
+            added = 0
+            if newer:
+                from .tokens import count_conversation
+                added = count_conversation(cfg, newer, blocking=blocking).tokens
+            used = base + added
+            image_aware = True
     return {"used": used, "window": window, "at": at,
+            "image_count": stats.get("image_count", 0),
+            "includes_images": image_aware,
             "percent": int(used * 100 / window) if window else 0,
             "enabled": bool(cfg.get("auto_compact", True)),
             "due": bool(cfg.get("auto_compact", True)) and used >= window * at,
@@ -364,4 +390,7 @@ def context_stats(conv, config: dict | None = None,
         "token_scope": count.scope,
         "token_source": count.source,
         "token_error": count.error,
+        # 純文字計數看不到視覺 prefill。張數帶出去，介面才說得出少算了什麼。
+        "image_count": count.image_count,
+        "includes_images": count.includes_images,
     }

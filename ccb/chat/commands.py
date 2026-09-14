@@ -159,13 +159,21 @@ def _cmd_context(ctl, arg):
     stats = compact_mod.context_stats(ctl.conv, config=cfg)
     limit = int(cfg.get("qwen_history_chars", 240000))
     pct = int(stats["chars"] * 100 / limit) if limit else 0
+    images = int(stats.get("image_count") or 0)
     lines = [
         f"目前對話：{stats['messages']} 則訊息、{stats['chars']:,} 字元"
         f"（{'精確' if stats['token_exact'] else '估算'} "
-        f"{stats['tokens']:,} tokens；範圍：已存對話＋角色模板）",
+        f"{stats['tokens']:,} tokens；範圍：已存對話＋角色模板"
+        + ("，**純文字**" if images else "") + "）",
         f"  使用者 {stats['user_chars']:,} ‧ AI 回覆 {stats['assistant_chars']:,}"
         + (f" ‧ 摘要 {stats['summary_chars']:,}" if stats["summary_chars"] else ""),
     ]
+    if images:
+        # 圖片的視覺 prefill 不在 chat template 的計數範圍內。少算了就要講，
+        # 不能讓上面那個數字被當成「這次請求要花多少」。
+        lines.append(
+            f"  另有 {images} 張圖片**未計入**上面的 token："
+            "視覺成本只有在實際送出含圖請求時才量得到")
     lines.extend(_budget_report(cfg, stats, limit, pct))
     lines.extend([
         ("tokenizer：" + stats["token_source"]
@@ -173,10 +181,13 @@ def _cmd_context(ctl, arg):
             if stats["token_error"] else "")),
         "太長時用 /compact 壓縮（會先備份，救得回來）",
     ])
-    observed = (ctl.conv.ui or {}).get("last_qwen_request_tokens")
+    ui = ctl.conv.ui or {}
+    observed = ui.get("last_qwen_request_tokens")
     if observed:
+        kind = ("含圖片" if ui.get("last_qwen_request_had_images")
+                else "該次未附圖")
         lines.insert(2, f"上次 Qwen 實際送入：{int(observed):,} tokens"
-                     "（伺服器觀測；可能含工具迴圈內容）")
+                     f"（伺服器觀測、{kind}；可能含工具迴圈內容）")
     ctl.notify_many(lines)
 
 

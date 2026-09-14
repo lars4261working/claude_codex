@@ -650,6 +650,12 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
     if backend_name == "qwen" and usage.get("last_input"):
         conv.ui["last_qwen_request_tokens"] = int(usage["last_input"])
         conv.ui["last_qwen_request_scope"] = "observed-server-request"
+        # 這個觀測值有沒有把視覺 prefill 算進去。純文字重算一定比它低，
+        # 所以壓縮判斷要優先採用它（見 compact.auto_compact_state）。
+        conv.ui["last_qwen_request_had_images"] = bool(usage.get("request_images"))
+        # 觀測值涵蓋到哪一則為止。這一輪的 assistant 訊息還沒加進去，所以
+        # 記 len+1；之後新增的訊息由壓縮判斷再自己補文字計數。
+        conv.ui["last_qwen_request_upto"] = len(conv.messages) + 1
 
     conv.add_assistant(backend_name, model or None, result["text"],
                        result["ok"], error, result["activities"],

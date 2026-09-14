@@ -18,11 +18,11 @@
 
 ## 3. Image-Aware Conversation Budgeting
 
-- [ ] 3.1 Carry an image marker through `conversation_messages()` instead of dropping non-text parts.
-- [ ] 3.2 Assign `TokenCount.includes_images` at every construction site and show the image count in `/context` and `/status`.
-- [ ] 3.3 Record the observed image-aware count from the request preflight or server usage on the conversation, and use it in `auto_compact_state()` with text added since.
-- [ ] 3.4 Label the count text-only, with the image count beside it, whenever no image-aware observation exists.
-- [ ] 3.5 Add tests for images-present labelling, observed-count reuse in the compaction decision, and the no-observation fallback label.
+- [x] 3.1 Carry an image marker through `conversation_messages()` instead of dropping non-text parts.
+- [x] 3.2 Assign `TokenCount.includes_images` at every construction site and show the image count in `/context` and `/status`.
+- [x] 3.3 Record the observed image-aware count from the request preflight or server usage on the conversation, and use it in `auto_compact_state()` with text added since.
+- [x] 3.4 Label the count text-only, with the image count beside it, whenever no image-aware observation exists.
+- [x] 3.5 Add tests for images-present labelling, observed-count reuse in the compaction decision, and the no-observation fallback label.
 
 ## 4. Capability Spec Promotion and Verification
 

@@ -1810,6 +1810,9 @@ class QwenBackend:
         if preflight_tokens is not None:
             usage["preflight_input"] = preflight_tokens
             usage["preflight_scope"] = preflight_scope
+        # 觀測值含不含圖片成本，只有組請求的這一層知道。帶出去，讓對話層的
+        # 預算不必再猜——猜錯的話 /context 顯示的數字會系統性偏低。
+        usage["request_images"] = int(bool(request_has_images))
         return {"text": outcome.text, "session_id": None, "ok": True,
                 "error": None, "activities": merged,
                 "resume_failed": False, "images": [], "usage": usage,

@@ -18,7 +18,7 @@ import subprocess
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 DEFAULT_CHARS_PER_TOKEN = 1.6
@@ -37,7 +37,10 @@ class TokenCount:
     scope: str
     source: str
     error: str | None = None
+    # True 只在這個數字**真的把圖片算進去**時成立（來自含圖請求的 preflight 或
+    # 伺服器 usage）。純文字計數一律 False，並用 image_count 說明少算了幾張。
     includes_images: bool = False
+    image_count: int = 0
 
 
 def estimate_tokens(chars: int, ratio: float = DEFAULT_CHARS_PER_TOKEN) -> int:
@@ -397,15 +400,46 @@ def message_counter(config: dict, *, blocking: bool = False):
     return _count
 
 
+def conversation_images(messages, images_dir=None) -> int:
+    """這段對話裡有幾張圖會進到請求。
+
+    兩種來源：assistant 產生的圖（``images`` 欄位），以及使用者訊息文字裡指到的
+    本機圖片路徑。後者要 lazy import ``backends``——那邊會 import 這個模組，
+    模組層 import 會繞成一圈。
+    """
+    try:
+        from .backends import find_message_images
+    except ImportError:
+        return 0
+    total = 0
+    for item in messages or ():
+        if not isinstance(item, dict):
+            continue
+        if item.get("role") == "assistant":
+            total += len(item.get("images") or [])
+            continue
+        try:
+            total += len(find_message_images(str(item.get("text") or ""),
+                                             images_dir=images_dir))
+        except (OSError, ValueError):
+            continue
+    return total
+
+
 def count_conversation(config: dict, messages: list[dict], *,
                        ratio: float = DEFAULT_CHARS_PER_TOKEN,
                        blocking: bool = True) -> TokenCount:
     local = dict(config)
     local["chars_per_token"] = ratio
     converted = conversation_messages(messages)
+    images = conversation_images(messages, config.get("images_dir"))
     if not converted:
-        return TokenCount(0, True, "chat-template", "empty-conversation")
-    return count_chat_tokens(local, converted,
-                             add_generation_prompt=False,
-                             chat_template_kwargs={"enable_thinking": False},
-                             blocking=blocking)
+        return TokenCount(0, True, "chat-template", "empty-conversation",
+                          image_count=images)
+    count = count_chat_tokens(local, converted,
+                              add_generation_prompt=False,
+                              chat_template_kwargs={"enable_thinking": False},
+                              blocking=blocking)
+    # 這是**純文字**計數：chat template 看不到圖片前處理。把張數帶出去，
+    # 讓介面說得出「另外還有 N 張圖沒算進這個數字」，而不是默默少算。
+    return replace(count, image_count=images) if images else count

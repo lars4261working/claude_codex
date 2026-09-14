@@ -271,5 +271,131 @@ class BackendWiringTest(_Tmp):
         self.assertIn("以原尺寸", notes[0])
 
 
+# ================================================== 8. 圖片感知的對話預算
+
+class ImageAwareBudgetTest(_Tmp):
+    """spec qwen-token-accounting · Image-aware conversation budgeting。"""
+
+    def _project(self):
+        from ccb.config import Project
+        (self.root / ".ai-shared").mkdir(parents=True, exist_ok=True)
+        return Project(self.root)
+
+    def _conv(self, with_image=False):
+        from ccb.chat.conversation import Conversation
+        chat = self.root / "chat"
+        chat.mkdir(parents=True, exist_ok=True)
+        conv = Conversation.new(chat)
+        if with_image:
+            shot = make_png(self.root / "shot.png", 400, 300)
+            conv.add_user(f"這張圖在說什麼 {shot}")
+        else:
+            conv.add_user("純文字問題")
+        conv.add_assistant("qwen", None, "回答", True)
+        return conv
+
+    # ---- 計數
+
+    def test_conversation_images_counts_user_attachments(self):
+        from ccb.chat.tokens import conversation_images
+        shot = make_png(self.root / "a.png", 100, 100)
+        messages = [{"role": "user", "text": f"看這張 {shot}"},
+                    {"role": "assistant", "text": "好"}]
+        self.assertEqual(conversation_images(messages), 1)
+
+    def test_conversation_images_counts_generated_images(self):
+        from ccb.chat.tokens import conversation_images
+        messages = [{"role": "assistant", "text": "畫好了",
+                     "images": ["a.png", "b.png"]}]
+        self.assertEqual(conversation_images(messages), 2)
+
+    def test_text_only_conversation_has_no_images(self):
+        from ccb.chat.tokens import conversation_images
+        self.assertEqual(conversation_images(
+            [{"role": "user", "text": "沒有圖"}]), 0)
+
+    def test_malformed_messages_do_not_crash_the_count(self):
+        from ccb.chat.tokens import conversation_images
+        self.assertEqual(conversation_images([None, 7, {}, {"role": "user"}]), 0)
+
+    # ---- 標示
+
+    def test_stats_report_the_image_count(self):
+        from ccb.chat import compact as compact_mod
+        conv = self._conv(with_image=True)
+        stats = compact_mod.context_stats(conv, config={}, blocking=False)
+
+        self.assertEqual(stats["image_count"], 1)
+        self.assertFalse(stats["includes_images"],
+                         "純文字計數不可以自稱含圖")
+
+    def test_text_only_conversation_reports_zero_images(self):
+        from ccb.chat import compact as compact_mod
+        stats = compact_mod.context_stats(self._conv(), config={}, blocking=False)
+        self.assertEqual(stats["image_count"], 0)
+
+    # ---- 壓縮判斷
+
+    def test_image_aware_observation_is_used_instead_of_text_recount(self):
+        """spec：有含圖觀測值就用它 ＋ 之後新增的文字，而不是重算純文字。"""
+        from ccb.chat import compact as compact_mod
+        conv = self._conv(with_image=True)
+        conv.ui["last_qwen_request_tokens"] = 40_000
+        conv.ui["last_qwen_request_had_images"] = True
+        conv.ui["last_qwen_request_upto"] = len(conv.messages)
+
+        state = compact_mod.auto_compact_state(self._project(), conv,
+                                               blocking=False)
+        self.assertGreaterEqual(state["used"], 40_000)
+        self.assertTrue(state["includes_images"])
+
+    def test_text_added_after_the_observation_is_added_on_top(self):
+        from ccb.chat import compact as compact_mod
+        conv = self._conv(with_image=True)
+        conv.ui["last_qwen_request_tokens"] = 40_000
+        conv.ui["last_qwen_request_had_images"] = True
+        conv.ui["last_qwen_request_upto"] = len(conv.messages)
+        before = compact_mod.auto_compact_state(self._project(), conv,
+                                                blocking=False)["used"]
+
+        conv.add_user("後來又問了一個很長的問題" * 200)
+        after = compact_mod.auto_compact_state(self._project(), conv,
+                                               blocking=False)["used"]
+        self.assertGreater(after, before)
+
+    def test_observation_without_images_is_not_substituted(self):
+        """那次請求沒附圖時，純文字計數本來就夠，不該拿觀測值蓋過去。"""
+        from ccb.chat import compact as compact_mod
+        conv = self._conv()
+        conv.ui["last_qwen_request_tokens"] = 90_000
+        conv.ui["last_qwen_request_had_images"] = False
+
+        state = compact_mod.auto_compact_state(self._project(), conv,
+                                               blocking=False)
+        self.assertLess(state["used"], 90_000)
+        self.assertFalse(state["includes_images"])
+
+    def test_no_observation_falls_back_to_labelled_text_only(self):
+        """spec：還沒有含圖觀測 → 數字明確標成純文字，不冒充完整請求量。"""
+        from ccb.chat import compact as compact_mod
+        conv = self._conv(with_image=True)
+
+        state = compact_mod.auto_compact_state(self._project(), conv,
+                                               blocking=False)
+        self.assertFalse(state["includes_images"])
+        self.assertEqual(state["image_count"], 1)
+
+    def test_garbage_observation_does_not_break_the_decision(self):
+        from ccb.chat import compact as compact_mod
+        conv = self._conv(with_image=True)
+        conv.ui["last_qwen_request_had_images"] = True
+        for junk in ("不是數字", None, -1, {}):
+            with self.subTest(junk=junk):
+                conv.ui["last_qwen_request_tokens"] = junk
+                state = compact_mod.auto_compact_state(self._project(), conv,
+                                                       blocking=False)
+                self.assertIsInstance(state["used"], int)
+
+
 if __name__ == "__main__":
     unittest.main()
