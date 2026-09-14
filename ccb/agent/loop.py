@@ -22,7 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .. import imagegen, imagejobs
-from . import (checkpoint as checkpoint_mod, completion, evidence as evidence_mod,
+from . import (budget, checkpoint as checkpoint_mod, completion,
+               evidence as evidence_mod,
                failure as failure_mod, handoff as handoff_mod, limits,
                outcome as outcome_mod, prompt as prompt_mod,
                read_versions as read_versions_mod,
@@ -188,6 +189,11 @@ class LoopConfig:
     conflict_protection: bool = False
     read_version_ledger: read_versions_mod.ReadVersionLedger | None = None
     task_ownership: TaskOwnership | None = None
+    # 回合上下文的 token 上限（0 = 未設定，沿用 context_budget_chars）。
+    context_budget_tokens: int = 0
+    # 由 chat 層注入的計數函式：counter(messages) -> TokenCount。分層是
+    # 單向的（chat → agent），所以真正的 tokenizer 由上層送進來。
+    token_counter: object = None
     # 這個對話專屬的完整工具輸出存放目錄；None = 工作區層級預設位置。
     tool_output_dir: object = None
     tool_registry_mode: str = "legacy"
@@ -1191,13 +1197,36 @@ def _run_agent_loop(client, workspace, messages, specs, config, emit, is_stopped
         note("輪數上限被設成 1，模型連一次工具都用不了——已當成 2 處理。"
              "要不限輪數請設 0，並確認 ccb 是重開過的（舊版會把 0 夾成 1）")
 
+    # 單位換算讓判斷翻面時只講一次；每輪都講會把它變成雜訊。
+    _announced: dict = {}
+
     def compact_if_needed() -> None:
         before_chars = estimate_chars(result.messages)
-        dropped = microcompact(result.messages, config.context_budget_chars,
+        # 觸發判斷走共用入口：有 token 上限與計數器就以 token 計價，否則退回
+        # 字元並標示估算。清除幅度仍以字元逼近——每清一則就重數一次 token 太貴，
+        # 而壓縮目標本來就是近似的。要誠實的是「該不該壓」，不是「壓幾個字」。
+        measured = budget.measure(
+            "回合上下文", result.messages,
+            char_limit=config.context_budget_chars,
+            token_limit=config.context_budget_tokens,
+            counter=config.token_counter,
+            char_sizer=estimate_chars)
+        notice = budget.divergence_notice(measured)
+        if notice and not _announced.get("divergence"):
+            _announced["divergence"] = True
+            note(notice)
+        target = config.context_budget_chars
+        if measured.unit == budget.TOKENS and measured.over and before_chars:
+            # token 說超標、字元說沒有：按超標比例換算一個字元目標，讓清除
+            # 幅度跟真正的超標程度相稱，而不是完全不動。
+            target = min(target, max(1000, int(
+                before_chars * measured.limit / max(1, measured.used))))
+        dropped = microcompact(result.messages, target,
                                summarize=summarise_cleared if config.compact_notes
                                else None)
         if dropped:
-            note(f"上下文超過 {config.context_budget_chars // 1000}K 字元，"
+            note(f"上下文超過 {measured.limit:,} {measured.unit}"
+                 f"（{'精確' if measured.exact else '估算'}），"
                  + (f"已把 {dropped} 則較早的工具結果濃縮成筆記"
                     if config.compact_notes else
                     f"已清除 {dropped} 則較早的工具結果內容"))

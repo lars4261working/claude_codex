@@ -1629,7 +1629,8 @@ class TuiController:
         def work():
             summary, error = compact_mod.summarize(
                 self.project, self.conv.messages, backend=backend, model=model,
-                instruction=instruction, stopped=lambda: self.control.stop_requested)
+                instruction=instruction, stopped=lambda: self.control.stop_requested,
+                checkpoint=self.conv.qwen_checkpoint)
             if error:
                 self.notify(f"{verb}失敗：{error}")
                 return

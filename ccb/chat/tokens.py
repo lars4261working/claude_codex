@@ -380,6 +380,23 @@ def conversation_messages(messages: list[dict]) -> list[dict]:
     return converted
 
 
+def message_counter(config: dict, *, blocking: bool = False):
+    """Return ``counter(messages) -> TokenCount`` for the shared budget entry point.
+
+    Non-blocking by default: a budget decision must never stall a turn waiting for
+    the tokenizer helper. An unfinished count comes back labelled inexact, which is
+    exactly what ``agent.budget.measure`` needs in order to say so.
+    """
+    local = dict(config)
+
+    def _count(messages):
+        return count_chat_tokens(local, list(messages or ()),
+                                 add_generation_prompt=False,
+                                 chat_template_kwargs={"enable_thinking": False},
+                                 blocking=blocking)
+    return _count
+
+
 def count_conversation(config: dict, messages: list[dict], *,
                        ratio: float = DEFAULT_CHARS_PER_TOKEN,
                        blocking: bool = True) -> TokenCount:

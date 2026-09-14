@@ -144,7 +144,10 @@ TUI 切換流的交接單位是「整個 session」；統一對話介面把交�
   [Job runtime](JOB_RUNTIME.md)。
 - **雙層記憶**：Claude/Codex 有自己的原生 session，介面只補
   「seen 水位線之後」的缺口。Qwen HTTP 本身 stateless，每回合重帶近期
-  完整對話，並用 `qwen_history_chars` 保守限制 prompt 大小。
+  完整對話，並用 `qwen_history_chars` 保守限制 prompt 大小。設了
+  `qwen_history_tokens` 之後改以模型自己的 tokenizer 計價，字元上限退居
+  沒有 tokenizer 環境時的 fallback；兩者都走 `agent/budget.py` 這一個入口，
+  回傳的計量一律帶「精確還是估算」，介面不會把估算講成精確。
 - **Qwen 服務生命週期**：首次選用時由行程共用的 manager 啟動 MLX server；
   模型只載入一次，回合的「停止」只關閉 SSE 連線，ccb 離開時再終止整個服務。
   預設關閉 thinking，`qwen_max_tokens`（預設 2048）限制單次模型呼叫輸出；

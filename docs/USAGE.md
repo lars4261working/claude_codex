@@ -200,6 +200,10 @@ Qwen 現在不只是離線聊天，而是**有工具的本機代理**——預�
 - `qwen_max_iterations: 20`：一個回合最多來回 20 輪「模型→工具→模型」，
   最後一輪會強制關閉工具、逼模型直接給出最終回答。
 - `qwen_history_chars: 240000`：每回合重帶近期完整對話，但設保守字元上限。
+- `qwen_history_tokens: 0`、`qwen_context_tokens: 0`：設成大於 0 就改用
+  **模型自己的 tokenizer** 計價，對應的字元上限退居沒有 tokenizer 時的
+  fallback。字元其實一律高估 token 數（程式碼對話高估到 142%），實測見
+  [字元 vs token](benchmarks/context-budget-units-v1/README.md)。
 - 回覆中仍可點「停止」或用 `/stop`；只中斷這一回合，已載入模型保留。
 
 ### Qwen 工具層怎麼用

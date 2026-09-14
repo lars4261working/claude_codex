@@ -185,6 +185,8 @@ class ChatServer:
                 "router_model": cfg.get("router_model", "haiku"),
                 "qwen_max_iterations": cfg.get("qwen_max_iterations", 12),
                 "qwen_context_chars": cfg.get("qwen_context_chars", 80000),
+                "qwen_history_tokens": cfg.get("qwen_history_tokens", 0),
+                "qwen_context_tokens": cfg.get("qwen_context_tokens", 0),
                 "auto_compact": cfg.get("auto_compact", True),
                 "context_window_tokens": cfg.get("context_window_tokens", 120000)}
         for key in list(self._ENUMS) + list(self._BOOLS):
@@ -231,6 +233,12 @@ class ChatServer:
                     clean[key] = max(8_000, min(400_000, int(value)))
                 except (TypeError, ValueError):
                     return False, "qwen_context_chars 必須是整數"
+            elif key in ("qwen_history_tokens", "qwen_context_tokens"):
+                # 0 是合法值，代表「這個上限沒開，沿用對應的字元上限」。
+                try:
+                    clean[key] = max(0, min(400_000, int(value)))
+                except (TypeError, ValueError):
+                    return False, f"{key} 必須是整數"
             elif key == "prompt_profile":
                 name = str(value or "").strip()
                 if name:

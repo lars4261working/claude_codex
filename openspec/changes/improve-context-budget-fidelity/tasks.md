@@ -8,21 +8,21 @@
 
 ## 2. One Budget Vocabulary
 
-- [ ] 2.1 Route the turn budget and the history budget through the shared counting entry point, branching on the returned count rather than on how it was produced.
-- [ ] 2.2 Reinterpret existing character keys as fallback bounds and add optional token-denominated keys that take precedence when set.
-- [ ] 2.3 Keep the calibrated estimate path working with no tokenizer environment, and label every displayed estimate.
-- [ ] 2.4 Report the nearest limit, its unit, and its exactness in the context command, and announce the first time a token-based decision differs from what the character estimate would have done.
-- [ ] 2.5 Add tests for exact path, fallback path, precedence of token keys, and the nearest-limit report.
+- [x] 2.1 Route the turn budget and the history budget through the shared counting entry point, branching on the returned count rather than on how it was produced.
+- [x] 2.2 Reinterpret existing character keys as fallback bounds and add optional token-denominated keys that take precedence when set.
+- [x] 2.3 Keep the calibrated estimate path working with no tokenizer environment, and label every displayed estimate.
+- [x] 2.4 Report the nearest limit, its unit, and its exactness in the context command, and announce the first time a token-based decision differs from what the character estimate would have done.
+- [x] 2.5 Add tests for exact path, fallback path, precedence of token keys, and the nearest-limit report.
 
 ## 3. Task-Aware Summarisation
 
-- [ ] 3.1 Pass the active goal and unfinished todo items into the conversation summarisation prompt, from the structures the status projection already maintains.
-- [ ] 3.2 Leave the prompt task-neutral when no todo state exists, so existing behaviour is preserved.
-- [ ] 3.3 Add tests asserting unfinished items reach the prompt, that the archive and `summary` role behaviour is unchanged, and that a summariser failure still leaves the conversation usable.
+- [x] 3.1 Pass the active goal and unfinished todo items into the conversation summarisation prompt, from the structures the status projection already maintains.
+- [x] 3.2 Leave the prompt task-neutral when no todo state exists, so existing behaviour is preserved.
+- [x] 3.3 Add tests asserting unfinished items reach the prompt, that the archive and `summary` role behaviour is unchanged, and that a summariser failure still leaves the conversation usable.
 
 ## 4. Measurement and Verification
 
-- [ ] 4.1 Measure one CJK-heavy and one code-heavy conversation under both units, and record how far the 1.6 characters-per-token assumption was off, in `docs/benchmarks/`.
-- [ ] 4.2 Revisit the "history summarisation is unnecessary" decision in `openspec/specs/qwen-agent-context.md` R-C6 with the measured numbers, and either confirm it with data or open a follow-up.
-- [ ] 4.3 Add the new cases to `docs/測試清單.md`.
-- [ ] 4.4 Run `openspec validate improve-context-budget-fidelity --strict`, the focused tests, and the complete zero-model regression suite; record counts, skips, duration, and commit.
+- [x] 4.1 Measure one CJK-heavy and one code-heavy conversation under both units, and record how far the 1.6 characters-per-token assumption was off, in `docs/benchmarks/`.
+- [x] 4.2 Revisit the "history summarisation is unnecessary" decision in `openspec/specs/qwen-agent-context.md` R-C6 with the measured numbers, and either confirm it with data or open a follow-up.
+- [x] 4.3 Add the new cases to `docs/測試清單.md`.
+- [x] 4.4 Run `openspec validate improve-context-budget-fidelity --strict`, the focused tests, and the complete zero-model regression suite; record counts, skips, duration, and commit.

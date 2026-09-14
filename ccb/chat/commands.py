@@ -105,9 +105,59 @@ def _cmd_artifact(ctl, arg):
     ctl.import_artifact(arg)
 
 
+
+def _budget_report(cfg, stats, char_limit: int, char_pct: int) -> list[str]:
+    """把三個上限講成同一套話：各自用了多少、什麼單位、準不準、哪個先到。
+
+    使用者讀到一個百分比卻說不出它是哪個界線、怎麼算的，就沒辦法診斷「為什麼
+    這次壓得比上次早」。所以每一行都帶單位與精確性，最後明講哪個最接近。
+    """
+    from ..agent import budget as budget_mod
+
+    def _positive(key) -> int:
+        try:
+            value = int(cfg.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+        return value if value > 0 else 0
+
+    exact = bool(stats["token_exact"])
+    tokens = int(stats["tokens"])
+    measured: list = []
+
+    history_tokens = _positive("qwen_history_tokens")
+    if history_tokens:
+        measured.append(budget_mod.Measurement(
+            "每回合重帶歷史", tokens, history_tokens, budget_mod.TOKENS, exact=exact))
+    else:
+        measured.append(budget_mod.Measurement(
+            "每回合重帶歷史", int(stats["chars"]), char_limit, budget_mod.CHARS))
+
+    try:
+        window = max(1000, int(cfg.get("context_window_tokens") or 120000))
+        at = min(0.99, max(0.1, float(cfg.get("auto_compact_at") or 0.75)))
+    except (TypeError, ValueError):
+        window, at = 120000, 0.75
+    if cfg.get("auto_compact", True):
+        measured.append(budget_mod.Measurement(
+            "自動壓縮觸發點", tokens, int(window * at), budget_mod.TOKENS, exact=exact))
+
+    lines = [item.describe() for item in measured]
+    near = budget_mod.nearest(measured)
+    if near is not None:
+        lines.append(f"最接近的界線：{near.name}"
+                     f"（{near.percent}%，以{near.unit}計，"
+                     f"{'精確' if near.exact else '估算'}）")
+    if not history_tokens:
+        lines.append(f"  歷史以字元計價（{char_pct}%）；要改以 token 計價，"
+                     "設定 qwen_history_tokens")
+    return lines
+
+
 def _cmd_context(ctl, arg):
-    stats = compact_mod.context_stats(ctl.conv, config=ctl.project.config)
-    limit = int(ctl.project.config.get("qwen_history_chars", 240000))
+    cfg = ctl.project.config
+    stats = compact_mod.context_stats(ctl.conv, config=cfg)
+    limit = int(cfg.get("qwen_history_chars", 240000))
     pct = int(stats["chars"] * 100 / limit) if limit else 0
     lines = [
         f"目前對話：{stats['messages']} 則訊息、{stats['chars']:,} 字元"
@@ -115,12 +165,14 @@ def _cmd_context(ctl, arg):
         f"{stats['tokens']:,} tokens；範圍：已存對話＋角色模板）",
         f"  使用者 {stats['user_chars']:,} ‧ AI 回覆 {stats['assistant_chars']:,}"
         + (f" ‧ 摘要 {stats['summary_chars']:,}" if stats["summary_chars"] else ""),
-        f"本機 Qwen 每回合重帶上限 {limit:,} 字元，目前用了 {pct}%",
+    ]
+    lines.extend(_budget_report(cfg, stats, limit, pct))
+    lines.extend([
         ("tokenizer：" + stats["token_source"]
          + (f"；fallback 原因：{stats['token_error']}"
             if stats["token_error"] else "")),
         "太長時用 /compact 壓縮（會先備份，救得回來）",
-    ]
+    ])
     observed = (ctl.conv.ui or {}).get("last_qwen_request_tokens")
     if observed:
         lines.insert(2, f"上次 Qwen 實際送入：{int(observed):,} tokens"

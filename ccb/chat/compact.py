@@ -57,12 +57,55 @@ _PROMPT = """{marker}
 - 不要呼叫任何工具，直接輸出摘要本文
 - 不要寫「以下是摘要」這種開場白，也不要寫結語
 - 用條列，必要時分小標題
-{extra}
+{task}{extra}
 以下是要摘要的對話：
 
 <對話>
 {transcript}
 </對話>"""
+
+
+# 未完成的 todo 狀態要帶進摘要——回合內的筆記那一關早就這樣做了（它會把「正在
+# 回答的問題」一起餵給濃縮器）；對話層級的 /compact 卻是任務盲的，明明手上就
+# 有待辦清單。摘要會**取代**原始訊息，把下一步要用的東西摘掉等於白做。
+_TASK_MAX_ITEMS = 12
+_TASK_MAX_CHARS = 500
+_UNFINISHED = {"pending", "in_progress"}
+_TASK_MARK = {"in_progress": "[~]", "pending": "[ ]"}
+
+
+def task_context(checkpoint) -> str:
+    """從對話的 checkpoint 抽出目標與未完成項目；沒有就回空字串。
+
+    回空字串是**刻意**的合約：沒有待辦狀態時 prompt 必須跟今天一字不差，
+    這個功能才不會在沒有任務的對話裡改變既有行為。
+    """
+    if not isinstance(checkpoint, dict):
+        return ""
+    goal = str(checkpoint.get("question") or "").strip()[:_TASK_MAX_CHARS]
+    items = []
+    raw = checkpoint.get("todos")
+    if isinstance(raw, list):
+        for entry in raw[:_TASK_MAX_ITEMS]:
+            if not isinstance(entry, dict):
+                continue
+            status = str(entry.get("status") or "pending")
+            if status not in _UNFINISHED:
+                continue
+            content = str(entry.get("content") or "").strip()[:_TASK_MAX_CHARS]
+            if content:
+                items.append(f"{_TASK_MARK.get(status, '[ ]')} {content}")
+    if not goal and not items:
+        return ""
+    lines = ["", "這段對話手上還有沒做完的工作。摘要**必須**保留這些項目要用到的"
+             "檔案路徑、決定、數值與卡住的原因："]
+    if goal:
+        lines.append(f"目前的目標：{goal}")
+    if items:
+        lines.append("未完成項目：")
+        lines.extend(f"  {item}" for item in items)
+    lines.append("")
+    return "\n".join(lines)
 
 
 def build_transcript(messages: list[dict], limit: int = _TRANSCRIPT_LIMIT) -> str:
@@ -95,12 +138,14 @@ def build_transcript(messages: list[dict], limit: int = _TRANSCRIPT_LIMIT) -> st
     return "\n\n".join(lines)
 
 
-def build_prompt(messages: list[dict], instruction: str = "") -> str:
+def build_prompt(messages: list[dict], instruction: str = "",
+                 checkpoint=None) -> str:
     extra = ""
     if instruction.strip():
         extra = (f"\n使用者特別要求這份摘要著重於：{instruction.strip()}\n"
                  f"（仍然要遵守上面的必須保留/丟掉規則）\n")
     return _PROMPT.format(marker=CCB_INTERNAL_MARKER, extra=extra,
+                          task=task_context(checkpoint),
                           transcript=build_transcript(messages))
 
 
@@ -121,7 +166,8 @@ def resolve_backend(project, requested: str) -> tuple[str, str]:
 
 
 def summarize(project, messages: list[dict], *, backend: str, model: str = "",
-              instruction: str = "", stopped=None) -> tuple[str, str]:
+              instruction: str = "", stopped=None,
+              checkpoint=None) -> tuple[str, str]:
     """跑一次摘要。回傳 (摘要文字, 錯誤訊息)；成功時錯誤為空字串。"""
     from .backends import BACKEND_CLASSES
 
@@ -135,7 +181,7 @@ def summarize(project, messages: list[dict], *, backend: str, model: str = "",
     cfg = project_config(project)
     # A summary is a separate request; never inherit a routed parent model.
     cfg.pop("_model_profile", None)
-    prompt = build_prompt(usable, instruction)
+    prompt = build_prompt(usable, instruction, checkpoint)
     options: dict = {}
     if backend == "qwen":
         options["qwen"] = {
@@ -272,7 +318,8 @@ def maybe_auto_compact(project, conv, note) -> bool:
          f"{'精確' if state.get('exact') else '估算'} {state['used']:,} tokens），"
          f"自動壓縮中…（{backend}）")
     summary, error = summarize(project, conv.messages, backend=backend,
-                               model=str(project.config.get("compact_model") or ""))
+                               model=str(project.config.get("compact_model") or ""),
+                               checkpoint=conv.qwen_checkpoint)
     if error:
         note(f"自動壓縮失敗（{error}）——這回合先照原樣送出")
         return False

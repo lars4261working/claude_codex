@@ -18,6 +18,7 @@ import time
 import uuid
 from pathlib import Path
 
+from ..agent import budget
 from ..markers import CHAT_END_MARKER, CHAT_PREAMBLE_PREFIX, delimit_untrusted
 
 BACKENDS = ("claude", "codex", "qwen")
@@ -286,7 +287,8 @@ class Conversation:
                 f"\n\n{CHAT_END_MARKER}\n\n" + current_text)
 
     def build_messages(self, backend: str,
-                       char_limit: int | None = None) -> list[dict]:
+                       char_limit: int | None = None, *,
+                       token_limit: int = 0, counter=None) -> list[dict]:
         """把對話歷史轉成 OpenAI role 訊息（給沒有原生 session 的後端）。
 
         與 build_prompt() 的差別，也是加工具層之後非做不可的一件事：
@@ -300,23 +302,37 @@ class Conversation:
         超過 char_limit 時從最舊的開始丟，並在第一則保留訊息前面註明丟了幾則。
         """
         limit = _HANDOFF_TOTAL_CHARS if char_limit is None else max(1000, int(char_limit))
-        kept: list[dict] = []
-        total = 0
-        dropped = 0
-        for index in range(len(self.messages) - 1, -1, -1):
-            msg = self.messages[index]
-            content = self._as_message_content(backend, msg)
-            if not content:
-                continue
-            content = _neutralise_unbacked_claim(msg, content)
-            if total + len(content) > limit and kept:
-                dropped = index + 1
-                break
-            # 摘要放在 user 位置：它是「給模型的背景資料」，不是模型說過的話。
-            role = ("user" if msg["role"] in ("user", "summary", "artifact")
-                    else "assistant")
-            kept.insert(0, {"role": role, "content": content})
-            total += len(content)
+
+        def _select(bound: int) -> tuple[list[dict], int]:
+            kept: list[dict] = []
+            total = 0
+            dropped = 0
+            for index in range(len(self.messages) - 1, -1, -1):
+                msg = self.messages[index]
+                content = self._as_message_content(backend, msg)
+                if not content:
+                    continue
+                content = _neutralise_unbacked_claim(msg, content)
+                if total + len(content) > bound and kept:
+                    dropped = index + 1
+                    break
+                # 摘要放在 user 位置：它是「給模型的背景資料」，不是模型說過的話。
+                role = ("user" if msg["role"] in ("user", "summary", "artifact")
+                        else "assistant")
+                kept.insert(0, {"role": role, "content": content})
+                total += len(content)
+            return kept, dropped
+
+        kept, dropped = _select(limit)
+        # 選「幾則」用字元增量（便宜）；有 token 上限與計數器時再**量一次**，
+        # 真的超標才按比例收緊重選一次。最多數兩次 token，不是每則都數。
+        if token_limit > 0 and counter is not None and kept:
+            measured = budget.measure("對話歷史", kept, char_limit=limit,
+                                      token_limit=token_limit, counter=counter)
+            if measured.unit == budget.TOKENS and measured.over:
+                tighter = max(1000, int(limit * measured.limit
+                                        / max(1, measured.used)))
+                kept, dropped = _select(tighter)
         if dropped and kept:
             kept[0]["content"] = (f"（更早的 {dropped} 則訊息因篇幅略過）\n\n"
                                   + kept[0]["content"])

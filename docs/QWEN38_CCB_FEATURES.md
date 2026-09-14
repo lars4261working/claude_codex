@@ -124,7 +124,9 @@ Git、測試、shell、Web、圖片、任務續跑與受控 worker 能力。
 | `qwen_show_thinking` | `true` | 有產生時是否在 UI 顯示 |
 | `qwen_max_tokens` | `2048` | 工具輪單次呼叫預設上限 |
 | `qwen_final_max_tokens` | `8192` | 最終回答、熔斷與續寫呼叫；強制關閉 thinking |
-| `qwen_history_chars` | `240000` | 每回合重帶的近期對話上限 |
+| `qwen_history_chars` | `240000` | 每回合重帶的近期對話上限（token 鍵沒設時生效） |
+| `qwen_history_tokens` | `0` | > 0 則以真實 token 計價歷史；0 = 用字元上限 |
+| `qwen_context_tokens` | `0` | > 0 則以真實 token 計價回合上下文；0 = 用字元上限 |
 | `qwen_context_chars` | `80000` | Agent 輪內訊息上限；超過後濃縮或清除較早工具結果 |
 | `qwen_exact_tokens` | `true` | 使用相同 Qwen tokenizer 與 chat template 計數；不可用時明示估算 |
 | `qwen_tokenizer_timeout` | `5` | 常駐 tokenizer helper 單次等待秒數 |

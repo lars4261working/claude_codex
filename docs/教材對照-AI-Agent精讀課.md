@@ -83,8 +83,24 @@ ccb 不是「大致符合」，而是**照著同一套原理獨立做過一遍�
 
 三個閘門單位不同（token vs 字元），最保守的其實是回合內那個 80k 字元。
 R-C6 說「不做 LLM 摘要式壓縮」的理由是 262K context 用不完——但這句話成立的前提是
-**字元估算沒有低估**，而 `DEFAULT_CHARS_PER_TOKEN = 1.6` 對純中文會低估、對程式碼會高估。
+字元估算沒有偏差，而 `DEFAULT_CHARS_PER_TOKEN = 1.6` 從來沒有被量過。
 `tokens.py` 已經有 `calibrate()` 用 server usage 校準，卻沒有用在 R-C4 的歷史裁切上。
+
+**2026-09-14 已處理（`improve-context-budget-fidelity`）。** 這一節提的問題成立，
+但上面那句「對純中文會低估、對程式碼會高估」是**推測，而且方向講反了**。實測
+（只載 tokenizer，不載權重）顯示 1.6 對兩者**都高估 token 數**，只是程度差很多：
+
+| 內容 | 實際 字元/token | 1.6 假設高估 |
+|---|---:|---:|
+| CJK 散文 | 1.953 | 22% |
+| 中文註解的程式碼 | 2.607 | 63% |
+| 純 Python | 3.864 | **142%** |
+
+三個閘門現在走同一個入口 `agent/budget.py`：設了 `qwen_history_tokens` /
+`qwen_context_tokens` 就以真 tokenizer 計價，沒設就完全維持字元行為，而且回傳的
+計量一律標明「精確還是估算」。R-C6 用量過的數字複核後**維持原判**（最壞情況只
+用到 47%）。數據見
+[字元 vs token](benchmarks/context-budget-units-v1/README.md)。
 
 建議：讓 R-C4 也走 `count_conversation()`（已經有快取與 fallback 標籤），
 字元數只當 tokenizer 不可用時的備援。這樣三個閘門單位一致，也能誠實顯示「離牆多遠」。

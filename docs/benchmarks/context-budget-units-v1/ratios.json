@@ -1,0 +1,23 @@
+{
+  "cjk-prose": {
+    "chars": 60000,
+    "tokens": 30727,
+    "chars_per_token": 1.953,
+    "assumption_error_percent": -18.1,
+    "tokens_if_assumed_1_6": 37500
+  },
+  "code-python": {
+    "chars": 60000,
+    "tokens": 15527,
+    "chars_per_token": 3.864,
+    "assumption_error_percent": -58.6,
+    "tokens_if_assumed_1_6": 37500
+  },
+  "mixed-code-with-cjk-comments": {
+    "chars": 16573,
+    "tokens": 6356,
+    "chars_per_token": 2.607,
+    "assumption_error_percent": -38.6,
+    "tokens_if_assumed_1_6": 10358
+  }
+}

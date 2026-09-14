@@ -381,5 +381,72 @@ class AutoCompactTest(unittest.TestCase):
         self.assertTrue(any("失敗" in n for n in notes))
 
 
+# ============================================ 任務感知的摘要（agent-context-budget）
+
+class TaskAwareSummaryTest(unittest.TestCase):
+    """摘要會**取代**原始訊息，所以下一步要用的東西不能被摘掉。"""
+
+    CHECKPOINT = {
+        "question": "把生圖的取消路徑修好",
+        "todos": [
+            {"status": "completed", "content": "找出 runner 的 process group"},
+            {"status": "in_progress", "content": "讓 /cancel 清掉整個 group"},
+            {"status": "pending", "content": "補一個取消後仍能排下一件的測試"},
+        ],
+    }
+
+    def test_unfinished_items_and_goal_reach_the_prompt(self):
+        prompt = compact_mod.build_prompt(
+            [{"role": "user", "text": "嗨"}], "", self.CHECKPOINT)
+
+        self.assertIn("把生圖的取消路徑修好", prompt)
+        self.assertIn("讓 /cancel 清掉整個 group", prompt)
+        self.assertIn("補一個取消後仍能排下一件的測試", prompt)
+
+    def test_completed_items_are_not_carried(self):
+        """已完成的事不必再保留，帶進去只會稀釋指示。"""
+        prompt = compact_mod.build_prompt(
+            [{"role": "user", "text": "嗨"}], "", self.CHECKPOINT)
+        self.assertNotIn("找出 runner 的 process group", prompt)
+
+    def test_without_todo_state_the_prompt_is_unchanged(self):
+        """spec：沒有待辦狀態時，prompt 必須跟今天一字不差。"""
+        messages = [{"role": "user", "text": "嗨"}]
+        baseline = compact_mod.build_prompt(messages)
+
+        for empty in (None, {}, {"todos": []},
+                      {"todos": [{"status": "completed", "content": "做完了"}]}):
+            with self.subTest(empty=empty):
+                self.assertEqual(
+                    compact_mod.build_prompt(messages, "", empty), baseline)
+
+    def test_malformed_checkpoint_is_ignored_not_fatal(self):
+        messages = [{"role": "user", "text": "嗨"}]
+        baseline = compact_mod.build_prompt(messages)
+
+        for junk in ("字串", 42, {"todos": "不是清單"},
+                     {"todos": [None, 7, {"status": "pending"}]}):
+            with self.subTest(junk=junk):
+                self.assertEqual(
+                    compact_mod.build_prompt(messages, "", junk), baseline)
+
+    def test_task_block_is_bounded(self):
+        """待辦清單不可以把摘要指示本身擠掉。"""
+        huge = {"question": "目標" * 5_000,
+                "todos": [{"status": "pending", "content": "項目" * 5_000}
+                          for _ in range(50)]}
+        block = compact_mod.task_context(huge)
+
+        self.assertLess(len(block), 12_000)
+        self.assertLessEqual(block.count("[ ]"), 12)
+
+    def test_instruction_and_task_coexist(self):
+        prompt = compact_mod.build_prompt(
+            [{"role": "user", "text": "嗨"}], "只留結論", self.CHECKPOINT)
+
+        self.assertIn("只留結論", prompt)
+        self.assertIn("讓 /cancel 清掉整個 group", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

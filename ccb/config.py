@@ -95,7 +95,13 @@ DEFAULTS = {
     "qwen_top_k": 20,
     # Qwen HTTP 後端無原生 session，因此每回合重帶近期完整對話；以字元
     # 做保守上限，避免意外超過模型 262K token context。
+    #
+    # 字元是 tokenizer helper 出現之前的保守選擇，現在它是 **fallback**：
+    # 下面兩個 token 鍵有設（> 0）時就改以模型自己的 tokenizer 計價，字元上限
+    # 退居沒有 tokenizer 環境時的界線。沒設就完全維持既有行為，不需要設定遷移。
     "qwen_history_chars": 240000,
+    "qwen_history_tokens": 0,
+    "qwen_context_tokens": 0,
     # 附加在系統提示詞最後的自訂指示（空字串 = 不附加）。
     # 身分、工具規範、環境、專案記憶由 ccb/agent/prompt.py 自動組裝，
     # 這裡只放「這個專案特別想叮嚀 Qwen 的事」。

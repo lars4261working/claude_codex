@@ -81,6 +81,16 @@ class TurnControl:
             self._stop_backend()
 
 
+
+def _positive_int(value) -> int:
+    """設定值轉正整數；不合法或未設定一律回 0（= 這個上限沒開）。"""
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
+
+
 def store_image(images_dir: Path, cid: str, src_path: str) -> str | None:
     """把後端生成的圖複製進 images_dir/<cid>/，回傳可服務的相對路徑。
 
@@ -386,8 +396,14 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
         # 歷史走 build_messages 而非 build_prompt：本機後端有工具迴圈，
         # 需要真正的 role 結構（工具結果一定要是 role="tool"），
         # 把整段對話壓成一個 user 字串會破壞 Qwen3 的多步推理。
+        # 歷史預算走共用入口：qwen_history_tokens 有設就以 token 計價，
+        # 沒設就完全維持既有的字元行為（不需要設定遷移）。
+        from .tokens import message_counter
+        history_tokens = _positive_int(cfg.get("qwen_history_tokens"))
         qwen_history = conv.build_messages(
-            backend_name, cfg.get("qwen_history_chars", 240000))
+            backend_name, cfg.get("qwen_history_chars", 240000),
+            token_limit=history_tokens,
+            counter=message_counter(cfg) if history_tokens else None)
         qwen_mixed = conv.has_other_backends(backend_name)
         prompt = text
     else:

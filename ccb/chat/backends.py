@@ -1545,6 +1545,8 @@ class QwenBackend:
         if not isinstance(control_events, SafePointQueue):
             control_events = SafePointQueue()
 
+
+        turn_context_tokens = _cfg_int(cfg.get('qwen_context_tokens'), 0, 0)
         loop_config = LoopConfig(
             tool_registry_mode=cfg.get("qwen_tool_registry_mode") or "legacy",
             process_sandbox_mode=cfg.get("qwen_process_sandbox") or "legacy",
@@ -1598,6 +1600,11 @@ class QwenBackend:
             capability_broker=capability_broker,
             audit_contract=audit_contract,
             tool_output_dir=_tool_output_dir(cfg, workspace),
+            # 回合上下文預算：qwen_context_tokens 有設才以 token 計價，
+            # 並把計數器注入 agent 層（分層是單向的，迴圈不 import chat）。
+            context_budget_tokens=turn_context_tokens,
+            token_counter=(token_mod.message_counter(cfg)
+                           if turn_context_tokens else None),
         )
 
         # ---------------------------------------------------- 跑迴圈

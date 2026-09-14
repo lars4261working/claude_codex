@@ -65,6 +65,20 @@
 若之後改用 context 較小的模型，再依 `claurst` 的 `AUTOCOMPACT_TRIGGER_FRACTION=0.90`、
 `KEEP_RECENT_MESSAGES=10` 這組參數補上。
 
+**2026-09-14 複核（已量過，不再是估計）**：上面那句「遠在其下」原本暗含了
+「1 字元 ≈ 1 token」，比程式碼裡的 1.6 假設還保守——等於用一個沒驗證過的數字
+撐一個設計決定。用模型自己的 tokenizer 實測後，結論**更站得住**：
+
+| 內容型態 | 240K 字元換算 | 佔 262K context |
+|---|---:|---:|
+| 全中文散文（最壞情況） | 122,900 tokens | 47% |
+| 中文註解的程式碼 | 92,100 tokens | 35% |
+| 純程式碼 | 62,100 tokens | 24% |
+
+R-C6 維持原判。完整數據、可重跑指令與對 `qwen_history_tokens` 的意義見
+[字元 vs token 實測](../../docs/benchmarks/context-budget-units-v1/README.md)。
+換模型時重新計算只需要再跑一次那個腳本。
+
 ## R-C7 · Qwen 沒有 session_id
 
 `QwenBackend.run()` 永遠回 `session_id: None`。它是 stateless HTTP，每回合重帶歷史。
