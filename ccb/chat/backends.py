@@ -504,6 +504,35 @@ def find_message_images(text: str, limit: int = 4,
     return found
 
 
+
+def _bound_images(cfg, paths, *, activity, force_original: bool = False):
+    """送圖之前把長邊壓到上限，並在活動列講出**實際送出去的是什麼**。
+
+    每一條失敗路徑都退回原檔——縮不動不該讓回合失敗，但也不能不講：使用者只會
+    看到「很慢」，不會知道送出去的是一張 4032×3024。
+    """
+    from .. import image_bounds
+
+    paths = list(paths or [])
+    if not paths:
+        return paths
+    edge = image_bounds.clamp_edge(cfg.get("qwen_image_max_edge"))
+    images_dir = cfg.get("images_dir")
+    cache_dir = Path(images_dir) / ".bounded" if images_dir else None
+    image_root = cfg.get("image_root")
+    pillow = (Path(image_root).expanduser() / ".venv" / "bin" / "python"
+              if image_root else None)
+
+    sent = []
+    for path in paths:
+        bounded = image_bounds.bound_image(
+            path, max_edge=edge, cache_dir=cache_dir,
+            pillow_python=pillow, force_original=force_original)
+        activity("圖片 " + bounded.describe)
+        sent.append(bounded.send)
+    return sent
+
+
 def build_user_message(prompt: str, images: list[Path]) -> dict:
     """有圖就組成 parts 陣列；沒有就維持單純的字串。
 
@@ -1461,6 +1490,11 @@ class QwenBackend:
                     carry = index
                     break
 
+        # 使用者這一則明講要原圖時，這一則就不套上限——猜錯的代價不對稱：
+        # 誤判成要原圖只是慢一點，誤判成不要則是把他要看的細節縮掉了。
+        from .. import image_bounds as _image_bounds
+        keep_original = _image_bounds.wants_original(prompt)
+
         messages: list[dict] = [{"role": "system", "content": system}]
         for index, item in enumerate(history):
             text = str(item["content"])
@@ -1468,10 +1502,14 @@ class QwenBackend:
                 older = find_message_images(text, images_dir=images_dir)
                 activity("沿用先前訊息裡的圖片："
                          + "、".join(path.name for path in older))
+                older = _bound_images(cfg, older, activity=activity,
+                                      force_original=keep_original)
                 messages.append(build_user_message(text, older))
             else:
                 messages.append({"role": item["role"], "content": text})
-        messages.append(build_user_message(prompt, images))
+        messages.append(build_user_message(
+            prompt, _bound_images(cfg, images, activity=activity,
+                                  force_original=keep_original)))
         # 保留送出的文字字元數，用真實 prompt usage 校準 tokenizer/helper
         # 暫時不可用時的「明示估算」；正常狀況改由 Qwen tokenizer 精確計數。
         sent_chars = sum(len(content_text(m.get("content"))) for m in messages)

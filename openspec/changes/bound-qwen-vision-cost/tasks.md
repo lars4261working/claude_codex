@@ -1,11 +1,11 @@
 ## 1. Bounded Image Preprocessing
 
-- [ ] 1.1 Add a bounded resize helper: `sips -Z <edge>` first, the existing Pillow subprocess second, original-with-notice last; never mutate the source file.
-- [ ] 1.2 Add the configuration key for the maximum edge (default long edge 1536), validate its range, and document that it trades detail for prefill time.
-- [ ] 1.3 Content-address downscaled copies by source path, mtime, and target edge under the conversation image directory, and reuse them on repeat questions.
-- [ ] 1.4 Report the resolution actually sent in the activity line for every attached image, including the pass-through and fallback cases.
-- [ ] 1.5 Add a per-message override that sends originals, and surface it in the TUI command help.
-- [ ] 1.6 Add tests for oversized, at-ceiling, cache hit, resize-tool-missing, override, and unreadable-file paths, using generated fixtures rather than real photos.
+- [x] 1.1 Add a bounded resize helper: `sips -Z <edge>` first, the existing Pillow subprocess second, original-with-notice last; never mutate the source file.
+- [x] 1.2 Add the configuration key for the maximum edge (default long edge 1536), validate its range, and document that it trades detail for prefill time.
+- [x] 1.3 Content-address downscaled copies by source path, mtime, and target edge under the conversation image directory, and reuse them on repeat questions.
+- [x] 1.4 Report the resolution actually sent in the activity line for every attached image, including the pass-through and fallback cases.
+- [x] 1.5 Add a per-message override that sends originals, and surface it in the TUI command help.
+- [x] 1.6 Add tests for oversized, at-ceiling, cache hit, resize-tool-missing, override, and unreadable-file paths, using generated fixtures rather than real photos.
 
 ## 2. Vision Digest
 

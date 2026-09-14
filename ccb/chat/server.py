@@ -25,6 +25,7 @@ API：
 from __future__ import annotations
 
 from ..model_profiles import capability_catalog, project_config, mode_for
+from .. import image_bounds
 from ..config import EFFORT_SETTINGS
 
 import json
@@ -186,6 +187,7 @@ class ChatServer:
                 "qwen_max_iterations": cfg.get("qwen_max_iterations", 12),
                 "qwen_context_chars": cfg.get("qwen_context_chars", 80000),
                 "qwen_history_tokens": cfg.get("qwen_history_tokens", 0),
+                "qwen_image_max_edge": cfg.get("qwen_image_max_edge", 1536),
                 "qwen_context_tokens": cfg.get("qwen_context_tokens", 0),
                 "auto_compact": cfg.get("auto_compact", True),
                 "context_window_tokens": cfg.get("context_window_tokens", 120000)}
@@ -233,6 +235,11 @@ class ChatServer:
                     clean[key] = max(8_000, min(400_000, int(value)))
                 except (TypeError, ValueError):
                     return False, "qwen_context_chars 必須是整數"
+            elif key == "qwen_image_max_edge":
+                try:
+                    clean[key] = image_bounds.clamp_edge(int(value))
+                except (TypeError, ValueError):
+                    return False, "qwen_image_max_edge 必須是整數"
             elif key in ("qwen_history_tokens", "qwen_context_tokens"):
                 # 0 是合法值，代表「這個上限沒開，沿用對應的字元上限」。
                 try:
