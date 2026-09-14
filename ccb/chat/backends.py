@@ -1022,6 +1022,19 @@ def unload_qwen() -> dict:
 atexit.register(_QWEN_MANAGER.shutdown)
 
 
+
+def _tool_output_dir(cfg, workspace):
+    """這個對話專屬的完整工具輸出目錄；對話被刪除時一併清掉。
+
+    對話 id 會變成磁碟上的目錄名，所以走跟 trajectory 一樣的那條驗證：沒通過
+    就回 None，改用工作區層級的預設位置。那裡同樣有界，只是不跟著單一對話走。
+    """
+    cid = str(cfg.get("conversation_id") or "")
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", cid) is None:
+        return None
+    return Path(workspace.root) / ".ai-shared" / "chat" / "tool-output" / cid
+
+
 class QwenBackend:
     """本機 Qwen3.8 後端：MLX 串流 + 工具層 + agentic 迴圈。
 
@@ -1584,6 +1597,7 @@ class QwenBackend:
             original_goal=prompt,
             capability_broker=capability_broker,
             audit_contract=audit_contract,
+            tool_output_dir=_tool_output_dir(cfg, workspace),
         )
 
         # ---------------------------------------------------- 跑迴圈

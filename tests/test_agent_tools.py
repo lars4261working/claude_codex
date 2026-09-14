@@ -565,8 +565,12 @@ class ExecuteContractTest(_TmpDirMixin, unittest.TestCase):
             TOOLS["list_dir"] = original
 
         self.assertFalse(failed)
-        self.assertEqual(result, limits.clip(long_text, 100))
+        # 預覽本身完全沒變——省略仍然看得見，模型的行為不需要跟著改。
+        self.assertTrue(result.startswith(limits.clip(long_text, 100)))
+        self.assertIn("中間省略 400 字元", result)
         self.assertLess(len(result), len(long_text))
+        # 變的是省略不再是終局：完整輸出落在工作區裡，用既有的 read_file 取回。
+        self.assertIn("完整輸出已保存在", result)
 
 
 # ============================================================ 10. openai_schema

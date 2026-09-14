@@ -188,6 +188,8 @@ class LoopConfig:
     conflict_protection: bool = False
     read_version_ledger: read_versions_mod.ReadVersionLedger | None = None
     task_ownership: TaskOwnership | None = None
+    # 這個對話專屬的完整工具輸出存放目錄；None = 工作區層級預設位置。
+    tool_output_dir: object = None
     tool_registry_mode: str = "legacy"
     process_sandbox_mode: str = "legacy"
     process_sandbox_provider: str = "native"
@@ -375,7 +377,9 @@ def _run_agent_loop(client, workspace, messages, specs, config, emit, is_stopped
                       full_access_confirm=bool(config.full_access_confirm),
                       conflict_protection=bool(config.conflict_protection),
                       read_version_ledger=config.read_version_ledger,
-                      task_ownership=config.task_ownership)
+                      task_ownership=config.task_ownership,
+                      tool_output_dir=(Path(config.tool_output_dir)
+                                       if config.tool_output_dir else None))
     ctx.process_sandbox_mode = config.process_sandbox_mode
     ctx.process_sandbox_provider = config.process_sandbox_provider
     ctx.process_sandbox_image = config.process_sandbox_image

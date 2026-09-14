@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import time
 import uuid
 from pathlib import Path
@@ -137,6 +138,10 @@ class Conversation:
 
     def delete(self) -> None:
         (self.chat_dir / f"{self.id}.json").unlink(missing_ok=True)
+        # 這個對話保存的完整工具輸出只是中間材料，跟著對話一起走。刪不乾淨
+        # 不拋：對話已經沒了，為了殘留的暫存檔讓刪除失敗並不合理。
+        shutil.rmtree(self.chat_dir / "tool-output" / self.id,
+                      ignore_errors=True)
 
     def set_qwen_checkpoint(self, value: dict | None) -> None:
         """Set/clear trusted machine state; caller decides when to save atomically."""

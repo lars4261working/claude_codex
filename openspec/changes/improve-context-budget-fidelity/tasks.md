@@ -1,10 +1,10 @@
 ## 1. Recoverable Tool Output
 
-- [ ] 1.1 Add a bounded per-turn output store under the conversation working area, with size caps, atomic writes, and pruning tied to the conversation.
-- [ ] 1.2 Persist oversized results at the `clip()` call sites in the tool layer and append the retrieval path to the existing omission marker.
-- [ ] 1.3 Keep the path inside the workspace boundary so the existing file tool can read it with no new tool, schema, or permission.
-- [ ] 1.4 Report a persistence failure as a tool diagnostic and still return the bounded preview, never a path that does not exist.
-- [ ] 1.5 Add tests for oversized persistence, retrieval of the omitted middle, inline-size no-op, persistence failure, and pruning.
+- [x] 1.1 Add a bounded per-turn output store under the conversation working area, with size caps, atomic writes, and pruning tied to the conversation.
+- [x] 1.2 Persist oversized results at the `clip()` call sites in the tool layer and append the retrieval path to the existing omission marker.
+- [x] 1.3 Keep the path inside the workspace boundary so the existing file tool can read it with no new tool, schema, or permission.
+- [x] 1.4 Report a persistence failure as a tool diagnostic and still return the bounded preview, never a path that does not exist.
+- [x] 1.5 Add tests for oversized persistence, retrieval of the omitted middle, inline-size no-op, persistence failure, and pruning.
 
 ## 2. One Budget Vocabulary
 

@@ -37,6 +37,7 @@ from typing import Callable
 
 from . import limits
 from . import provenance as provenance_mod
+from . import tool_output as tool_output_mod
 from . import documents as documents_mod
 from . import read_versions as read_versions_mod
 from . import web as web_mod
@@ -137,6 +138,13 @@ class ToolContext:
         default=None, repr=False)
     # 降級訊息一個回合只說一次，不要每讀一個檔就重複一遍。
     provenance_notice_sent: bool = False
+    # 超過內嵌上限的完整工具輸出（落在工作區裡，可用 read_file 取回）。
+    # 跟 provenance 一樣由工具層 lazy 建立：迴圈不需要知道這件事。
+    tool_output: "tool_output_mod.ToolOutputStore | None" = field(
+        default=None, repr=False)
+    # 這個對話專屬的存放目錄。None = 用工作區層級的預設位置（直接呼叫工具層的
+    # 測試與程式庫用戶走這條），有值時就跟著對話一起被刪除。
+    tool_output_dir: Path | None = field(default=None, repr=False)
     # full-access 的執行閘門（R-T6）。授權只在這個回合有效，不跨回合累積。
     full_access_confirm: bool = True
     full_access_approved: bool = False
@@ -1125,6 +1133,28 @@ def _versioned_read_paths(ctx: ToolContext, name: str, args: dict) -> list[Path]
     return [ctx.workspace.resolve(raw)]
 
 
+def _bounded_with_retrieval(ctx: ToolContext, name: str, raw: str) -> str:
+    """剪到內嵌上限；真的剪掉東西時，把完整輸出落盤並附上取回路徑。
+
+    沒有截斷就完全不碰——正常大小的輸出不該為這個功能付出任何代價（磁碟、
+    時間或多出來的一行字）。截斷了才存，而且存不成要明講：給一個讀不到的
+    路徑比不給更糟，模型會把讀取失敗當成「那段內容不存在」。
+    """
+    clipped = limits.clip(raw, ctx.result_max_chars)
+    if clipped == raw:
+        return clipped
+    if ctx.tool_output is None:
+        ctx.tool_output = tool_output_mod.ToolOutputStore(
+            ctx.workspace.root, directory=ctx.tool_output_dir)
+    store = ctx.tool_output
+    store.degraded = ""
+    path = store.persist(name, raw)
+    if path:
+        return clipped + tool_output_mod.retrieval_hint(path)
+    return clipped + tool_output_mod.failure_hint(
+        store.degraded or "完整輸出無法保存")
+
+
 def _legacy_execute(ctx: ToolContext, name: str, args: dict, *, correlation=None) -> tuple[str, bool]:
     """執行一個工具。回傳 (給模型看的結果文字, 是否失敗)。
 
@@ -1169,7 +1199,7 @@ def _legacy_execute(ctx: ToolContext, name: str, args: dict, *, correlation=None
         with child_job("tool") as job:
             if job is not None and correlation:
                 job.correlate(**correlation)
-            output = limits.clip(spec.handler(ctx, args), ctx.result_max_chars)
+            output = _bounded_with_retrieval(ctx, name, spec.handler(ctx, args))
         ctx.confirm_read(observed)
         details = ctx.take_event_details()
         event_ok = not bool(details.get("timed_out"))
@@ -1227,7 +1257,7 @@ def _handler_outcome(ctx, name, args, definition):
     try:
         observed = ctx.observe_read(_versioned_read_paths(ctx, name, args))
         raw = definition.handler(ctx, args)
-        output = limits.clip(raw, ctx.result_max_chars)
+        output = _bounded_with_retrieval(ctx, name, raw)
         truncated = output != raw
         ctx.confirm_read(observed)
     except (ToolError, TrajectoryError) as exc:
