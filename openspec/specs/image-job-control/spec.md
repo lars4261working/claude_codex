@@ -2,7 +2,6 @@
 
 ## Purpose
 Define queued image-job execution, observable lifecycle and progress, precise cancellation, frontend controls, and verified artifact delivery.
-
 ## Requirements
 ### Requirement: Single-worker FIFO image queue
 The system SHALL assign every submitted image generation/edit request a stable job id and SHALL execute non-cancelled jobs in FIFO order with no more than one image inference running in a process.
@@ -121,11 +120,19 @@ An image-producing backend turn SHALL count delivery as successful only after it
 - **THEN** the final result is failed, contains no served image, replaces any success claim with an actionable delivery error, and records `image_delivery` as a missing completion effect
 
 ### Requirement: Process-local persistence boundary
-Image job state SHALL be process-local, and shutdown SHALL cancel non-terminal jobs without claiming that denoising can resume after restart.
+Image inference handles SHALL remain process-local, and shutdown SHALL cancel non-terminal jobs without claiming that denoising can resume after restart. A versioned unified Job journal SHALL retain only bounded diagnostic lifecycle metadata when enabled; retained records MUST NOT replay image inference, replace completion evidence, or imply that an unknown process has been cleaned up.
 
 #### Scenario: Process shuts down
 - **WHEN** queued or running jobs exist during clean shutdown
 - **THEN** they are cancelled with bounded cleanup while already succeeded artifacts remain untouched
+
+#### Scenario: Process restarts with diagnostic history
+- **WHEN** the application opens diagnostic records from an earlier runtime with unfinished image work
+- **THEN** it shows interrupted execution with unknown resource state and performs no inference until an explicit new submission
+
+#### Scenario: Rollback to baseline
+- **WHEN** the older application reads the same conversations after unified jobs are disabled
+- **THEN** its process-local image manager and existing artifacts remain usable while the independent Job sidecar is ignored
 
 ### Requirement: Stepwise image preview lifecycle
 Generate, edit, and Qwen masked-edit (`fill` mode) runners SHALL publish the latest complete stepwise image through monotonic job snapshot fields without using a preview as final artifact evidence.
@@ -171,3 +178,4 @@ Qwen masked edit recorded as mode `fill` SHALL use the same process-local FIFO, 
 #### Scenario: Running masked edit is cancelled
 - **WHEN** the user cancels the masked-edit job
 - **THEN** its process tree is cleaned up before `cancelled` is published and no masked-edit artifact satisfies completion
+

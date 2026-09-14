@@ -17,8 +17,8 @@ fail with an actionable message rather than attempting to obtain the content its
   if the discovery layout changes
 
 ### Requirement: Discovery is best-effort and degrades to a path
-Discovery of landed artifacts reads a directory layout owned by another program and
-MUST be treated as unreliable. A discovery failure — missing directory, unreadable
+Discovery of landed artifacts reads a directory layout owned by another program and MUST
+be treated as unreliable. A discovery failure — missing directory, unreadable
 file, unrecognised filename, or zero matches — MUST degrade to the path-based route
 with an actionable message, and MUST NOT surface as a crash or a bare error.
 

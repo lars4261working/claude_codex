@@ -1,3 +1,8 @@
+## RENAMED Requirements
+
+- FROM: `### Requirement: Oversized variants carry their own context budget`
+- TO: `### Requirement: The selected variant fully determines the budgets it manages`
+
 ## MODIFIED Requirements
 
 ### Requirement: The selected variant fully determines the budgets it manages
