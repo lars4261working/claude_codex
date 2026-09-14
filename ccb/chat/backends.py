@@ -72,6 +72,7 @@ from ..agent.tools import (
 )
 from .. import imagegen
 from . import tokens as token_mod
+from . import vision_digest
 from ..config import (
     CODEX_GENERATED_IMAGES_DIR,
     control_plane_runtime_config,
@@ -531,6 +532,43 @@ def _bound_images(cfg, paths, *, activity, force_original: bool = False):
         activity("圖片 " + bounded.describe)
         sent.append(bounded.send)
     return sent
+
+
+def _record_vision_digest(client, images, question: str, *, activity,
+                          key_source=None):
+    """回合結束後，把這一輪看過的圖記成一段有界描述。
+
+    `images` 是**實際送給模型看的**那份（可能是縮過的副本）；`key_source` 是
+    使用者訊息裡的**原始**路徑。兩者一定要分開：追問時 `find_message_images`
+    從歷史文字撈出來的是原始路徑，拿副本去算鍵就永遠對不起來——大圖的描述會
+    記了卻查不到，白付一次模型呼叫。
+
+    失敗完全靜默降級：digest 只是省下之後的重複 prefill，拿不到就是下次照舊
+    重附原圖。**絕不能讓它影響已經完成的回答**——使用者要的是那個答案，
+    不是這個最佳化。
+    """
+    from ..agent.client import ClientError
+
+    keys = list(key_source) if key_source else list(images)
+    # 只在**單張圖**時記。lookup 要求每一張都有描述才肯用（半套投影比沒有更
+    # 危險），所以多圖時記第一張等於永遠命中不了，白付一次模型呼叫。一段文字
+    # 要同時代替好幾張圖，本來也不可靠。
+    if len(images) != 1 or len(keys) != 1:
+        return {}
+    try:
+        out = client.stream(
+            [build_user_message(vision_digest.instruction(question), images)],
+            sampling={"max_tokens": 640, "temperature": 0.3,
+                      "chat_template_kwargs": {"enable_thinking": False}})
+    except (ClientError, OSError, ValueError):
+        return {}
+    entry = vision_digest.record(getattr(out, "text", ""), question=question,
+                                 name=Path(keys[0]).name)
+    if not entry:
+        return {}
+    activity(f"已記下這張圖的描述（{len(entry['text'])} 字），"
+             "之後的追問可以不必重送原圖")
+    return {vision_digest.image_key(keys[0]): entry}
 
 
 def build_user_message(prompt: str, images: list[Path]) -> dict:
@@ -1483,12 +1521,23 @@ class QwenBackend:
         # **只補最近一則、而且只在這一則沒帶圖時補**：每則都補會讓同一張圖被重送
         # 很多次（prefill 很貴）；這一則自己帶了圖，就是使用者換了要談的東西。
         carry = -1
+        digest_records: list[dict] = []
         if flavor == "mlx_vlm" and not images:
             for index in range(len(history) - 1, -1, -1):
-                if history[index]["role"] == "user" and find_message_images(
-                        str(history[index]["content"]), images_dir=images_dir):
-                    carry = index
-                    break
+                if history[index]["role"] != "user":
+                    continue
+                older_paths = find_message_images(
+                    str(history[index]["content"]), images_dir=images_dir)
+                if not older_paths:
+                    continue
+                carry = index
+                # 記過描述、而且這一則問的不是需要真圖的細節時，改用描述。
+                # 判斷刻意保守：重看一次只是慢，看著不完整的描述回答是錯的。
+                if _cfg_bool(cfg.get("qwen_vision_digest"), True) \
+                        and not vision_digest.needs_real_image(prompt):
+                    digest_records = vision_digest.lookup(
+                        cfg.get("vision_digests"), older_paths)
+                break
 
         # 使用者這一則明講要原圖時，這一則就不套上限——猜錯的代價不對稱：
         # 誤判成要原圖只是慢一點，誤判成不要則是把他要看的細節縮掉了。
@@ -1498,7 +1547,14 @@ class QwenBackend:
         messages: list[dict] = [{"role": "system", "content": system}]
         for index, item in enumerate(history):
             text = str(item["content"])
-            if index == carry:
+            if index == carry and digest_records:
+                # 有損投影，所以一定要講出來——答案變模糊時使用者才知道為什麼。
+                activity(vision_digest.activity_line(digest_records))
+                messages.append({
+                    "role": "user",
+                    "content": text + "\n\n"
+                    + vision_digest.as_message_text(digest_records)})
+            elif index == carry:
                 older = find_message_images(text, images_dir=images_dir)
                 activity("沿用先前訊息裡的圖片："
                          + "、".join(path.name for path in older))
@@ -1507,9 +1563,9 @@ class QwenBackend:
                 messages.append(build_user_message(text, older))
             else:
                 messages.append({"role": item["role"], "content": text})
-        messages.append(build_user_message(
-            prompt, _bound_images(cfg, images, activity=activity,
-                                  force_original=keep_original)))
+        sent_images = _bound_images(cfg, images, activity=activity,
+                                    force_original=keep_original)
+        messages.append(build_user_message(prompt, sent_images))
         # 保留送出的文字字元數，用真實 prompt usage 校準 tokenizer/helper
         # 暫時不可用時的「明示估算」；正常狀況改由 Qwen tokenizer 精確計數。
         sent_chars = sum(len(content_text(m.get("content"))) for m in messages)
@@ -1813,10 +1869,22 @@ class QwenBackend:
         # 觀測值含不含圖片成本，只有組請求的這一層知道。帶出去，讓對話層的
         # 預算不必再猜——猜錯的話 /context 顯示的數字會系統性偏低。
         usage["request_images"] = int(bool(request_has_images))
+        # 產生 digest 的這一回合**自己不用它**：手上有真圖，用投影回答等於
+        # 平白把品質換掉。記下來是給之後的追問用的。
+        new_digests = {}
+        if (sent_images and images and flavor == "mlx_vlm"
+                and _cfg_bool(cfg.get("qwen_vision_digest"), True)
+                and not vision_digest.lookup(cfg.get("vision_digests"),
+                                             images)):
+            # 鍵用原始路徑（追問時查得到的那個），圖用縮過的那份（模型看的）。
+            new_digests = _record_vision_digest(
+                client, sent_images, prompt, activity=activity,
+                key_source=images)
         return {"text": outcome.text, "session_id": None, "ok": True,
                 "error": None, "activities": merged,
                 "resume_failed": False, "images": [], "usage": usage,
                 "rate_limit": {}, "completion": outcome.completion,
+                "vision_digests": new_digests,
                 **outcome_metadata}
 
 

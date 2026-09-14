@@ -583,6 +583,9 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
         backend_options["qwen"]["trace_root"] = str(
             project.shared_dir / "chat" / "traces")
         backend_options["qwen"]["control_events"] = control.events
+        # 之前看過的圖記過的描述；追問沒帶新圖時可以代替重附原圖。
+        backend_options["qwen"]["vision_digests"] = dict(
+            conv.ui.get("vision_digests") or {})
 
         def persist_checkpoint(value) -> None:
             conv.set_qwen_checkpoint(value if isinstance(value, dict) else None)
@@ -656,6 +659,14 @@ def _run_turn(project: Project, conv: Conversation, images_dir: Path,
         # 觀測值涵蓋到哪一則為止。這一輪的 assistant 訊息還沒加進去，所以
         # 記 len+1；之後新增的訊息由壓縮判斷再自己補文字計數。
         conv.ui["last_qwen_request_upto"] = len(conv.messages) + 1
+
+    fresh_digests = result.get("vision_digests")
+    if isinstance(fresh_digests, dict) and fresh_digests:
+        from .vision_digest import merge as _merge_digests
+        store = dict(conv.ui.get("vision_digests") or {})
+        for key, entry in fresh_digests.items():
+            store = _merge_digests(store, key, entry)
+        conv.ui["vision_digests"] = store
 
     conv.add_assistant(backend_name, model or None, result["text"],
                        result["ok"], error, result["activities"],

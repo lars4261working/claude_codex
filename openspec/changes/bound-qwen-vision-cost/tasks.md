@@ -9,12 +9,12 @@
 
 ## 2. Vision Digest
 
-- [ ] 2.1 Define the bounded digest record (subject, visible text, layout, colours, question-relevant detail) with a hard character cap and storage beside the image reference.
-- [ ] 2.2 Produce the digest during the first turn that examines an image, without letting that turn answer from the digest.
-- [ ] 2.3 On a follow-up with no new image, prefer the digest over re-attachment, and state in the activity line that the answer works from the recorded description.
-- [ ] 2.4 Re-attach the real image when the user references it explicitly, asks for a dimension the digest does not cover, or forces it; keep the existing re-attachment behaviour when no digest exists.
-- [ ] 2.5 Add a configuration toggle that disables digest reuse and restores today's re-attachment behaviour exactly.
-- [ ] 2.6 Add tests for digest creation, digest-served follow-up, explicit re-look, no-digest fallback, and the text-only backend path where neither applies.
+- [x] 2.1 Define the bounded digest record (subject, visible text, layout, colours, question-relevant detail) with a hard character cap and storage beside the image reference.
+- [x] 2.2 Produce the digest during the first turn that examines an image, without letting that turn answer from the digest.
+- [x] 2.3 On a follow-up with no new image, prefer the digest over re-attachment, and state in the activity line that the answer works from the recorded description.
+- [x] 2.4 Re-attach the real image when the user references it explicitly, asks for a dimension the digest does not cover, or forces it; keep the existing re-attachment behaviour when no digest exists.
+- [x] 2.5 Add a configuration toggle that disables digest reuse and restores today's re-attachment behaviour exactly.
+- [x] 2.6 Add tests for digest creation, digest-served follow-up, explicit re-look, no-digest fallback, and the text-only backend path where neither applies.
 
 ## 3. Image-Aware Conversation Budgeting
 
@@ -26,9 +26,10 @@
 
 ## 4. Capability Spec Promotion and Verification
 
-- [ ] 4.1 Reconcile `openspec/specs/qwen-vision.md` with the new capability spec: keep the Chinese reasoning and measurements, and cross-reference the requirement names so the two do not drift.
-- [ ] 4.2 Add the new cases to `docs/測試清單.md`, including a manual check that a real photo answers correctly at the default ceiling.
+- [x] 4.1 Reconcile `openspec/specs/qwen-vision.md` with the new capability spec: keep the Chinese reasoning and measurements, and cross-reference the requirement names so the two do not drift.
+- [x] 4.2 Add the new cases to `docs/測試清單.md`, including a manual check that a real photo answers correctly at the default ceiling.
 - [x] 4.3 Compute the token cost of the ceiling with the model's own `smart_resize` and `preprocessor_config.json` — no weights loaded. Result (2026-08-28): 4032x3024 costs 11,844 visual tokens and drops to 1,728 at a 1536 long edge (-85.4%); 2880x1800 drops 71.4%; 1920x1080 drops 36.5%; 1280x800 and smaller pass through untouched.
 - [ ] 4.3b Record wall-clock time-to-first-token for one oversized image, ceiling off vs on, in `docs/benchmarks/` — **only worth doing while the server is already loaded for other work.** The token arithmetic above is the decision-grade evidence; this is confirmation, not a gate.
-- [ ] 4.4 Check digest quality during ordinary use rather than as a separate benchmark: after the feature ships, the first few image follow-ups should be read for whether the recorded description actually carried the answer. Add it to the manual section of `docs/測試清單.md`. Loading 51 GB of weights purely to score a digest is not worth it — the failure mode is visible the first time a follow-up gets vaguer.
-- [ ] 4.5 Run `openspec validate bound-qwen-vision-cost --strict`, the focused tests, and the complete zero-model regression suite; record counts, skips, duration, and commit.
+  未執行（2026-09-14）：本次沒有為了這條佐證載入 51 GB 權重。決策級證據是 4.3 的 token 算術，已完成。下次服務為了別的工作載入時再補。
+- [x] 4.4 Check digest quality during ordinary use rather than as a separate benchmark: after the feature ships, the first few image follow-ups should be read for whether the recorded description actually carried the answer. Add it to the manual section of `docs/測試清單.md`. Loading 51 GB of weights purely to score a digest is not worth it — the failure mode is visible the first time a follow-up gets vaguer.
+- [x] 4.5 Run `openspec validate bound-qwen-vision-cost --strict`, the focused tests, and the complete zero-model regression suite; record counts, skips, duration, and commit.

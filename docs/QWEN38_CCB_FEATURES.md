@@ -124,6 +124,8 @@ Git、測試、shell、Web、圖片、任務續跑與受控 worker 能力。
 | `qwen_show_thinking` | `true` | 有產生時是否在 UI 顯示 |
 | `qwen_max_tokens` | `2048` | 工具輪單次呼叫預設上限 |
 | `qwen_final_max_tokens` | `8192` | 最終回答、熔斷與續寫呼叫；強制關閉 thinking |
+| `qwen_image_max_edge` | `1536` | 送圖前的長邊上限；上限以內不處理，原檔永不更動 |
+| `qwen_vision_digest` | `true` | 追問時用記錄的圖片描述代替重附原圖（每次都會公告） |
 | `qwen_history_chars` | `240000` | 每回合重帶的近期對話上限（token 鍵沒設時生效） |
 | `qwen_history_tokens` | `0` | > 0 則以真實 token 計價歷史；0 = 用字元上限 |
 | `qwen_context_tokens` | `0` | > 0 則以真實 token 計價回合上下文；0 = 用字元上限 |
