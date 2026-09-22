@@ -83,6 +83,19 @@
 - [x] 10.4 Add deterministic rendered prompt/tool-schema snapshots and make their changes trigger mapped boundary and retention regressions.
 - [x] 10.5 Run focused unit/integration suites after each stage, then the full existing test suite, dirty-worktree preservation check, and observed-conversation replays.
 - [ ] 10.6 Run the final old/new Harness by Qwen/strong-model matrix only after component ablations, and document sample count, environment, latency/cost, veto failures, and unresolved uncertainty.
+  **工程部分完成、真模型未執行（2026-09-22）。** runner 在 `tests/harness_matrix.py`：
+  7 個 paired ablation → 2×2 矩陣 → plan，`--mode scripted` 零模型端到端已驗到綠
+  （17 項測試），`evaluate_qwen_control_plane.py matrix` 彙整通過。`old Harness`
+  用 flag 全關表示，不需要 checkout 舊版本。**還差 `live_record()` 把 completion
+  metrics 映射成 `RunRecord`**；目前它明確拒絕而不是回傳假資料。
+  跑真模型約 66 次呼叫（42 ablation ＋ 24 矩陣），約一半走強模型。
+  
+  發現一件會改變結論解讀的事：矩陣的 `guardrail_pass` 是「**每一格**都可部署」，
+  old 那兩格也算在內；而 design.md:198 要的是「new 相對 old **no regression**」。
+  old 本來就有缺陷（那正是做這個 change 的理由），兩者會給出相反的答案。
+  沒有改 `evaluation.py` 的語意（已歸檔 spec 定義、有測試鎖著），改成由 runner
+  另外算出 `no_regression` 並列在報告裡。細節與可重跑指令見
+  [控制面矩陣](../../../docs/benchmarks/control-plane-matrix-v1/README.md)。
 - [x] 10.7 Update architecture, usage, configuration, privacy/retention, export, recovery, and evaluation documentation with migration and rollback instructions.
 - [x] 10.8 Enable journal shadowing first, canary enforcement only after guardrails pass, and retain an independent rollback flag that leaves audit sidecars readable.
   Journal shadowing is enabled by default; enforcement remains disabled pending 10.6, while the independent rollback path preserves readable audit sidecars.
