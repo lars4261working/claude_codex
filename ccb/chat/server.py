@@ -188,6 +188,7 @@ class ChatServer:
                 "qwen_context_chars": cfg.get("qwen_context_chars", 80000),
                 "qwen_history_tokens": cfg.get("qwen_history_tokens", 0),
                 "qwen_image_max_edge": cfg.get("qwen_image_max_edge", 1536),
+                "qwen_skills": cfg.get("qwen_skills", False),
                 "qwen_context_tokens": cfg.get("qwen_context_tokens", 0),
                 "auto_compact": cfg.get("auto_compact", True),
                 "context_window_tokens": cfg.get("context_window_tokens", 120000)}
@@ -235,6 +236,8 @@ class ChatServer:
                     clean[key] = max(8_000, min(400_000, int(value)))
                 except (TypeError, ValueError):
                     return False, "qwen_context_chars 必須是整數"
+            elif key == "qwen_skills":
+                clean[key] = bool(value)
             elif key == "qwen_image_max_edge":
                 try:
                     clean[key] = image_bounds.clamp_edge(int(value))

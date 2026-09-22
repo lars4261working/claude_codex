@@ -109,6 +109,13 @@ DEFAULTS = {
     # prefill）。每次替換都會在活動列講出來；問到細節或說「再看一次」時
     # 一律改回附真圖。設成 false 就完全恢復「每次追問都重附原圖」的行為。
     "qwen_vision_digest": True,
+    # 本機 Qwen 的 Skill：從 <專案>/.qwen/skills 與 ~/.qwen/skills 讀 SKILL.md，
+    # 把指令載進提示詞。**預設關閉**——它會把檔案系統上的文字讀進提示詞，
+    # 這個開關該由使用者自己按（MCP connector 當初也是這樣處理的）。
+    # Skill 只改變模型讀到什麼，不改變它獲准執行什麼。
+    "qwen_skills": False,
+    # 空清單 = 用預設的兩個 root；設了就只看設定的那些。
+    "qwen_skill_roots": [],
     "qwen_context_tokens": 0,
     # 附加在系統提示詞最後的自訂指示（空字串 = 不附加）。
     # 身分、工具規範、環境、專案記憶由 ccb/agent/prompt.py 自動組裝，
